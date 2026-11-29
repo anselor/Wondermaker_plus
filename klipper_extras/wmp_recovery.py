@@ -15,6 +15,7 @@ import uuid
 import sys
 import os
 import tempfile
+import time
 import fcntl
 from contextlib import contextmanager
 
@@ -146,6 +147,8 @@ class ObservedProbe:
 
 
 class BottomZ:
+    PLATFORM_STALL = 'ZRU-C016: Platform lowering error. Restart and remove obstacles underneath.'
+    STALL_RECEIPT_MAX_AGE = 1800.
     def __init__(self, config):
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object('gcode')
@@ -155,6 +158,7 @@ class BottomZ:
         self.bottom_switch_missed = False
         self.clearance = {}
         self.clearance_stop = False
+        self.platform_stall_pending = False
         self.calibration = CalibrationCommands(self.printer, self.gcode, config)
         self.identification = None
         webhooks = self.printer.lookup_object('webhooks', None)
@@ -165,7 +169,8 @@ class BottomZ:
                                     desc='Identify physical heads and atomically save the complete mapping')
         self.printer.register_event_handler('klippy:connect', self._connect)
         self.printer.register_event_handler('klippy:ready', self._identification_ready)
-        self.printer.register_event_handler('klippy:shutdown', self._invalidate)
+        self.printer.register_event_handler('klippy:shutdown', self._handle_shutdown)
+        self.printer.register_event_handler('klippy:firmware_restart', self._save_platform_stall)
         self.printer.register_event_handler('homing:home_rails_begin', self._home_begin)
         self.printer.register_event_handler('homing:home_rails_end', self._home_end)
         self.gcode.register_command('_WMP_RAISE_BED_CLEARANCE', self.cmd_raise_clearance)
@@ -186,6 +191,69 @@ class BottomZ:
         from .wmp_identification import IdentificationCommands
         self.identification = IdentificationCommands(self.printer, self.gcode, self.calibration)
         self.identification.check_startup()
+        self._restore_platform_stall()
+
+    def _standalone_clearance_idle(self):
+        now = self.printer.get_reactor().monotonic()
+        sd = self.printer.lookup_object('virtual_sdcard', None)
+        return ((sd is None or not sd.get_status(now).get('is_active', False))
+                and self.printer.lookup_object('wm_material', None) is not None
+                and all(self.printer.lookup_object(name, None) is None for name in ('openace', 'AFC'))
+                and not self.printer.lookup_object('pause_resume').get_status(now)['is_paused']
+                and self.printer.lookup_object('print_stats').get_status(now)['state']
+                    in ('standby', 'complete', 'cancelled', 'error'))
+
+    def _handle_shutdown(self):
+        self._invalidate()
+        message, state = self.printer.get_state_message()
+        if message == self.PLATFORM_STALL and state == 'shutdown':
+            self.platform_stall_pending = self._standalone_clearance_idle()
+
+    def _platform_stall_path(self):
+        config_path = self.printer.get_start_args()['config_file']
+        return os.path.join(os.path.dirname(os.path.abspath(config_path)),
+                            '.wmp-platform-stall.json')
+
+    def _save_platform_stall(self):
+        # Keep disk IO out of the shutdown callback. A normal firmware restart
+        # can carry only this one recovery hint into the new Klipper instance.
+        if not self.platform_stall_pending:
+            return
+        path = self._platform_stall_path()
+        temporary = None
+        try:
+            fd, temporary = tempfile.mkstemp(prefix='.wmp-platform-stall-',
+                                              dir=os.path.dirname(path))
+            with os.fdopen(fd, 'w') as stream:
+                json.dump({'observed': time.monotonic()}, stream)
+            os.replace(temporary, path)
+        except OSError:
+            logging.exception('Could not retain platform stall recovery for restart')
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def _restore_platform_stall(self):
+        path = self._platform_stall_path()
+        try:
+            with open(path, encoding='utf-8') as stream:
+                payload = stream.read(256)
+            os.unlink(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            logging.exception('Could not consume platform stall recovery after restart')
+            return
+        if self.printer.get_start_args().get('start_reason') != 'firmware_restart':
+            return
+        try:
+            age = time.monotonic() - json.loads(payload)['observed']
+        except (ValueError, KeyError, TypeError):
+            return
+        if 0. <= age <= self.STALL_RECEIPT_MAX_AGE and self._standalone_clearance_idle():
+            self.clearance = dict(ticket=uuid.uuid4().hex, sequence=0, state='blocked',
+                                  origin='platform_stall', raised_mm=0., target_mm=0.)
+            logging.info('Restored attended bed clearance offer after platform stall')
 
     def _invalidate(self, *args):
         self.valid = False
@@ -221,6 +289,7 @@ class BottomZ:
         return {'z_reference_valid': self.valid and 'z' in axes, 'homing': self.active,
                 'bottom_switch_missed': self.bottom_switch_missed,
                 'bed_clearance': dict(self.clearance),
+                'platform_stall_recovery_pending': self.platform_stall_pending,
                 'bed_clearance_protocol': 1,
                 'calibration_failed': self.calibration.failure,
                 'calibration_active': calibration_active,

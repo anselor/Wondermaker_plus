@@ -1565,6 +1565,30 @@ int main(int argc,char**argv){
    assert(find_action("DONE"));
    fake::send(find_action("DONE"),7);
    assert(!home.home_active());
+   ready["fresh"]=false;
+   ready["printer_state"]="shutdown";
+   ready["platform_stall_recovery_pending"]=true;
+   ready["bed_clearance"]=Json::object();
+   RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);
+   home.update_home();
+   panel=fake::sys->children.back();
+   assert(find_action("RESTART")&&!find_action("RAISE BED")&&command.calls==4);
+   fake::send(find_action("RESTART"),7);
+   wait_calls(command.calls,5);
+   assert(command.script=="FIRMWARE_RESTART");
+   ready["fresh"]=true;
+   ready["printer_state"]="ready";
+   ready["calibration_session"]=std::string(32,'e');
+   ready["platform_stall_recovery_pending"]=false;
+   ready["bed_clearance"]={{"origin","platform_stall"},{"ticket",std::string(32,'f')},
+                          {"state","blocked"},{"sequence",0},{"raised_mm",0.}};
+   RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);
+   home.update_home();
+   panel=fake::sys->children.back();
+   assert(find_action("RAISE BED")&&!find_action("RESTART")&&command.calls==5);
+   fake::send(find_action("CLOSE"),7);
+   home.update_home();
+   assert(!home.home_active()&&command.calls==5);
    fake::del(button);
    continue;
   }

@@ -19,6 +19,14 @@ measurement after a failed seek. Standalone qualification must verify carriage
 clearance, probe arming across repeated segments, contact and overshoot, user
 Stop boundaries, and normal homing after removing the obstruction.
 
+For the vendor **ZRU-C016** platform-lowering stall, Klipper shuts down as
+usual. On an idle standalone printer the touchscreen offers **RESTART**.
+An explicit firmware restart carries a one-use, short-lived hint into the new
+Klipper instance and presents the same guarded lift for review. The new
+instance must independently pass the normal idle, attachment, and confirmed
+clearance checks before any motion. Active print stalls and unrelated shutdowns
+keep their usual recovery behavior.
+
 Run the backend host checks with
 `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s analysis/bed-clearance -v`.
 The native lifecycle harness exercises the touchscreen command and status

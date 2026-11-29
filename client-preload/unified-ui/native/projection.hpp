@@ -396,6 +396,7 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
  out["calibration_checkpoint_protocol"]=checkpoint_protocol.is_number_integer()&&checkpoint_protocol==1?1:0;
  const auto raw_home_protocol=recovery_status.value("homing_raw_protocol",Json());
  out["homing_raw_protocol"]=raw_home_protocol.is_number_integer()&&raw_home_protocol==1?1:0;
+ out["platform_stall_recovery_pending"]=recovery_status.value("platform_stall_recovery_pending",false);
  out["bed_clearance_protocol"]=recovery_status.value("bed_clearance_protocol",0);
  out["z_reference_valid"]=recovery_status.value("z_reference_valid",false);
  out["bed_clearance"]=recovery_status.value("bed_clearance",Json::object());

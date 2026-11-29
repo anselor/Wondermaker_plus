@@ -56,9 +56,9 @@ class Runtime {
  CalibrationBinding calibration_binding_;
  bool guide_calibration_=false;
  StockHomeStatus home_status_;bool home_active_=false,home_delivery_finished_=false,home_terminal_=false;
- std::string home_axes_,home_error_,clearance_ticket_;
- bool clearance_confirm_=false,clearance_rehome_=false,clearance_confirm_home_=false;
- std::atomic<int> clearance_delivery_{0};
+ std::string home_axes_,home_error_,clearance_ticket_,clearance_seen_ticket_,platform_stall_seen_session_;
+ bool clearance_confirm_=false,clearance_rehome_=false,clearance_confirm_home_=false,platform_stall_panel_=false;
+ std::atomic<int> clearance_delivery_{0},platform_restart_delivery_{0};
  std::atomic<bool> clearance_stop_delivery_{false};
  Json clearance_before_;
  bool calibration_reserved_=false,calibration_queued_=false,calibration_running_=false,calibration_save_sent_=false,calibration_cancel_requested_=false;
@@ -334,6 +334,7 @@ public:
  }
  void update_home(){update_home(stock_snapshot());}
  void update_home(const Json&data){
+  if(update_platform_stall(data))return;
   const auto attempt=data.value("calibration_attempt",Json::object());
   const bool observed_home=calibration_cancel_worker_&&data.value("fresh",false)&&data.value("owner","")=="standalone"
     &&data.value("homing_raw_protocol",0)==1&&data.value("calibration_cancel_protocol",0)==2
@@ -402,6 +403,64 @@ public:
   }else if(cancel_requested)message=cancel_message.empty()?"Cancellation requested. Waiting for the printer to stop.":cancel_message;
   else if(!error.empty())message=error;
   home_status_.update("Home "+home_axes_,message,home_terminal_,cancel_available);
+ }
+ bool update_platform_stall(const Json&data){
+  if(data.value("owner","")!="standalone"||data.value("bed_clearance_protocol",0)!=1)return false;
+  const auto session=data.value("calibration_session","");
+  if(data.value("printer_state","")=="shutdown"&&data.value("platform_stall_recovery_pending",false)
+     &&clearance_token(session)){
+   if(!platform_stall_panel_&&platform_stall_seen_session_!=session){
+    if(!home_status_.show(stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr)))return false;
+    platform_stall_panel_=true;platform_stall_seen_session_=session;
+    home_active_=home_terminal_=true;clearance_ticket_.clear();platform_restart_delivery_.store(0);
+   }
+   if(!platform_stall_panel_)return false;
+   const auto restart_delivery=platform_restart_delivery_.load();
+   const bool waiting=restart_delivery==1||restart_delivery==2;
+   const auto restart=[this,session]{
+    const auto latest=stock_snapshot();
+    if(latest.value("printer_state","")!="shutdown"||!latest.value("platform_stall_recovery_pending",false)
+       ||latest.value("calibration_session","")!=session||!command_worker_||!command_http_
+       ||platform_restart_delivery_.exchange(1)==1)return;
+    if(!command_worker_->submit(1,[this]{
+     try{
+      const auto reply=Json::parse(command_http_->post("/printer/gcode/script",Json{{"script","FIRMWARE_RESTART"}}.dump()));
+      platform_restart_delivery_.store(reply.contains("error")?3:2);
+     }catch(...){platform_restart_delivery_.store(4);}
+    }))platform_restart_delivery_.store(3);
+   };
+   const auto close=[this]{home_status_.close();home_active_=platform_stall_panel_=false;};
+   home_status_.prompt("Platform lowering error",waiting?"Restarting Klipper …":
+    restart_delivery==4?"Restart delivery is unconfirmed. Check the printer before retrying.":
+    "Bed lowering stopped. Restart Klipper to review a guarded lift.",
+    waiting?"":"RESTART",waiting?std::function<void()>{}:restart,"CLOSE",close);
+   return true;
+  }
+  if(!data.value("fresh",false))return platform_stall_panel_;
+  const auto record=data.value("bed_clearance",Json::object());
+  const auto ticket=record.value("ticket","");
+  if(record.value("origin","")=="platform_stall"&&record.value("state","")=="blocked"
+     &&clearance_token(ticket)&&ticket!=clearance_seen_ticket_){
+   if(!home_status_.show(stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr)))return false;
+   {
+    std::lock_guard<std::mutex>lock(mutex_);
+    if(calibration_binding_.session!=session)
+     calibration_reserved_=calibration_queued_=calibration_running_=false;
+   }
+   platform_stall_panel_=false;home_active_=home_terminal_=true;
+   clearance_ticket_=clearance_seen_ticket_=ticket;
+   clearance_confirm_=clearance_rehome_=clearance_confirm_home_=false;
+   clearance_delivery_.store(0);
+   update_clearance(data);
+   return true;
+  }
+  if(platform_stall_panel_){
+   platform_stall_panel_=false;
+   home_status_.prompt("Platform lowering error","Klipper is ready. A guarded lift could not be offered.",
+    "CLOSE",[this]{home_status_.close();home_active_=false;});
+   return true;
+  }
+  return false;
  }
  static bool clearance_token(const std::string&ticket){
   return ticket.size()==32&&ticket.find_first_not_of("0123456789abcdef")==std::string::npos;
@@ -492,7 +551,9 @@ public:
   const auto confirm_home=[this]{clearance_confirm_home_=true;update_clearance(stock_snapshot());};
   if(state=="blocked")
    home_status_.prompt(title,delivery==3?"The lift was refused. Check the carriage position and mounted head.":
-    "The bed could not reach the bottom switch. Something may be blocking it.","RAISE BED",confirm,"CLOSE",close);
+    record.value("origin","")=="platform_stall"?
+      "Klipper restarted after the platform lowering error. Check clearance before raising the bed.":
+      "The bed could not reach the bottom switch. Something may be blocking it.","RAISE BED",confirm,"CLOSE",close);
   else if(state=="clear")
    home_status_.prompt(title,delivery==3?"The requested move was refused. Check the printer.":
     "Bed stopped. Clear the debris below the bed.","HOME Z",confirm_home,"RAISE MORE",confirm);
