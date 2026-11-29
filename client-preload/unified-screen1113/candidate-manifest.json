@@ -2,10 +2,10 @@
   "scope": "unified-native-development-candidate",
   "activated": false,
   "toolchain_image": "sha256:86fdcabbf2da48f1023d39362d3edc92495da739c716716b83b973aee91d54a8",
-  "ui_build_id": "ac7efabc5bbc6229",
+  "ui_build_id": "bd28a161002048c2",
   "artifact": {
     "path": "libwmp_unified_screen_candidate.so",
-    "sha256": "17a3a42dffac6fb216c3f9ac526c9c1faf15bbcd3dd038b2d340a88068682876"
+    "sha256": "c03f182352c8d9cc6069a51b9f074aeb91b4a9ed91bd9f08487b5238b1995655"
   },
   "runtime_dependencies": {
     "klipper_extras/wmp_component.py": "2157ddcccb944ca6e89222b896715671d51f8ee3ad4e04ad3f294eb82ca1cd94",
@@ -59,7 +59,7 @@
     "klipper_extras/wmp_print_cancel.py": "29335945164b22758130cbeeec94eb8689b445743f78d227d3e6e355f08afe77",
     "klipper_extras/wmp_stop_points.py": "a85ae0315ec7c8f62c61ac913ae4e8a0b8d94227e9db2060c1eb347cb9b854a2",
     "klipper_extras/wmp_resonance_stop.py": "32fd80e45957d358c247d990f34521a8e3c05c493e706eb8648dd7cf3c704931",
-    "klipper_extras/wmp_recovery.py": "beb9d3c95c99329cc6e19a15e3aa1848dc022d3afeb3d4fe90c4a2c398394cee",
+    "klipper_extras/wmp_recovery.py": "08fb8d2c06562ed01f01e67b9736b7aadaeea50c61f8693e8ef62215d04b2e6a",
     "klipper_extras/wmp_xy_homing.py": "7c8f0e7c5d9c64355e853f38a4692f6282867f879ac8c1a37491c85ba8a192a8",
     "klipper_extras/wmp_raw_homing.py": "1a27115d60fbf3aa35920128405202ec20997d7cf5ea1a214d770b10f8cad142",
     "klipper_extras/wmp_identification.py": "2995ecb8e77737750113b4d0761188cac56ef51140dd9f6030c672eab9e4511f",
@@ -141,7 +141,7 @@
     "client-preload/unified-ui/native/recovery_resolution_worker.hpp": "81a04bb21e41f0a84178ada6d5513ee8cf2338457b2980644f91a93a7c63ffd3",
     "client-preload/unified-ui/native/recovery_retirement_worker.hpp": "d77178560d55347c02fec466036faf6c4edf5fd108a4787ac1a1a3960eeff918",
     "client-preload/unified-ui/native/recovery_worker.hpp": "d2be4c5b0bd2ff979903c2a708bdb9f7f1654ac6a9d3676c308574c8ffb6e654",
-    "client-preload/unified-ui/native/runtime.hpp": "6ed874b1351d51d2c193f3820a4d0c77458dfd03b7aa18798065959965537a5e",
+    "client-preload/unified-ui/native/runtime.hpp": "3a4fe071dc366750df7b930de08c5ffb7a8725475bbbbf2539ef0a14160e5088",
     "client-preload/unified-ui/native/runtime_inputs.py": "668fc6689bdaf210dc77b6c98c043b0b614c500c28f5fd3a3ae41774533025bc",
     "client-preload/unified-ui/native/setup_completion.hpp": "e25874252d9651ad673e4e5f62c4eaad376168fce6f1a54853689d93f98e0b2d",
     "client-preload/unified-ui/native/solid_colour_picker.hpp": "d0dd9e449d404a5d95ff22a915c1c10e678a7b32433beccc5f5f67e1d2f6209a",
