@@ -507,7 +507,7 @@ public:
   const auto sequence=record.value("sequence",0);
   if(!fresh){
    home_status_.prompt(title,"Waiting for printer status.",
-                       "STOP",[this,sequence]{stop_clearance(sequence);});
+                       "STOP",[this,sequence]{stop_clearance(sequence);},{},{},true);
    return;
   }
   if(record.value("ticket","")!=clearance_ticket_){
@@ -523,7 +523,7 @@ public:
    const auto message="Raising bed for clearance\n"+std::to_string(int(record.value("raised_mm",0.0)))+
      " of "+std::to_string(int(record.value("target_mm",0.0)))+" mm";
    if(state=="stopping")home_status_.prompt(title,"Stopping after the current lift segment.","");
-   else home_status_.prompt(title,message,"STOP",[this,sequence]{stop_clearance(sequence);});
+   else home_status_.prompt(title,message,"STOP",[this,sequence]{stop_clearance(sequence);},{},{},true);
    return;
   }
   if(state=="homed"&&clearance_rehome_&&data.value("z_reference_valid",false)){
@@ -561,6 +561,9 @@ public:
   else if(state=="clear")
    home_status_.prompt(title,delivery==3?"The requested move was refused. Check the printer.":
     "Bed stopped. Clear the debris below the bed.","HOME Z",confirm_home,"RAISE MORE",confirm);
+  else if(state=="probe_already_triggered")
+   home_status_.prompt(title,"The nozzle probe was already triggered before the next lift segment. Check the nozzle and plate before retrying.",
+    "RETRY LIFT",confirm,"CLOSE",close);
   else if(state=="contact")
    home_status_.prompt(title,"The nozzle probe triggered. Inspect the plate and clear the debris before homing.",
     "HOME Z",confirm_home,"CLOSE",close);

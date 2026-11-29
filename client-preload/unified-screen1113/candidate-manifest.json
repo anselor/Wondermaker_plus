@@ -2,10 +2,10 @@
   "scope": "unified-native-development-candidate",
   "activated": false,
   "toolchain_image": "sha256:86fdcabbf2da48f1023d39362d3edc92495da739c716716b83b973aee91d54a8",
-  "ui_build_id": "69bad420c70078c3",
+  "ui_build_id": "08a1810162f5c1f4",
   "artifact": {
     "path": "libwmp_unified_screen_candidate.so",
-    "sha256": "0dff30dacada20a36461d76dc0e9f5b86bc42a9a4cea77788f3a29d946b5d54d"
+    "sha256": "f403742c270764b65c7925e2bb66963602ea7e3e18a4c9d77cfec2e11aea27fe"
   },
   "runtime_dependencies": {
     "klipper_extras/wmp_component.py": "2157ddcccb944ca6e89222b896715671d51f8ee3ad4e04ad3f294eb82ca1cd94",
@@ -59,7 +59,7 @@
     "klipper_extras/wmp_print_cancel.py": "29335945164b22758130cbeeec94eb8689b445743f78d227d3e6e355f08afe77",
     "klipper_extras/wmp_stop_points.py": "a85ae0315ec7c8f62c61ac913ae4e8a0b8d94227e9db2060c1eb347cb9b854a2",
     "klipper_extras/wmp_resonance_stop.py": "32fd80e45957d358c247d990f34521a8e3c05c493e706eb8648dd7cf3c704931",
-    "klipper_extras/wmp_recovery.py": "08fb8d2c06562ed01f01e67b9736b7aadaeea50c61f8693e8ef62215d04b2e6a",
+    "klipper_extras/wmp_recovery.py": "a66386cce82688bb96874137bc0792c05db1f74be2cdb2bc09012719359273a9",
     "klipper_extras/wmp_xy_homing.py": "7c8f0e7c5d9c64355e853f38a4692f6282867f879ac8c1a37491c85ba8a192a8",
     "klipper_extras/wmp_raw_homing.py": "1a27115d60fbf3aa35920128405202ec20997d7cf5ea1a214d770b10f8cad142",
     "klipper_extras/wmp_identification.py": "2995ecb8e77737750113b4d0761188cac56ef51140dd9f6030c672eab9e4511f",
@@ -118,7 +118,7 @@
     "client-preload/unified-ui/native/home_mini.hpp": "f9bc064ba021076fc292da32a59bee8e7bece05bf75b748bc57a3f03c263bfc9",
     "client-preload/unified-ui/native/hook_transaction.hpp": "97c9323caf5c888aa7165745473ce9acf38ef1eec0b68877fb791c7f781a1785",
     "client-preload/unified-ui/native/http_failure.hpp": "39e8b828c18f9c9d14f018fd6de92f9c9b265f38338340957e4d100e2556b710",
-    "client-preload/unified-ui/native/loopback_http.hpp": "c480bf9479baf742c2ebc1561bc716b9452b47bc3d70385e4c2834fc6e53a766",
+    "client-preload/unified-ui/native/loopback_http.hpp": "ceaf64c5e197d1e0b352299f59333f6330b4f4b912fe8c234aa6633962ceb309",
     "client-preload/unified-ui/native/lvgl_surface.hpp": "60ad489356a3bf09fb86dd46458e996d1ad8a0346a2faba9fa4f2ae675bbf6d0",
     "client-preload/unified-ui/native/make_profile.py": "c0fa435514b9bcd897e07b4137e0068622a5c802a9cde4d682d8b8fce505aa17",
     "client-preload/unified-ui/native/manifest.py": "1e9723ea0d37830b8090016a2dc16fac896824e5b4050c5381eaa1f4672a6fb9",
@@ -141,7 +141,7 @@
     "client-preload/unified-ui/native/recovery_resolution_worker.hpp": "81a04bb21e41f0a84178ada6d5513ee8cf2338457b2980644f91a93a7c63ffd3",
     "client-preload/unified-ui/native/recovery_retirement_worker.hpp": "d77178560d55347c02fec466036faf6c4edf5fd108a4787ac1a1a3960eeff918",
     "client-preload/unified-ui/native/recovery_worker.hpp": "d2be4c5b0bd2ff979903c2a708bdb9f7f1654ac6a9d3676c308574c8ffb6e654",
-    "client-preload/unified-ui/native/runtime.hpp": "d2c2e4a4bc53a0e9f9be12bcbe16ea16dd937fbef48f43e0874b4a974b62e46d",
+    "client-preload/unified-ui/native/runtime.hpp": "3d4cd6753502cb0c7a8d12239b687b9f848b080bb4053a6de1fb4eb99e0151ad",
     "client-preload/unified-ui/native/runtime_inputs.py": "668fc6689bdaf210dc77b6c98c043b0b614c500c28f5fd3a3ae41774533025bc",
     "client-preload/unified-ui/native/setup_completion.hpp": "e25874252d9651ad673e4e5f62c4eaad376168fce6f1a54853689d93f98e0b2d",
     "client-preload/unified-ui/native/solid_colour_picker.hpp": "d0dd9e449d404a5d95ff22a915c1c10e678a7b32433beccc5f5f67e1d2f6209a",
@@ -162,7 +162,7 @@
     "client-preload/unified-ui/native/stock_filament_procedure.hpp": "2d06358045e74c56e32949813a478426edb94761c7b897f3b48d790fa1c23207",
     "client-preload/unified-ui/native/stock_guide_calibration.hpp": "812cad48cdb23d1b9cd5769aaced960c8b2ba3c912c6e73c60d745d28826fbf5",
     "client-preload/unified-ui/native/stock_header_action.hpp": "24fe9bba4ed5d1c8de3f316aa1df843e7ba88951d1ad3b0c89f0c43e01289032",
-    "client-preload/unified-ui/native/stock_home_status.hpp": "61a2cc1bb043f2c51e679ec275e6cc7bf7740471a57fcdf3ae055e18395e1ca0",
+    "client-preload/unified-ui/native/stock_home_status.hpp": "11d0feb12894b180018a81b21d4ee6ab5ca12c7bad2470d32669ee75c45b5d84",
     "client-preload/unified-ui/native/stock_identification.hpp": "fe840b87b7d731b3c152ffb46de0c7bc0a8d478e51a4b4c767ea57c12cac9fcd",
     "client-preload/unified-ui/native/stock_identification_flow.hpp": "5dea042ba71e3349e3ff774b34993834294ec93b1db31b3a8a8e81bde0adcad3",
     "client-preload/unified-ui/native/stock_identity_edit.hpp": "4c45b0c9f26d264a0b8d80c3f323ace4b404742ac5f91c83dd000b2566fb5014",

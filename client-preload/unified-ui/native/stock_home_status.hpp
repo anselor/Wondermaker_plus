@@ -6,7 +6,7 @@
 namespace wmp_ui { namespace native {
 // Standalone Home presentation; transport and operation authority stay in Runtime.
 class StockHomeStatus {
- void*root_=nullptr,*action_=nullptr,*secondary_=nullptr;StockProgressPanel progress_;bool done_=false,enabled_=false;int width_=0;std::string rendered_title_,rendered_message_;
+ void*root_=nullptr,*action_=nullptr,*secondary_=nullptr;StockProgressPanel progress_;bool done_=false,enabled_=false;int width_=0,height_=0;std::string rendered_title_,rendered_message_;
  std::function<void()> primary_callback_,secondary_callback_;
  static void deleted(void*e)noexcept{try{
   auto*self=static_cast<StockHomeStatus*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));
@@ -32,7 +32,7 @@ public:
   const int w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent),h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
   if(w<360||h<200)return false;
   root_=stock_function<void*(*)(void*)>(lv_obj_create)(parent);if(!root_)return false;
-  stock_dialog_backdrop(root_);stock_object_place(root_,0,0,w,h);width_=w;
+  stock_dialog_backdrop(root_);stock_object_place(root_,0,0,w,h);width_=w;height_=h;
   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(root_,0xff3c3f43U,0);
   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(root_,255,0);
   if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(root_,&deleted,33,this)
@@ -46,13 +46,18 @@ public:
  }
  void prompt(const std::string&title,const std::string&message,
              const std::string&primary,std::function<void()> run={},
-             const std::string&secondary={},std::function<void()> back={}){
+             const std::string&secondary={},std::function<void()> back={},bool prominent_stop=false){
   if(!visible())return;
   primary_callback_=std::move(run);secondary_callback_=std::move(back);
+  const int action_height=prominent_stop?64:40;
+  stock_object_place(action_,prominent_stop?(width_-220)/2:width_-132,
+                     prominent_stop?(height_-64)*2/3:0,prominent_stop?220:124,action_height);
+  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(action_,0xffb42318U,0);
+  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(action_,prominent_stop?255:0,0);
   for(const auto& item:{std::make_pair(action_,primary),std::make_pair(secondary_,secondary)}){
    stock_function<void(*)(void*,unsigned)>(item.second.empty()?lv_obj_add_flag:lv_obj_clear_flag)(item.first,1);
    if(!item.second.empty())stock_header_action_caption(item.first,item.second,
-       item.first==action_?bool(primary_callback_):bool(secondary_callback_));
+       item.first==action_?bool(primary_callback_):bool(secondary_callback_),item.first==action_?action_height:40);
   }
   progress_.update({{"title",title},{"title_width",width_-(secondary.empty()?148:282)},
                     {"instruction",message},{"steps",Json::array()}});

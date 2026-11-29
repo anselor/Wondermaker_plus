@@ -29,7 +29,10 @@ The lift confirmation warns that Z is unhomed, asks you to verify clearance,
 and tells you to keep hands clear, watch the bed, and be ready to tap **Stop**.
 The first lift after a stall is limited to 25 mm. A separate confirmation
 continues toward 150 mm. Clear the obstruction after motion stops, then choose
-**Home Z** before resuming normal movement.
+**Home Z** before resuming normal movement. During the lift, use the large red
+**STOP** button below the progress text. The bed stops at the next guarded
+segment boundary. If the probe already reads as triggered before a segment,
+inspect the nozzle and plate, then choose **Retry Lift** when clear.
 
 Backend and touchscreen replay and ARM package checks passed offline.
 Physical stall response, probe stopping and overshoot, and rehoming are

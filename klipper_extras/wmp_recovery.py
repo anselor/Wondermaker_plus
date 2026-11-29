@@ -438,7 +438,7 @@ class BottomZ:
         sequence = gcmd.get_int('SEQUENCE', minval=0)
         record = self.clearance
         if (not ticket or ticket != record.get('ticket') or sequence != record.get('sequence')
-                or record.get('state') not in ('blocked', 'clear')
+                or record.get('state') not in ('blocked', 'clear', 'probe_already_triggered')
                 or gcmd.get('CONFIRM', '0') != '1'):
             raise gcmd.error('Review the current bed clearance prompt before lifting')
         initial = record['raised_mm']
@@ -485,7 +485,12 @@ class BottomZ:
                 lift_mm=requested, verified_travel_mm=travel,
                 stop_requested=lambda: self.clearance is not record or self.clearance_stop,
                 report_progress=lambda mm: record.update(raised_mm=initial + mm))
-            record['state'] = 'clear' if result in ('stopped', 'travel_limit') else 'contact'
+            if result in ('stopped', 'travel_limit'):
+                record['state'] = 'clear'
+            else:
+                record['state'] = 'probe_already_triggered' if result == 'probe_already_triggered' else 'contact'
+            logging.info('Bed clearance lift ended: %s at %.1f of %.1f mm',
+                         result, record['raised_mm'], record['target_mm'])
         except ClearanceStopped:
             if self.clearance is record:
                 record['state'] = 'clear'

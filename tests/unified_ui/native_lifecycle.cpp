@@ -1544,6 +1544,11 @@ int main(int argc,char**argv){
    wait_calls(command.calls,2);
    assert(command.script=="_WMP_RAISE_BED_CLEARANCE TICKET="+recovery_ticket+
           " CONFIRM=1 CLEAR_MM=150.000000 SEQUENCE=0");
+   publish("probe_already_triggered",1,0.,150.);
+   assert(find_action("RETRY LIFT")&&!find_action("HOME Z"));
+   fake::send(find_action("RETRY LIFT"),7);
+   assert(find_action("START LIFT"));
+   fake::send(find_action("BACK"),7);
    publish("raising",1,20.,150.);
    assert(find_action("STOP"));
    fake::send(find_action("STOP"),7);
