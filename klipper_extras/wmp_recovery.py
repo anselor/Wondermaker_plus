@@ -35,6 +35,10 @@ except ImportError:
     import wmp_tool_probe
 
 
+class ClearanceStopped(Exception):
+    """The operator stopped clearance before the next motion boundary."""
+
+
 class BottomSwitchMissed(Exception):
     """A drained native seek completed without a bottom switch trigger."""
 
@@ -323,14 +327,15 @@ class BottomZ:
 
     def handle_clearance_stop(self, request):
         ticket = request.get_str('ticket')
-        if (ticket != self.clearance.get('ticket')
+        sequence = request.get_int('sequence')
+        if (ticket != self.clearance.get('ticket') or sequence != self.clearance.get('sequence')
                 or self.clearance.get('state') not in ('raising', 'stopping')):
             raise request.error('Bed clearance lift is no longer active')
         self.clearance_stop = True
         self.clearance['state'] = 'stopping'
-        request.send({'ticket': ticket, 'state': 'stopping'})
+        request.send({'ticket': ticket, 'sequence': sequence, 'state': 'stopping'})
 
-    def _clearance_position(self):
+    def _clearance_position(self, require_xy=True):
         now = self.printer.get_reactor().monotonic()
         material = self.printer.lookup_object('wm_material', None)
         if (self.printer.is_shutdown() or material is None
@@ -349,7 +354,7 @@ class BottomZ:
             raise ValueError('Verify the mounted head before raising the bed')
         toolhead = self.printer.lookup_object('toolhead')
         axes = toolhead.get_status(now)['homed_axes']
-        if 'x' not in axes or 'y' not in axes or 'z' in axes:
+        if 'z' in axes or (require_xy and not all(axis in axes for axis in 'xy')):
             raise ValueError('The carriage position is unavailable or Z is already homed')
         mesh = self.printer.lookup_object('configfile').get_status(now)['settings']['bed_mesh']
         minimum, maximum = mesh['mesh_min'], mesh['mesh_max']
@@ -361,15 +366,16 @@ class BottomZ:
 
     def cmd_raise_clearance(self, gcmd):
         ticket = gcmd.get('TICKET', '')
+        sequence = gcmd.get_int('SEQUENCE', minval=0)
         record = self.clearance
-        if (not ticket or ticket != record.get('ticket')
+        if (not ticket or ticket != record.get('ticket') or sequence != record.get('sequence')
                 or record.get('state') not in ('blocked', 'clear')
                 or gcmd.get('CONFIRM', '0') != '1'):
             raise gcmd.error('Review the current bed clearance prompt before lifting')
         initial = record['raised_mm']
         requested = 150. - initial if initial < 150. else 25.
         try:
-            toolhead, (x, y) = self._clearance_position()
+            toolhead, (x, y) = self._clearance_position(require_xy=False)
             travel = gcmd.get_float('CLEAR_MM', minval=requested)
             minimum, maximum = toolhead.get_kinematics().rails[2].get_range()
             if not math.isfinite(travel) or initial + requested > maximum - minimum:
@@ -380,10 +386,21 @@ class BottomZ:
                 raise ValueError('The native guarded seek is unavailable')
         except (ValueError, KeyError, TypeError) as error:
             raise gcmd.error(str(error))
-        record.update(state='raising', target_mm=initial + requested)
+        record.update(state='raising', sequence=sequence + 1, target_mm=initial + requested)
         self.clearance_stop = False
+
+        def check_stop():
+            if self.clearance is not record or self.clearance_stop:
+                raise ClearanceStopped()
+
         try:
             toolhead.wait_moves()
+            check_stop()
+            axes = toolhead.get_status(self.printer.get_reactor().monotonic())['homed_axes']
+            if not all(axis in axes for axis in 'xy'):
+                self.xy_homing.cmd_home(gcmd, extra_guard=check_stop)
+            check_stop()
+            self._clearance_position()
             toolhead.manual_move([x, y, None], 20.)
             toolhead.wait_moves()
             if self.clearance is not record or self.clearance_stop:
@@ -397,6 +414,9 @@ class BottomZ:
                 stop_requested=lambda: self.clearance is not record or self.clearance_stop,
                 report_progress=lambda mm: record.update(raised_mm=initial + mm))
             record['state'] = 'clear' if result in ('stopped', 'travel_limit') else 'contact'
+        except ClearanceStopped:
+            if self.clearance is record:
+                record['state'] = 'clear'
         except (ValueError, KeyError, TypeError) as error:
             if self.clearance is record:
                 record['state'] = 'fault'
@@ -413,15 +433,22 @@ class BottomZ:
         attempt = self.calibration.executing or {}
         clearance_request = attempt.get('request', '') if attempt.get('clearance_recovery') else ''
         recovery_ticket = gcmd.get('RECOVERY_TICKET', '')
-        if recovery_ticket and (recovery_ticket != self.clearance.get('ticket')
-                                or self.clearance.get('state') not in ('clear', 'contact')
-                                or gcmd.get('CONFIRM', '0') != '1'):
-            raise gcmd.error('Confirm the obstruction is removed before homing Z')
+        receipt = None
+        if recovery_ticket:
+            if (recovery_ticket != self.clearance.get('ticket')
+                    or self.clearance.get('state') not in ('clear', 'contact')
+                    or gcmd.get_int('SEQUENCE', minval=0) != self.clearance.get('sequence')
+                    or gcmd.get('CONFIRM', '0') != '1'):
+                raise gcmd.error('Confirm the obstruction is removed before homing Z')
+            receipt = dict(self.clearance)
+            receipt['sequence'] += 1
         try:
             now = self.printer.get_reactor().monotonic()
             ps = self.printer.lookup_object('print_stats').get_status(now)
             paused = self.printer.lookup_object('pause_resume').get_status(now)['is_paused']
             body = self.printer.lookup_object('gcode_macro START_PRINT').get_status(now)['print_body_ready']
+            if receipt is not None and ps['state'] not in ('standby', 'complete', 'cancelled', 'error'):
+                raise gcmd.error('Clearance rehoming requires an idle printer')
             if self.active or paused or (ps['state'] == 'printing' and body):
                 raise gcmd.error('Cannot home Z at the bottom: ' + ('bottom-Z command already running' if self.active else 'pause_resume.is_paused=%r' % paused if paused else 'print_stats.state=printing and START_PRINT.print_body_ready=%r' % body))
             settings = self.printer.lookup_object('configfile').get_status(now)['settings']
@@ -460,7 +487,7 @@ class BottomZ:
                         raise gcmd.error('%s idle reset was not confirmed: value=%r; expected 1' % (name, observed))
             entered = True
             self.bottom_switch_missed = False
-            self.clearance = {}
+            self.clearance = dict(receipt, state='homing') if receipt is not None else {}
             self.active = True
             self.valid = False
             self.printer.lookup_object('toolhead').wait_moves()
@@ -472,7 +499,7 @@ class BottomZ:
                 native = self.printer.lookup_object('homing')
                 started = True
                 with self._native_bottom_reference(native, allow_missed=(
-                        bool(clearance_request)
+                        (bool(clearance_request) or receipt is not None)
                         and ps['state'] in ('standby', 'complete', 'cancelled', 'error'))):
                     try:
                         native.cmd_G28(self.gcode.create_gcode_command('G28', 'G28 Z', {'Z': '0'}))
@@ -488,11 +515,13 @@ class BottomZ:
                 self.gcode.run_script_from_command('STEPPER_DIAG_DISABLE CHIP=stepper_z')
             if missed:
                 self.bottom_switch_missed = True
-                self.clearance = dict(ticket=uuid.uuid4().hex, state='blocked',
-                                      request=clearance_request,
-                                      raised_mm=0., target_mm=0.)
+                if receipt is None:
+                    receipt = dict(ticket=uuid.uuid4().hex, request=clearance_request, sequence=0)
+                self.clearance = dict(receipt, state='blocked', raised_mm=0., target_mm=0.)
             else:
                 self.valid = True
+                if receipt is not None:
+                    self.clearance = dict(receipt, state='homed')
                 logging.info('WMP recovery: native bottom Z home complete; no XY or upward return')
                 gcmd.respond_info('WM+: Z homed at the bottom. The bed remains there; X/Y did not move.')
         except Exception:

@@ -18,14 +18,14 @@ class XYHoming:
         self.gcode.register_command('_WMP_HOME_XY', self.cmd_home,
                                     desc='Home Y, then X, then verify Y at a fixed X position')
 
-    def cmd_home(self, gcmd):
+    def cmd_home(self, gcmd, extra_guard=None):
         try:
             from .homing import Homing, HomingMove
         except ImportError:
             from homing import Homing, HomingMove
-        return self._home(gcmd, Homing, HomingMove)
+        return self._home(gcmd, Homing, HomingMove, extra_guard)
 
-    def _home(self, gcmd, Homing, HomingMove):
+    def _home(self, gcmd, Homing, HomingMove, extra_guard=None):
         printer = self.printer
         toolhead = printer.lookup_object('toolhead')
         kin = toolhead.get_kinematics()
@@ -68,6 +68,8 @@ class XYHoming:
                     'XY homing stopped; Y reference unverified; Z unchanged')
 
         def guard(label="between XY homing moves"):
+            if extra_guard is not None:
+                extra_guard()
             if (printer.is_shutdown() or getattr(printer, 'quick_stop_flag', False)
                     or printer.lookup_object('wm_material', None) is not material):
                 raise gcmd.error('XY homing interrupted')

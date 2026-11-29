@@ -414,8 +414,9 @@ public:
   if(ticket!=clearance_ticket_||!clearance_token(ticket))return;
   const auto raised=record.value("raised_mm",0.0);
   const auto remaining=raised<150.?150.-raised:25.;
-  const auto script=home?"_WMP_HOME_Z_BOTTOM RECOVERY_TICKET="+ticket+" CONFIRM=1":
-    "_WMP_RAISE_BED_CLEARANCE TICKET="+ticket+" CONFIRM=1 CLEAR_MM="+std::to_string(remaining);
+  const auto sequence=" SEQUENCE="+std::to_string(record.value("sequence",0));
+  const auto script=home?"_WMP_HOME_Z_BOTTOM RECOVERY_TICKET="+ticket+" CONFIRM=1"+sequence:
+    "_WMP_RAISE_BED_CLEARANCE TICKET="+ticket+" CONFIRM=1 CLEAR_MM="+std::to_string(remaining)+sequence;
   clearance_before_=record;clearance_rehome_=home;clearance_confirm_=clearance_confirm_home_=false;
   clearance_delivery_.store(1);
   if(!command_worker_||!command_http_||!command_worker_->submit(1,[this,script]{
@@ -426,11 +427,11 @@ public:
   }))clearance_delivery_.store(3);
   update_clearance(data);
  }
- void stop_clearance(){
+ void stop_clearance(int sequence){
   if(!off_worker_||!off_http_||!clearance_token(clearance_ticket_)||clearance_stop_delivery_.exchange(true))return;
   const auto ticket=clearance_ticket_;
-  if(!off_worker_->submit(0,[this,ticket]{
-   try{off_http_->post("/printer/wmp/bed_clearance/stop",Json{{"ticket",ticket}}.dump());}catch(...){}
+  if(!off_worker_->submit(0,[this,ticket,sequence]{
+   try{off_http_->post("/printer/wmp/bed_clearance/stop",Json{{"ticket",ticket},{"sequence",sequence}}.dump());}catch(...){}
    clearance_stop_delivery_.store(false);
   }))clearance_stop_delivery_.store(false);
  }
@@ -440,15 +441,14 @@ public:
   const auto record=data.value("bed_clearance",Json::object());
   const bool fresh=data.value("fresh",false)&&data.value("owner","")=="standalone";
   const auto delivery=clearance_delivery_.load();
+  const auto sequence=record.value("sequence",0);
   if(!fresh){
-   home_status_.prompt(title,"Waiting for printer status. If the bed is moving, Stop requests a halt after the current segment.",
-                       "STOP",[this]{stop_clearance();});
+   home_status_.prompt(title,"Waiting for printer status.",
+                       "STOP",[this,sequence]{stop_clearance(sequence);});
    return;
   }
   if(record.value("ticket","")!=clearance_ticket_){
-   if(clearance_rehome_&&data.value("z_reference_valid",false))
-    home_status_.prompt(title,"Z homing complete.","DONE",close);
-   else if(clearance_rehome_&&delivery==1)
+   if(clearance_rehome_&&delivery==1)
     home_status_.prompt(title,"Homing the bed at the bottom switch.","");
    else
     home_status_.prompt(title,"The recovery request ended. Check the printer before moving.","CLOSE",close);
@@ -460,10 +460,14 @@ public:
    const auto message="Raising bed for clearance\n"+std::to_string(int(record.value("raised_mm",0.0)))+
      " of "+std::to_string(int(record.value("target_mm",0.0)))+" mm";
    if(state=="stopping")home_status_.prompt(title,"Stopping after the current lift segment.","");
-   else home_status_.prompt(title,message,"STOP",[this]{stop_clearance();});
+   else home_status_.prompt(title,message,"STOP",[this,sequence]{stop_clearance(sequence);});
    return;
   }
-  if(delivery==1||(delivery==2&&record==clearance_before_)){
+  if(state=="homed"&&clearance_rehome_&&data.value("z_reference_valid",false)){
+   home_status_.prompt(title,"Z homing complete.","DONE",close);
+   return;
+  }
+  if(state=="homing"||delivery==1||(delivery==2&&record==clearance_before_)){
    home_status_.prompt(title,clearance_rehome_?"Homing the bed at the bottom switch.":"Waiting for the guarded lift to start.","");
    return;
   }
@@ -480,7 +484,7 @@ public:
    const auto raised=record.value("raised_mm",0.0);
    const auto amount=int(raised<150.?150.-raised:25.);
    home_status_.prompt(title,"Confirm there is "+std::to_string(amount)+
-    " mm of clear upward travel, the carriage path is clear, and you can watch the lift.",
+    " mm of clear upward travel and a clear carriage path. The printer may home X/Y first. Stay and watch the lift.",
     "START LIFT",[this,record]{submit_clearance(record,false);},"BACK",[this]{clearance_confirm_=false;update_clearance(stock_snapshot());});
    return;
   }

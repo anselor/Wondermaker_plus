@@ -1456,11 +1456,17 @@ int main(int argc,char**argv){
   struct CancelWire:Http{std::atomic<unsigned>calls{0};Json sent;
    std::string post(const std::string&path,const std::string&body)override{assert(path=="/printer/wmp/calibration/cancel");sent=Json::parse(body);++calls;auto reply=sent;reply["state"]="requested";return Json{{"result",reply}}.dump();}
   } cancel;
-  Http wire,preview,off;Port clock;wmp_openace::UiChannel ch;Runtime home(wire,clock,ch);
+  struct StopWire:Http{std::atomic<unsigned>calls{0};Json sent;
+   std::string post(const std::string&path,const std::string&body)override{
+    assert(path=="/printer/wmp/bed_clearance/stop");sent=Json::parse(body);++calls;return "{}";
+   }
+  } off;
+  Http wire,preview;Port clock;wmp_openace::UiChannel ch;Runtime home(wire,clock,ch);
   home.enable_background(command,preview,off);home.enable_calibration_cancel(cancel);
   auto ready=data;ready["fresh"]=true;ready["owner"]="standalone";ready["job"]={{"state","idle"}};
   const std::string session(32,'a');ready["calibration_session"]=session;ready["calibration_failed"]="";ready["calibration_active"]=false;
   ready["calibration_ticket_protocol"]=1;ready["calibration_next_ticket"]="1";ready["calibration_cancel_protocol"]=2;ready["homing_operation_protocol"]=1;ready["calibration_attempt"]=Json::object();
+  if(action==14)ready["bed_clearance_protocol"]=1;
   for(auto key:{"filament_operation","toolhead_operation","operation"})ready.erase(key);
   RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);
   auto*button=fake::make(fake::screen);fake::Event click{button,7,reinterpret_cast<void*>(action)};
@@ -1480,7 +1486,7 @@ int main(int argc,char**argv){
   assert(RuntimeReceiptTest::home_delivered(home)&&command.calls==1);
   const auto request=RuntimeReceiptTest::calibration_request(home);
   const char*encoded[]={"4732382058","4732382059","47323820582059","473238205a","473238"};
-  assert(command.script=="_WMP_HOME_COMMAND HEX="+std::string(encoded[action-10])+" SESSION="+session+" REQUEST="+request+" TICKET=1 SEQUENCE=0");
+  assert(command.script=="_WMP_HOME_COMMAND HEX="+std::string(encoded[action-10])+" SESSION="+session+" REQUEST="+request+" TICKET=1 SEQUENCE=0"+(action==14?" CLEARANCE_RECOVERY=1":""));
   home.update_home();assert(home.stock_calibration_reserved()); // HTTP success is not result authority.
   unsigned layouts=0;for(const auto&node:fake::nodes)layouts+=node->layout_updates;
   for(unsigned tick=0;tick<10;++tick){home.update_home();}
@@ -1499,7 +1505,7 @@ int main(int argc,char**argv){
   if(action==14){
    const auto recovery_ticket=std::string(32,'d');
    ready["calibration_attempt"]["cancel_requested"]=false;
-   ready["bed_clearance"]={{"ticket",recovery_ticket},{"request",request},{"state","blocked"},{"raised_mm",0.},{"target_mm",0.}};
+   ready["bed_clearance"]={{"ticket",recovery_ticket},{"request",request},{"state","blocked"},{"sequence",0},{"raised_mm",0.},{"target_mm",0.}};
    RuntimeReceiptTest::close_home(home);
    RuntimeReceiptTest::waiting_home(home,session,request,"1");
    RuntimeReceiptTest::deliver_home(home);
@@ -1515,7 +1521,49 @@ int main(int argc,char**argv){
    assert(find_action("START LIFT")&&find_action("BACK")&&command.calls==1);
    fake::send(find_action("BACK"),7);
    assert(find_action("RAISE BED"));
-   fake::send(find_action("CLOSE"),7);
+   auto wait_calls=[](const std::atomic<unsigned>&calls,unsigned count){
+    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    while(calls<count&&std::chrono::steady_clock::now()<until)std::this_thread::yield();
+    assert(calls==count);
+   };
+   const auto publish=[&](const char*state,int sequence,double raised,double target){
+    auto&receipt=ready["bed_clearance"];
+    receipt.update(Json{{"state",state},{"sequence",sequence},{"raised_mm",raised},{"target_mm",target}});
+    RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);
+    home.update_home();
+   };
+   fake::send(find_action("RAISE BED"),7);
+   fake::send(find_action("START LIFT"),7);
+   wait_calls(command.calls,2);
+   assert(command.script=="_WMP_RAISE_BED_CLEARANCE TICKET="+recovery_ticket+
+          " CONFIRM=1 CLEAR_MM=150.000000 SEQUENCE=0");
+   publish("raising",1,20.,150.);
+   assert(find_action("STOP"));
+   fake::send(find_action("STOP"),7);
+   wait_calls(off.calls,1);
+   assert(off.sent["ticket"]==recovery_ticket&&off.sent["sequence"]==1);
+   publish("stopping",1,20.,150.);
+   assert(!find_action("STOP")&&!find_action("HOME Z"));
+   publish("clear",1,22.,150.);
+   assert(find_action("RAISE MORE")&&find_action("HOME Z"));
+   fake::send(find_action("RAISE MORE"),7);
+   fake::send(find_action("START LIFT"),7);
+   wait_calls(command.calls,3);
+   assert(command.script=="_WMP_RAISE_BED_CLEARANCE TICKET="+recovery_ticket+
+          " CONFIRM=1 CLEAR_MM=128.000000 SEQUENCE=1");
+   publish("contact",2,24.,150.);
+   assert(!find_action("RAISE MORE")&&find_action("HOME Z"));
+   fake::send(find_action("HOME Z"),7);
+   assert(find_action("BACK"));
+   fake::send(find_action("HOME Z"),7);
+   wait_calls(command.calls,4);
+   assert(command.script=="_WMP_HOME_Z_BOTTOM RECOVERY_TICKET="+recovery_ticket+" CONFIRM=1 SEQUENCE=2");
+   publish("homing",3,24.,150.);
+   assert(!find_action("DONE"));
+   ready["z_reference_valid"]=true;
+   publish("homed",3,24.,150.);
+   assert(find_action("DONE"));
+   fake::send(find_action("DONE"),7);
    assert(!home.home_active());
    fake::del(button);
    continue;
