@@ -11,6 +11,15 @@ on stock travel) or higher, within independently verified upward travel. These
 are relative distances because the starting Z coordinate is unknown. Travel,
 speed, and sustained probe arming need physical qualification.
 
+## Recovery flow
+
+The offline controller exposes the messages, available actions, and distance
+from completed lift segments. It covers the missed-switch prompt, explicit
+clearance confirmation, lift/Stop, contact, Raise More and Home Z. It targets
+150 mm on the first lift and offers another 25 mm afterward. A Stop before
+halfway lets the user request the remainder. Each request rechecks the
+upward travel budget from the current physical position.
+
 ## Remaining R4 integration
 
 - Capture bottom seek outcomes at the native endstop wait boundary. Stock

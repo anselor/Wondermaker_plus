@@ -3,7 +3,8 @@
 import math
 
 
-def raise_for_clearance(printer, homing_move, *, clearance_confirmed, lift_mm, verified_travel_mm, stop_requested):
+def raise_for_clearance(printer, homing_move, *, clearance_confirmed, lift_mm, verified_travel_mm, stop_requested,
+                        report_progress=lambda mm: None):
     """Run a probe-guarded lift with a temporary coordinate and no XY travel.
 
     The caller must own idle motion, verify near-bottom clearance, and establish
@@ -64,6 +65,7 @@ def raise_for_clearance(printer, homing_move, *, clearance_confirmed, lift_mm, v
             finally:
                 probe.probe_finish(move)
                 toolhead.wait_moves()
+            report_progress(maximum - target[2])
         return "travel_limit"
     except Exception:
         printer.invoke_shutdown("Guarded bed clearance failed; Z position remains unknown")
