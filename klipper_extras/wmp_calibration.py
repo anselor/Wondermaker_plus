@@ -851,6 +851,10 @@ class CalibrationCommands:
                     elif execute is not None:
                         execute()  # Raw Home retains the original parsed G28 object.
                     else:
+                        if (operation == 'home' and command in ('G28', 'G28 Z')
+                                and gcmd.get('CLEARANCE_RECOVERY', '0') == '1'
+                                and attempt is not None and re.fullmatch('[0-9a-f]{32}', request)):
+                            attempt['clearance_recovery'] = True
                         self.gcode.run_script_from_command(command)
                     # A soft coupling fault is not a completed measurement.
                     # Check it before the type's atomic checkpoint can publish.

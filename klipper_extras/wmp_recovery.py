@@ -410,6 +410,13 @@ class BottomZ:
         # A preflight refusal has performed no homing. Only a failed started
         # home invalidates physical position and must retire queued movement.
         entered = started = False
+        attempt = self.calibration.executing or {}
+        clearance_request = attempt.get('request', '') if attempt.get('clearance_recovery') else ''
+        recovery_ticket = gcmd.get('RECOVERY_TICKET', '')
+        if recovery_ticket and (recovery_ticket != self.clearance.get('ticket')
+                                or self.clearance.get('state') not in ('clear', 'contact')
+                                or gcmd.get('CONFIRM', '0') != '1'):
+            raise gcmd.error('Confirm the obstruction is removed before homing Z')
         try:
             now = self.printer.get_reactor().monotonic()
             ps = self.printer.lookup_object('print_stats').get_status(now)
@@ -465,7 +472,7 @@ class BottomZ:
                 native = self.printer.lookup_object('homing')
                 started = True
                 with self._native_bottom_reference(native, allow_missed=(
-                        gcmd.get('CLEARANCE_RECOVERY', '0') == '1'
+                        bool(clearance_request)
                         and ps['state'] in ('standby', 'complete', 'cancelled', 'error'))):
                     try:
                         native.cmd_G28(self.gcode.create_gcode_command('G28', 'G28 Z', {'Z': '0'}))
@@ -482,12 +489,12 @@ class BottomZ:
             if missed:
                 self.bottom_switch_missed = True
                 self.clearance = dict(ticket=uuid.uuid4().hex, state='blocked',
+                                      request=clearance_request,
                                       raised_mm=0., target_mm=0.)
-                gcmd.respond_info('The bed could not reach the bottom switch.')
-                return
-            self.valid = True
-            logging.info('WMP recovery: native bottom Z home complete; no XY or upward return')
-            gcmd.respond_info('WM+: Z homed at the bottom. The bed remains there; X/Y did not move.')
+            else:
+                self.valid = True
+                logging.info('WMP recovery: native bottom Z home complete; no XY or upward return')
+                gcmd.respond_info('WM+: Z homed at the bottom. The bed remains there; X/Y did not move.')
         except Exception:
             if entered:
                 self.valid = False
@@ -497,6 +504,8 @@ class BottomZ:
         finally:
             if entered:
                 self.active = False
+        if missed:
+            raise gcmd.error('The bed could not reach the bottom switch.')
 
 
 def load_config(config):

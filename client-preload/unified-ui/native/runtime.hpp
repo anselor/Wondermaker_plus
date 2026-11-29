@@ -56,7 +56,11 @@ class Runtime {
  CalibrationBinding calibration_binding_;
  bool guide_calibration_=false;
  StockHomeStatus home_status_;bool home_active_=false,home_delivery_finished_=false,home_terminal_=false;
- std::string home_axes_,home_error_;
+ std::string home_axes_,home_error_,clearance_ticket_;
+ bool clearance_confirm_=false,clearance_rehome_=false,clearance_confirm_home_=false;
+ std::atomic<int> clearance_delivery_{0};
+ std::atomic<bool> clearance_stop_delivery_{false};
+ Json clearance_before_;
  bool calibration_reserved_=false,calibration_queued_=false,calibration_running_=false,calibration_save_sent_=false,calibration_cancel_requested_=false;
 
 #ifdef WMP_NATIVE_TEST
@@ -71,7 +75,7 @@ public:
    calibration_status_.back=[this]{leave_stock_calibration();};
    calibration_status_.cancel=[this]{request_calibration_cancel();};
    home_status_.cancel=[this]{request_calibration_cancel();};
-   home_status_.done=[this]{if(home_terminal_){home_status_.close();home_active_=false;}};
+   home_status_.done=[this]{if(home_terminal_){home_status_.close();home_active_=false;clearance_ticket_.clear();}};
    scrub_.cancel_requested=[this]{return request_calibration_cancel();};
    guide_calibration_status_.back=[this]{
     // Leave the result without declaring setup complete or cancelling motion.
@@ -316,7 +320,8 @@ public:
   CalibrationBinding binding;
   {std::lock_guard<std::mutex>lock(mutex_);binding=calibration_binding_;home_delivery_finished_=false;home_error_.clear();calibration_queued_=true;}
   std::string encoded;constexpr char hex[]="0123456789abcdef";for(unsigned char c:command){encoded+=hex[c>>4];encoded+=hex[c&15];}
-  const auto script="_WMP_HOME_COMMAND HEX="+encoded+" SESSION="+binding.session+" REQUEST="+binding.request+" TICKET="+binding.ticket+" SEQUENCE=0";
+  const auto script="_WMP_HOME_COMMAND HEX="+encoded+" SESSION="+binding.session+" REQUEST="+binding.request+" TICKET="+binding.ticket+" SEQUENCE=0"
+    +((action>=13&&data.value("bed_clearance_protocol",0)==1)?" CLEARANCE_RECOVERY=1":"");
   const bool queued=command_worker_->submit(1,[this,binding,script]{
    std::string error;
    try{auto reply=Json::parse(command_http_->post("/printer/gcode/script",Json{{"script",script}}.dump()));
@@ -357,7 +362,10 @@ public:
    }
   }
   if(!home_active_)return;
-  if(home_terminal_)return;
+  if(home_terminal_){
+   if(!clearance_ticket_.empty())update_clearance(data);
+   return;
+  }
   CalibrationBinding binding;bool delivered=false,cancel_requested=false,cancel_available=false;std::string error,cancel_message;
   {std::lock_guard<std::mutex>lock(mutex_);binding=calibration_binding_;delivered=home_delivery_finished_;error=home_error_;
    cancel_requested=calibration_cancel_requested_;cancel_available=calibration_cancel_available_locked(data);
@@ -373,6 +381,15 @@ public:
   if(delivered&&(stopped||restarted)){
    std::lock_guard<std::mutex>lock(mutex_);calibration_reserved_=calibration_queued_=calibration_running_=false;home_terminal_=true;
   }
+  const auto recovery=data.value("bed_clearance",Json::object());
+  if(home_terminal_&&matches&&state=="failed"&&recovery.value("request","")==binding.request
+     &&recovery.value("state","")=="blocked"&&clearance_token(recovery.value("ticket",""))){
+   clearance_ticket_=recovery.value("ticket","");
+   clearance_confirm_=clearance_rehome_=clearance_confirm_home_=false;
+   clearance_delivery_.store(0);
+   update_clearance(data);
+   return;
+  }
   std::string message="Homing in progress. Cancel stops at the next safe boundary.";
   if(!fresh)message="Printer status is unavailable. Waiting for confirmation; no retry was sent.";
   else if(restarted)message="Klipper restarted. The homing result could not be confirmed. Home again before moving.";
@@ -385,6 +402,101 @@ public:
   }else if(cancel_requested)message=cancel_message.empty()?"Cancellation requested. Waiting for the printer to stop.":cancel_message;
   else if(!error.empty())message=error;
   home_status_.update("Home "+home_axes_,message,home_terminal_,cancel_available);
+ }
+ static bool clearance_token(const std::string&ticket){
+  return ticket.size()==32&&ticket.find_first_not_of("0123456789abcdef")==std::string::npos;
+ }
+ void submit_clearance(const Json&record,bool home){
+  const auto data=stock_snapshot();
+  if(!data.value("fresh",false)||data.value("owner","")!="standalone"
+     ||data.value("bed_clearance",Json::object())!=record||clearance_delivery_.load()==1)return;
+  const auto ticket=record.value("ticket","");
+  if(ticket!=clearance_ticket_||!clearance_token(ticket))return;
+  const auto raised=record.value("raised_mm",0.0);
+  const auto remaining=raised<150.?150.-raised:25.;
+  const auto script=home?"_WMP_HOME_Z_BOTTOM RECOVERY_TICKET="+ticket+" CONFIRM=1":
+    "_WMP_RAISE_BED_CLEARANCE TICKET="+ticket+" CONFIRM=1 CLEAR_MM="+std::to_string(remaining);
+  clearance_before_=record;clearance_rehome_=home;clearance_confirm_=clearance_confirm_home_=false;
+  clearance_delivery_.store(1);
+  if(!command_worker_||!command_http_||!command_worker_->submit(1,[this,script]{
+   try{
+    const auto reply=Json::parse(command_http_->post("/printer/gcode/script",Json{{"script",script}}.dump()));
+    clearance_delivery_.store(reply.contains("error")?3:2);
+   }catch(...){clearance_delivery_.store(4);}
+  }))clearance_delivery_.store(3);
+  update_clearance(data);
+ }
+ void stop_clearance(){
+  if(!off_worker_||!off_http_||!clearance_token(clearance_ticket_)||clearance_stop_delivery_.exchange(true))return;
+  const auto ticket=clearance_ticket_;
+  if(!off_worker_->submit(0,[this,ticket]{
+   try{off_http_->post("/printer/wmp/bed_clearance/stop",Json{{"ticket",ticket}}.dump());}catch(...){}
+   clearance_stop_delivery_.store(false);
+  }))clearance_stop_delivery_.store(false);
+ }
+ void update_clearance(const Json&data){
+  const std::string title="Raise bed for clearance";
+  const auto close=[this]{home_status_.close();home_active_=false;clearance_ticket_.clear();};
+  const auto record=data.value("bed_clearance",Json::object());
+  const bool fresh=data.value("fresh",false)&&data.value("owner","")=="standalone";
+  const auto delivery=clearance_delivery_.load();
+  if(!fresh){
+   home_status_.prompt(title,"Waiting for printer status. If the bed is moving, Stop requests a halt after the current segment.",
+                       "STOP",[this]{stop_clearance();});
+   return;
+  }
+  if(record.value("ticket","")!=clearance_ticket_){
+   if(clearance_rehome_&&data.value("z_reference_valid",false))
+    home_status_.prompt(title,"Z homing complete.","DONE",close);
+   else if(clearance_rehome_&&delivery==1)
+    home_status_.prompt(title,"Homing the bed at the bottom switch.","");
+   else
+    home_status_.prompt(title,"The recovery request ended. Check the printer before moving.","CLOSE",close);
+   return;
+  }
+  const auto state=record.value("state","");
+  const bool active=state=="raising"||state=="stopping";
+  if(active){
+   const auto message="Raising bed for clearance\n"+std::to_string(int(record.value("raised_mm",0.0)))+
+     " of "+std::to_string(int(record.value("target_mm",0.0)))+" mm";
+   if(state=="stopping")home_status_.prompt(title,"Stopping after the current lift segment.","");
+   else home_status_.prompt(title,message,"STOP",[this]{stop_clearance();});
+   return;
+  }
+  if(delivery==1||(delivery==2&&record==clearance_before_)){
+   home_status_.prompt(title,clearance_rehome_?"Homing the bed at the bottom switch.":"Waiting for the guarded lift to start.","");
+   return;
+  }
+  if(delivery==4&&record==clearance_before_){
+   home_status_.prompt(title,"Delivery is unconfirmed. Check printer status before retrying.","CLOSE",close);
+   return;
+  }
+  if(clearance_confirm_home_){
+   home_status_.prompt(title,"Confirm the debris and your hands are clear before lowering the bed.",
+    "HOME Z",[this,record]{submit_clearance(record,true);},"BACK",[this]{clearance_confirm_home_=false;update_clearance(stock_snapshot());});
+   return;
+  }
+  if(clearance_confirm_){
+   const auto raised=record.value("raised_mm",0.0);
+   const auto amount=int(raised<150.?150.-raised:25.);
+   home_status_.prompt(title,"Confirm there is "+std::to_string(amount)+
+    " mm of clear upward travel, the carriage path is clear, and you can watch the lift.",
+    "START LIFT",[this,record]{submit_clearance(record,false);},"BACK",[this]{clearance_confirm_=false;update_clearance(stock_snapshot());});
+   return;
+  }
+  const auto confirm=[this]{clearance_confirm_=true;update_clearance(stock_snapshot());};
+  const auto confirm_home=[this]{clearance_confirm_home_=true;update_clearance(stock_snapshot());};
+  if(state=="blocked")
+   home_status_.prompt(title,delivery==3?"The lift was refused. Check the carriage position and mounted head.":
+    "The bed could not reach the bottom switch. Something may be blocking it.","RAISE BED",confirm,"CLOSE",close);
+  else if(state=="clear")
+   home_status_.prompt(title,delivery==3?"The requested move was refused. Check the printer.":
+    "Bed stopped. Clear the debris below the bed.","HOME Z",confirm_home,"RAISE MORE",confirm);
+  else if(state=="contact")
+   home_status_.prompt(title,"The nozzle probe triggered. Inspect the plate and clear the debris before homing.",
+    "HOME Z",confirm_home,"CLOSE",close);
+  else
+   home_status_.prompt(title,"Bed recovery stopped because of a motion fault.","CLOSE",close);
  }
  bool begin_guide_calibration(void*start_button){
   onboarding_=true;
@@ -1187,7 +1299,7 @@ public:
    }
    {std::string message;{std::lock_guard<std::mutex>lock(mutex_);message.swap(off_message_);}if(!message.empty())stock_filament_.message(message);}
    const auto&gui_data=gui_snapshot();
-   if((home_active_&&!home_terminal_)||gui_status_.changed())update_home(gui_data);
+   if(home_active_||gui_status_.changed())update_home(gui_data);
    auto snapshot=channel_.latest();int req=requested_.exchange(-1);
    const std::string service_action=req>=30&&req<=33?"nozzle":req>=20&&req<=27?(req<24?"load":"unload"):"";
    if(service_action=="nozzle"){

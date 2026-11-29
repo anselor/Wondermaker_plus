@@ -238,6 +238,7 @@ struct RuntimeReceiptTest {
   r.calibration_reserved_=true;r.home_active_=true;r.home_terminal_=false;r.home_delivery_finished_=false;r.home_axes_="X";
   assert(r.home_status_.show(fake::sys));
  }
+ static void deliver_home(Runtime&r){r.home_delivery_finished_=true;}
  static bool home_delivered(Runtime&r){std::lock_guard<std::mutex>lock(r.mutex_);return r.home_delivery_finished_;}
  static bool home_terminal(const Runtime&r){return r.home_terminal_;}
  static void close_home(Runtime&r){r.home_status_.close();r.home_active_=false;}
@@ -1495,6 +1496,30 @@ int main(int argc,char**argv){
   auto stale=ready;stale["fresh"]=false;RuntimeReceiptTest::adoption_status(home,stale,Json::object(),clock.now);home.update_home();assert(!RuntimeReceiptTest::home_terminal(home));
   auto foreign=ready;foreign["calibration_attempt"]["request"]=std::string(32,'f');RuntimeReceiptTest::adoption_status(home,foreign,Json::object(),clock.now);home.update_home();assert(!RuntimeReceiptTest::home_terminal(home)&&home.stock_calibration_reserved());
   RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);home.update_home();assert(RuntimeReceiptTest::home_terminal(home)&&!home.stock_calibration_reserved());
+  if(action==14){
+   const auto recovery_ticket=std::string(32,'d');
+   ready["calibration_attempt"]["cancel_requested"]=false;
+   ready["bed_clearance"]={{"ticket",recovery_ticket},{"request",request},{"state","blocked"},{"raised_mm",0.},{"target_mm",0.}};
+   RuntimeReceiptTest::close_home(home);
+   RuntimeReceiptTest::waiting_home(home,session,request,"1");
+   RuntimeReceiptTest::deliver_home(home);
+   RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);
+   home.update_home();
+   auto*panel=fake::sys->children.back();
+   auto find_action=[&](const char*label)->fake::Node*{
+    for(auto*n:panel->children)if(!(n->flags&1)&&!n->children.empty()&&n->children[0]->text==label)return n;
+    return nullptr;
+   };
+   assert(find_action("RAISE BED")&&find_action("CLOSE"));
+   fake::send(find_action("RAISE BED"),7);
+   assert(find_action("START LIFT")&&find_action("BACK")&&command.calls==1);
+   fake::send(find_action("BACK"),7);
+   assert(find_action("RAISE BED"));
+   fake::send(find_action("CLOSE"),7);
+   assert(!home.home_active());
+   fake::del(button);
+   continue;
+  }
   assert(cancel_button->children[0]->text=="DONE");fake::send(cancel_button,7);assert(!home.home_active());
   if(action<=12){
    ready["calibration_next_ticket"]="2";RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);

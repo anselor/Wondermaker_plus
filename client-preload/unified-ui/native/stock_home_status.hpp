@@ -6,24 +6,27 @@
 namespace wmp_ui { namespace native {
 // Standalone Home presentation; transport and operation authority stay in Runtime.
 class StockHomeStatus {
- void*root_=nullptr,*action_=nullptr;StockProgressPanel progress_;bool done_=false,enabled_=false;int width_=0;std::string rendered_title_,rendered_message_;
+ void*root_=nullptr,*action_=nullptr,*secondary_=nullptr;StockProgressPanel progress_;bool done_=false,enabled_=false;int width_=0;std::string rendered_title_,rendered_message_;
+ std::function<void()> primary_callback_,secondary_callback_;
  static void deleted(void*e)noexcept{try{
   auto*self=static_cast<StockHomeStatus*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));
-  if(self&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==self->root_)self->root_=self->action_=nullptr;
+  if(self&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==self->root_)self->root_=self->action_=self->secondary_=nullptr;
  }catch(...){} }
  static void pressed(void*e)noexcept{try{
   auto*self=static_cast<StockHomeStatus*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));
-  if(!self||!self->visible()||!self->enabled_||stock_function<int(*)(void*)>(lv_event_get_code)(e)!=7
-     ||stock_function<void*(*)(void*)>(lv_event_get_target)(e)!=self->action_)return;
+  if(!self||!self->visible()||stock_function<int(*)(void*)>(lv_event_get_code)(e)!=7)return;
+  const auto target=stock_function<void*(*)(void*)>(lv_event_get_target)(e);
+  if((target!=self->action_&&target!=self->secondary_)||!stock_object_valid(target)
+     ||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1))return;
   auto*p=self->root_;auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);bool visible=false;
   for(unsigned depth=0;p&&depth<20;++depth){if(!stock_object_valid(p)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(p,1))return;if(p==layer){visible=true;break;}p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);}
-  if(!visible||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(self->action_,128))return;
-  auto callback=self->done_?self->done:self->cancel;if(callback)callback();
+  if(!visible||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(target,128))return;
+  auto callback=target==self->secondary_?self->secondary_callback_:self->primary_callback_;if(callback)callback();
  }catch(...){} }
 public:
  std::function<void()>cancel,done;
  bool visible()const{return stock_object_valid(root_);}
- void close(){rendered_title_.clear();rendered_message_.clear();done_=enabled_=false;progress_.close();auto*p=root_;root_=action_=nullptr;if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);}
+ void close(){rendered_title_.clear();rendered_message_.clear();done_=enabled_=false;progress_.close();auto*p=root_;root_=action_=secondary_=nullptr;if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);}
  bool show(void*parent){
   close();if(!stock_object_valid(parent))return false;
   const int w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent),h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
@@ -36,14 +39,29 @@ public:
      ||!progress_.attach(root_,0,0,w,h)){close();return false;}
   action_=stock_header_action(root_,"CANCEL",w-132,0,124);
   if(!action_||!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(action_,&pressed,7,this)){close();return false;}
+  secondary_=stock_header_action(root_,"",w-266,0,124);
+  if(!secondary_||!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(secondary_,&pressed,7,this)){close();return false;}
+  stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(secondary_,1);
   return true;
+ }
+ void prompt(const std::string&title,const std::string&message,
+             const std::string&primary,std::function<void()> run={},
+             const std::string&secondary={},std::function<void()> back={}){
+  if(!visible())return;
+  primary_callback_=std::move(run);secondary_callback_=std::move(back);
+  for(const auto& item:{std::make_pair(action_,primary),std::make_pair(secondary_,secondary)}){
+   stock_function<void(*)(void*,unsigned)>(item.second.empty()?lv_obj_add_flag:lv_obj_clear_flag)(item.first,1);
+   if(!item.second.empty())stock_header_action_caption(item.first,item.second,
+       item.first==action_?bool(primary_callback_):bool(secondary_callback_));
+  }
+  progress_.update({{"title",title},{"title_width",width_-(secondary.empty()?148:282)},
+                    {"instruction",message},{"steps",Json::array()}});
  }
  void update(const std::string&title,const std::string&message,bool terminal,bool cancel_available){
   if(!visible())return;
   if(rendered_title_==title&&rendered_message_==message&&done_==terminal&&enabled_==(terminal||cancel_available))return;
   rendered_title_=title;rendered_message_=message;done_=terminal;enabled_=terminal||cancel_available;
-  stock_header_action_caption(action_,terminal?"DONE":"CANCEL",enabled_);
-  progress_.update({{"title",title},{"title_width",width_-148},{"instruction",message},{"steps",Json::array()}});
+  prompt(title,message,terminal?"DONE":"CANCEL",enabled_?(terminal?done:cancel):std::function<void()>{});
  }
 };
 // Frozen XYZ screen click ids. Invalid/stale/hidden controls never dispatch.
