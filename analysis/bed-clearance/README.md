@@ -23,7 +23,9 @@ For the vendor **ZRU-C016** platform-lowering stall, Klipper shuts down as
 usual. On an idle standalone printer the touchscreen offers **RESTART**.
 An explicit firmware restart carries a one-use, short-lived hint into the new
 Klipper instance and presents the same guarded lift for review. The new
-instance must independently pass the normal idle, attachment, and confirmed
+instance first offers a 25 mm lift, followed by a separate review to continue
+toward 150 mm. The operator stays at the printer, watches the bed, and has
+Stop available during the lift. The printer must pass the normal idle, attachment, and confirmed
 clearance checks before any motion. Active print stalls and unrelated shutdowns
 keep their usual recovery behavior.
 

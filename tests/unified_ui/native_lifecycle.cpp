@@ -1586,9 +1586,22 @@ int main(int argc,char**argv){
    home.update_home();
    panel=fake::sys->children.back();
    assert(find_action("RAISE BED")&&!find_action("RESTART")&&command.calls==5);
+   fake::send(find_action("RAISE BED"),7);
+   fake::send(find_action("START LIFT"),7);
+   wait_calls(command.calls,6);
+   assert(command.script=="_WMP_RAISE_BED_CLEARANCE TICKET="+std::string(32,'f')+
+          " CONFIRM=1 CLEAR_MM=25.000000 SEQUENCE=0");
+   publish("clear",1,25.,25.);
+   assert(find_action("RAISE MORE"));
+   fake::send(find_action("RAISE MORE"),7);
+   fake::send(find_action("START LIFT"),7);
+   wait_calls(command.calls,7);
+   assert(command.script=="_WMP_RAISE_BED_CLEARANCE TICKET="+std::string(32,'f')+
+          " CONFIRM=1 CLEAR_MM=125.000000 SEQUENCE=1");
+   publish("contact",2,27.,150.);
    fake::send(find_action("CLOSE"),7);
    home.update_home();
-   assert(!home.home_active()&&command.calls==5);
+   assert(!home.home_active()&&command.calls==7);
    fake::del(button);
    continue;
   }

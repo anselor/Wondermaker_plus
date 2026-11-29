@@ -206,7 +206,7 @@ class BottomZ:
     def _handle_shutdown(self):
         self._invalidate()
         message, state = self.printer.get_state_message()
-        if message == self.PLATFORM_STALL and state == 'shutdown':
+        if state == 'shutdown' and message.startswith('ZRU-C016:'):
             self.platform_stall_pending = self._standalone_clearance_idle()
 
     def _platform_stall_path(self):
@@ -442,7 +442,10 @@ class BottomZ:
                 or gcmd.get('CONFIRM', '0') != '1'):
             raise gcmd.error('Review the current bed clearance prompt before lifting')
         initial = record['raised_mm']
-        requested = 150. - initial if initial < 150. else 25.
+        if record.get('origin') == 'platform_stall' and initial < 25.:
+            requested = 25. - initial
+        else:
+            requested = 150. - initial if initial < 150. else 25.
         try:
             toolhead, (x, y) = self._clearance_position(require_xy=False)
             travel = gcmd.get_float('CLEAR_MM', minval=requested)

@@ -78,6 +78,21 @@ class CommandFlowTests(unittest.TestCase):
             owner.handle_clearance_stop(stop)
         self.assertFalse(owner.clearance_stop)
 
+    def test_platform_stall_reviews_first_25_mm_then_the_rest(self):
+        motion = CommandMotion("open")
+        owner = BottomZ.__new__(BottomZ)
+        owner.printer = motion
+        owner.clearance = dict(ticket="review", sequence=0, state="blocked",
+                               origin="platform_stall", raised_mm=0., target_mm=0.)
+        owner._clearance_position = lambda require_xy=True: (motion, (140., 135.))
+        owner.cmd_raise_clearance(Request(TICKET="review", SEQUENCE=0, CONFIRM="1",
+                                          CLEAR_MM=25.))
+        self.assertEqual(owner.clearance["raised_mm"], 25.)
+        self.assertEqual(len(motion.moves), 13)
+        owner.cmd_raise_clearance(Request(TICKET="review", SEQUENCE=1, CONFIRM="1",
+                                          CLEAR_MM=125.))
+        self.assertEqual(owner.clearance["raised_mm"], 150.)
+
 
 if __name__ == "__main__":
     unittest.main()

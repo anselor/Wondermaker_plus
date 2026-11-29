@@ -465,14 +465,18 @@ public:
  static bool clearance_token(const std::string&ticket){
   return ticket.size()==32&&ticket.find_first_not_of("0123456789abcdef")==std::string::npos;
  }
+ static double clearance_lift_distance(const Json&record){
+  const auto raised=record.value("raised_mm",0.0);
+  if(record.value("origin","")=="platform_stall"&&raised<25.)return 25.-raised;
+  return raised<150.?150.-raised:25.;
+ }
  void submit_clearance(const Json&record,bool home){
   const auto data=stock_snapshot();
   if(!data.value("fresh",false)||data.value("owner","")!="standalone"
      ||data.value("bed_clearance",Json::object())!=record||clearance_delivery_.load()==1)return;
   const auto ticket=record.value("ticket","");
   if(ticket!=clearance_ticket_||!clearance_token(ticket))return;
-  const auto raised=record.value("raised_mm",0.0);
-  const auto remaining=raised<150.?150.-raised:25.;
+  const auto remaining=clearance_lift_distance(record);
   const auto sequence=" SEQUENCE="+std::to_string(record.value("sequence",0));
   const auto script=home?"_WMP_HOME_Z_BOTTOM RECOVERY_TICKET="+ticket+" CONFIRM=1"+sequence:
     "_WMP_RAISE_BED_CLEARANCE TICKET="+ticket+" CONFIRM=1 CLEAR_MM="+std::to_string(remaining)+sequence;
@@ -540,10 +544,9 @@ public:
    return;
   }
   if(clearance_confirm_){
-   const auto raised=record.value("raised_mm",0.0);
-   const auto amount=int(raised<150.?150.-raised:25.);
+   const auto amount=int(std::ceil(clearance_lift_distance(record)));
    home_status_.prompt(title,"Confirm there is "+std::to_string(amount)+
-    " mm of clear upward travel and a clear carriage path. The printer may home X/Y first. Stay and watch the lift.",
+    " mm of clear upward travel and a clear carriage path. The printer may home X/Y first. Watch the bed and be ready to tap STOP.",
     "START LIFT",[this,record]{submit_clearance(record,false);},"BACK",[this]{clearance_confirm_=false;update_clearance(stock_snapshot());});
    return;
   }

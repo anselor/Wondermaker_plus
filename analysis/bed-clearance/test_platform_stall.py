@@ -43,6 +43,7 @@ class PlatformStallTests(unittest.TestCase):
     def test_exact_idle_stall_offers_one_fresh_lift_after_firmware_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             printer = Printer(directory)
+            printer.message += "\nFirmware diagnostic details"
             owner = recovery(printer)
             owner._handle_shutdown()
             self.assertTrue(owner.platform_stall_pending)
