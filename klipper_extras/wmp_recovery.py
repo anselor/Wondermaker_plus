@@ -35,6 +35,24 @@ except ImportError:
     import wmp_tool_probe
 
 
+class BottomSwitchMissed(Exception):
+    """A drained native seek completed without a bottom switch trigger."""
+
+
+class ObservedBottomEndstop:
+    def __init__(self, endstop):
+        self._endstop = endstop
+        self.wait_result = None
+
+    def __getattr__(self, name):
+        return getattr(self._endstop, name)
+
+    def home_wait(self, end_time):
+        result = self._endstop.home_wait(end_time)
+        self.wait_result = result
+        return result
+
+
 class BottomZ:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -42,6 +60,7 @@ class BottomZ:
         self.xy_homing = XYHoming(self.printer)
         self.valid = False
         self.active = False
+        self.bottom_switch_missed = False
         self.calibration = CalibrationCommands(self.printer, self.gcode, config)
         self.identification = None
         webhooks = self.printer.lookup_object('webhooks', None)
@@ -74,6 +93,7 @@ class BottomZ:
 
     def _invalidate(self, *args):
         self.valid = False
+        self.bottom_switch_missed = False
 
     def _motor_state(self, print_time, enabled):
         if not enabled:
@@ -101,6 +121,7 @@ class BottomZ:
         elif calibration_active:
             active_reason = 'Manual probe calibration is active: state=' + str(editor.state)[:80]
         return {'z_reference_valid': self.valid and 'z' in axes, 'homing': self.active,
+                'bottom_switch_missed': self.bottom_switch_missed,
                 'calibration_failed': self.calibration.failure,
                 'calibration_active': calibration_active,
                 'calibration_active_reason': active_reason,
@@ -134,7 +155,7 @@ class BottomZ:
         self.identification.dispatch(gcmd)
 
     @contextmanager
-    def _native_bottom_reference(self, native):
+    def _native_bottom_reference(self, native, allow_missed=False):
         # Native homing owns both seeks and the retract. Its step history uses
         # nominal times, while this vendor MCU can execute late steps later.
         # Negative overshoot is impossible for this positive-only seek: anchor
@@ -148,12 +169,36 @@ class BottomZ:
             yield
             return
         owner = self
+        first_seek = True
 
         class BottomReferenceMove(original):
             def homing_move(move, movepos, speed, probe_pos=False,
                             triggered=True, check_triggered=True):
-                result = super().homing_move(movepos, speed, probe_pos,
-                                            triggered, check_triggered)
+                nonlocal first_seek
+                observed = None
+                if (allow_missed and first_seek and owner.active
+                        and move.printer is owner.printer and not probe_pos
+                        and triggered and check_triggered and len(move.endstops) == 1
+                        and move.endstops[0][1] == 'z'):
+                    endstop, name = move.endstops[0]
+                    observed = ObservedBottomEndstop(endstop)
+                    original_endstops = move.endstops
+                    move.endstops = [(observed, name)]
+                first_seek = False
+                try:
+                    result = super().homing_move(
+                        movepos, speed, probe_pos, triggered,
+                        check_triggered if observed is None else False)
+                finally:
+                    if observed is not None:
+                        move.endstops = original_endstops
+                if observed is not None:
+                    if observed.wait_result == 0.:
+                        raise BottomSwitchMissed()
+                    if not (observed.wait_result is not None
+                            and math.isfinite(observed.wait_result)
+                            and observed.wait_result > 0.):
+                        raise owner.printer.command_error('Invalid bottom endstop receipt')
                 # The native end event also runs on error; only a successful
                 # return establishes this correction's authority.
                 positions = move.stepper_positions
@@ -226,6 +271,7 @@ class BottomZ:
                     if observed != 1:
                         raise gcmd.error('%s idle reset was not confirmed: value=%r; expected 1' % (name, observed))
             entered = True
+            self.bottom_switch_missed = False
             self.active = True
             self.valid = False
             self.printer.lookup_object('toolhead').wait_moves()
@@ -236,11 +282,25 @@ class BottomZ:
             try:
                 native = self.printer.lookup_object('homing')
                 started = True
-                with self._native_bottom_reference(native):
-                    native.cmd_G28(self.gcode.create_gcode_command('G28', 'G28 Z', {'Z': '0'}))
+                with self._native_bottom_reference(native, allow_missed=(
+                        gcmd.get('CLEARANCE_RECOVERY', '0') == '1'
+                        and ps['state'] in ('standby', 'complete', 'cancelled', 'error'))):
+                    try:
+                        native.cmd_G28(self.gcode.create_gcode_command('G28', 'G28 Z', {'Z': '0'}))
+                    except BottomSwitchMissed:
+                        toolhead = self.printer.lookup_object('toolhead')
+                        toolhead.wait_moves()
+                        toolhead.get_kinematics().note_z_not_homed()
+                        missed = True
+                    else:
+                        missed = False
                 self.printer.lookup_object('toolhead').wait_moves()
             finally:
                 self.gcode.run_script_from_command('STEPPER_DIAG_DISABLE CHIP=stepper_z')
+            if missed:
+                self.bottom_switch_missed = True
+                gcmd.respond_info('The bed could not reach the bottom switch.')
+                return
             self.valid = True
             logging.info('WMP recovery: native bottom Z home complete; no XY or upward return')
             gcmd.respond_info('WM+: Z homed at the bottom. The bed remains there; X/Y did not move.')
