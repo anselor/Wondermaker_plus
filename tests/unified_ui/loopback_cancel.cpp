@@ -12,6 +12,12 @@ int main(int argc,char**argv){
  auto body=wmp_openace::json{{"id","running-1"},{"session","session-1"},{"head","h2"}}.dump();
  for(const auto*route:{"/printer/wmp/recovery/review","/printer/wmp/recovery/resolve_review","/printer/wmp/recovery/retire_review","/printer/wmp/recovery/retire_result","/printer/wmp/recovery/stop","/printer/wmp/print/cancel_review","/printer/wmp/print/cancel","/printer/wmp/print/cancel_resolve_review"})
   assert(wmp_openace::json::parse(http.post(route,body))["result"]["state"]=="requested");
+ const auto clearance=wmp_openace::json{{"ticket",std::string(32,'b')},{"sequence",1}}.dump();
+ auto lift_stop=wmp_openace::json::parse(http.post("/printer/wmp/bed_clearance/stop",clearance));
+ assert(lift_stop["result"]["state"]=="stopping"&&lift_stop["result"]["sequence"]==1);
+ for(const auto*route:{"/printer/wmp/bed_clearance/stop/extra","/printer/wmp/bed_clearance/stop?sequence=1"}){
+  bool refused=false;try{http.post(route,clearance);}catch(...){refused=true;}assert(refused);
+ }
  auto accepted=wmp_openace::json::parse(http.post("/printer/wmp/filament/cancel",body));
  assert(accepted["result"]["state"]=="requested");
  auto tool_body=wmp_openace::json{{"id","running-1"},{"session","session-1"},{"head","h2"},{"action","take"}}.dump();

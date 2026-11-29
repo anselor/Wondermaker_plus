@@ -280,6 +280,8 @@ def test_real_loopback_transport_allows_only_explicit_cancel_route(tmp_path):
                     reply['error'] = {'code': 400, 'message': 'bad'}
                 elif script == 'BAD_ERROR':
                     reply = {'jsonrpc': '2.0', 'id': 1, 'error': 'bad'}
+            elif self.path == '/printer/wmp/bed_clearance/stop':
+                status, reply = 200, {'result': {**data, 'state': 'stopping'}}
             elif data:
                 status, reply = 200, {'result': {**data, 'state': 'requested'}}
             else:
@@ -309,6 +311,7 @@ def test_real_loopback_transport_allows_only_explicit_cancel_route(tmp_path):
         ('/printer/wmp/print/cancel_review', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/print/cancel', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/print/cancel_resolve_review', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
+        ('/printer/wmp/bed_clearance/stop', {'ticket': 'b' * 32, 'sequence': 1}),
         ('/printer/wmp/filament/cancel', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/toolhead/cancel', {'id': 'running-1', 'session': 'session-1', 'head': 'h2', 'action': 'take'}),
         ('/printer/wmp/filament/cancel', {}),
