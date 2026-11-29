@@ -19,6 +19,22 @@ component support and distinguish local tests from printer validation.
 Do not assume the moving `main` branch supports your installed firmware.
 Choose the corresponding tag and keep local connection details in ignored `.env`.
 
+## R4 bed clearance update
+
+On standalone System 1.1.13, a missed bottom Z switch can offer **Raise bed for
+clearance**. A **ZRU-C016 Platform lowering error** still shuts down Klipper.
+Choose **Restart** to review a guarded lift after Klipper is ready.
+
+The lift confirmation warns that Z is unhomed, asks you to verify clearance,
+and tells you to keep hands clear, watch the bed, and be ready to tap **Stop**.
+The first lift after a stall is limited to 25 mm. A separate confirmation
+continues toward 150 mm. Clear the obstruction after motion stops, then choose
+**Home Z** before resuming normal movement.
+
+Backend and touchscreen replay and ARM package checks passed offline.
+Physical stall response, probe stopping and overshoot, and rehoming are
+pending standalone printer verification.
+
 ## R4 refinement update — 24 November 2026
 
 This follow-up targets vendor System **1.1.13** on the moving

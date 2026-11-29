@@ -545,8 +545,9 @@ public:
   }
   if(clearance_confirm_){
    const auto amount=int(std::ceil(clearance_lift_distance(record)));
-   home_status_.prompt(title,"Confirm there is "+std::to_string(amount)+
-    " mm of clear upward travel and a clear carriage path. The printer may home X/Y first. Watch the bed and be ready to tap STOP.",
+   home_status_.prompt(title,"Warning: Z is unhomed. The printer may home X/Y before raising the bed.\n"
+    "Confirm "+std::to_string(amount)+" mm of clear upward travel and a clear carriage path. "
+    "Keep hands clear, watch the bed throughout, and be ready to tap STOP.",
     "START LIFT",[this,record]{submit_clearance(record,false);},"BACK",[this]{clearance_confirm_=false;update_clearance(stock_snapshot());});
    return;
   }

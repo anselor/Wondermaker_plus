@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "scope": "packaging-control-only",
+  "scope": "reviewed-delivery",
   "profile": {
     "firmware": "1.1.13",
     "sha256": "b60c96c5caf980a127a3d284e5ac98e799dfd79691cb1a52aafd06fd818c4715",
@@ -8,7 +8,7 @@
   },
   "artifact": {
     "file": "screen.so",
-    "sha256": "c03f182352c8d9cc6069a51b9f074aeb91b4a9ed91bd9f08487b5238b1995655",
+    "sha256": "0dff30dacada20a36461d76dc0e9f5b86bc42a9a4cea77788f3a29d946b5d54d",
     "size": 3488448,
     "machine": "AArch64",
     "nodelete": true,
@@ -22,6 +22,6 @@
     ]
   },
   "legacy_c_sha256": "6f5dc98cc32612212c6419694296c7dc63329f79c3d6ea226a211b6c2ff13799",
-  "source_manifest_sha256": "21f1ebd191e3163be3772e34661cb908c989a02861d8e62e3569d48feb59a1b7",
-  "source_archive_sha256": "8308416d81df2b7ac4811708ca0397f1ac65a4747b5eb55c80b5f2b8c31fb283"
+  "source_manifest_sha256": "63452c5c084f460b7f47903856a8fa57b43f0240e597c582b2fb44709685d0f8",
+  "source_archive_sha256": "7bef7021416c1d287818a43f0d2b24914b1816e0cb55512a3721cec51966ffd6"
 }

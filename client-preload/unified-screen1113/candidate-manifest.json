@@ -2,10 +2,10 @@
   "scope": "unified-native-development-candidate",
   "activated": false,
   "toolchain_image": "sha256:86fdcabbf2da48f1023d39362d3edc92495da739c716716b83b973aee91d54a8",
-  "ui_build_id": "bd28a161002048c2",
+  "ui_build_id": "69bad420c70078c3",
   "artifact": {
     "path": "libwmp_unified_screen_candidate.so",
-    "sha256": "c03f182352c8d9cc6069a51b9f074aeb91b4a9ed91bd9f08487b5238b1995655"
+    "sha256": "0dff30dacada20a36461d76dc0e9f5b86bc42a9a4cea77788f3a29d946b5d54d"
   },
   "runtime_dependencies": {
     "klipper_extras/wmp_component.py": "2157ddcccb944ca6e89222b896715671d51f8ee3ad4e04ad3f294eb82ca1cd94",
@@ -141,7 +141,7 @@
     "client-preload/unified-ui/native/recovery_resolution_worker.hpp": "81a04bb21e41f0a84178ada6d5513ee8cf2338457b2980644f91a93a7c63ffd3",
     "client-preload/unified-ui/native/recovery_retirement_worker.hpp": "d77178560d55347c02fec466036faf6c4edf5fd108a4787ac1a1a3960eeff918",
     "client-preload/unified-ui/native/recovery_worker.hpp": "d2be4c5b0bd2ff979903c2a708bdb9f7f1654ac6a9d3676c308574c8ffb6e654",
-    "client-preload/unified-ui/native/runtime.hpp": "3a4fe071dc366750df7b930de08c5ffb7a8725475bbbbf2539ef0a14160e5088",
+    "client-preload/unified-ui/native/runtime.hpp": "d2c2e4a4bc53a0e9f9be12bcbe16ea16dd937fbef48f43e0874b4a974b62e46d",
     "client-preload/unified-ui/native/runtime_inputs.py": "668fc6689bdaf210dc77b6c98c043b0b614c500c28f5fd3a3ae41774533025bc",
     "client-preload/unified-ui/native/setup_completion.hpp": "e25874252d9651ad673e4e5f62c4eaad376168fce6f1a54853689d93f98e0b2d",
     "client-preload/unified-ui/native/solid_colour_picker.hpp": "d0dd9e449d404a5d95ff22a915c1c10e678a7b32433beccc5f5f67e1d2f6209a",

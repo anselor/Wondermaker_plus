@@ -1519,6 +1519,13 @@ int main(int argc,char**argv){
    assert(find_action("RAISE BED")&&find_action("CLOSE"));
    fake::send(find_action("RAISE BED"),7);
    assert(find_action("START LIFT")&&find_action("BACK")&&command.calls==1);
+   bool warning_found=false;
+   for(const auto&node:fake::nodes)if(node->live&&node->text.find("Warning: Z is unhomed.")==0){
+    for(auto*parent=node->parent;parent;parent=parent->parent)if(parent==panel)
+     warning_found=node->text.find("Keep hands clear")!=std::string::npos
+      &&node->text.find("ready to tap STOP")!=std::string::npos;
+   }
+   assert(warning_found);
    fake::send(find_action("BACK"),7);
    assert(find_action("RAISE BED"));
    auto wait_calls=[](const std::atomic<unsigned>&calls,unsigned count){
