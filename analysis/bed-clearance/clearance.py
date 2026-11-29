@@ -1,7 +1,9 @@
 """Offline prototype. No Klipper command registration or installer integration."""
 
+import math
 
-def raise_for_clearance(printer, homing_move, *, clearance_confirmed, stop_requested):
+
+def raise_for_clearance(printer, homing_move, *, clearance_confirmed, lift_mm, verified_travel_mm, stop_requested):
     """Run a probe-guarded lift with a temporary coordinate and no XY travel.
 
     The caller must own idle motion, verify near-bottom clearance, and establish
@@ -25,8 +27,10 @@ def raise_for_clearance(printer, homing_move, *, clearance_confirmed, stop_reque
     if not z_steps or {s.get_name() for s in probe.get_steppers()} != z_steps:
         raise ValueError("The nozzle probe must guard every Z stepper")
     minimum, maximum = kin.rails[2].get_range()
-    if maximum - minimum < 10.:
-        raise ValueError("Configured Z range is too short for this lift")
+    if not all(math.isfinite(value) for value in (lift_mm, verified_travel_mm, minimum, maximum)):
+        raise ValueError("Expected finite Z travel limits")
+    if not 0. < lift_mm <= min(verified_travel_mm, maximum - minimum):
+        raise ValueError("Requested lift exceeds verified upward travel")
 
     if stop_requested():
         return "stopped"
@@ -37,11 +41,11 @@ def raise_for_clearance(printer, homing_move, *, clearance_confirmed, stop_reque
         position = list(toolhead.get_position())
         position[2] = maximum
         toolhead.set_position(position, homing_axes=(2,))
-        for segment in range(1, 6):
+        for segment in range(1, math.ceil(lift_mm / 2.) + 1):
             if stop_requested():
                 return "stopped"
             target = list(toolhead.get_position())
-            target[2] = maximum - 2. * segment
+            target[2] = maximum - min(2. * segment, lift_mm)
             if not 0. < toolhead.get_position()[2] - target[2] <= 2.01:
                 raise ValueError("Unexpected Z position after clearance segment")
             endstop = ObservedProbe(probe)

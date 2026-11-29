@@ -84,8 +84,9 @@ class GuardedMove:
 
 
 class ClearanceTests(unittest.TestCase):
-    def run_lift(self, motion, *, confirmed=True, stop=lambda: False):
+    def run_lift(self, motion, *, confirmed=True, lift=10., verified=10., stop=lambda: False):
         return raise_for_clearance(motion, GuardedMove, clearance_confirmed=confirmed,
+                                   lift_mm=lift, verified_travel_mm=verified,
                                    stop_requested=stop)
 
     def test_open_probe_runs_only_five_guarded_segments(self):
@@ -95,6 +96,28 @@ class ClearanceTests(unittest.TestCase):
                                        for z in (303., 301., 299., 297., 295.)])
         self.assertEqual(motion.events, ["prepare", "finish"] * 5)
         self.assertEqual(motion.axes, "xy")
+
+    def test_halfway_and_higher_lifts_stay_within_verified_travel(self):
+        for lift in (150., 185.5):
+            with self.subTest(lift=lift):
+                motion = Motion("open")
+                self.assertEqual(self.run_lift(motion, lift=lift, verified=190.),
+                                 "travel_limit")
+                self.assertEqual(motion.position[2], 305. - lift)
+                previous = 305.
+                for target, speed in motion.moves:
+                    self.assertGreater(previous, target[2])
+                    self.assertLessEqual(previous - target[2], 2.)
+                    self.assertEqual(speed, 2.)
+                    previous = target[2]
+                self.assertEqual(motion.axes, "xy")
+
+    def test_unverified_travel_is_refused_without_moving(self):
+        motion = Motion("open")
+        with self.assertRaisesRegex(ValueError, "exceeds verified"):
+            self.run_lift(motion, lift=150., verified=149.)
+        self.assertFalse(motion.moves)
+        self.assertFalse(motion.events)
 
     def test_contact_releases_probe_without_another_move(self):
         motion = Motion("contact")

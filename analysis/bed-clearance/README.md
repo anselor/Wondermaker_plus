@@ -6,7 +6,10 @@ motion ownership, confirm the bed is near the bottom and ensure the attached
 nozzle is already over a clear plate. The prototype temporarily permits only its
 own Z motion, samples the armed probe before every segment and clears Z homing
 on exit. Stop is checked between segments. The prototype uses 2 mm segments at
-2 mm/s with a 10 mm total target. Those values need physical qualification.
+2 mm/s. The caller may request a halfway lift (about 150 mm from the bottom
+on stock travel) or higher, within independently verified upward travel. These
+are relative distances because the starting Z coordinate is unknown. Travel,
+speed, and sustained probe arming need physical qualification.
 
 ## Remaining R4 integration
 
