@@ -24,7 +24,6 @@ import urllib.error
 import urllib.parse
 
 
-
 try:
     from .wmp_observation import _status_observation
     from .wmp_toolhead_service import ToolheadService
@@ -98,41 +97,29 @@ except ImportError:
     import wmp_recovery_file_envelope
     from wmp_plr_records import RecoveryAttempt, RecoveryDepositionEnvelope
 
-def run_standalone_extrusion_sequence(printer, sequence):
-    """Execute a prevalidated E-only procedure, preserving vendor G-code state.
+try:
+    from . import wmp_extruder_service
+    from . import wmp_openace_filament_service
+    from . import wmp_openace_dryer_service
+    from . import wmp_printer_motion
+    from . import wmp_openace_tool_map_service
+    from .wmp_openace_print_cancel import OpenACEPrintCancellation
+except ImportError:
+    import wmp_extruder_service
+    import wmp_openace_filament_service
+    import wmp_openace_dryer_service
+    import wmp_printer_motion
+    import wmp_openace_tool_map_service
+    from wmp_openace_print_cancel import OpenACEPrintCancellation
 
-    Internal building block, not a public G-code command. The caller must check
-    idle state, attachment, material and temperature before entering. Never pass
-    user-supplied G-code here. This does not restore physical filament position.
-    """
-    if (printer.lookup_object("openace", None) is not None
-            or printer.lookup_object("AFC", None) is not None):
-        raise ValueError("Another manager owns filament operations")
-    move = printer.lookup_object("gcode_move")
-    status = move.get_status(printer.get_reactor().monotonic())
-    old_e = float(status["gcode_position"][3])
-    if not math.isfinite(old_e):
-        raise ValueError("Invalid extrusion coordinate")
-    gcode = printer.lookup_object("gcode")
-    # A unique name avoids overwriting a caller's saved state.
-    name = "WMP_FILAMENT_" + uuid.uuid4().hex
-    gcode.run_script_from_command("SAVE_GCODE_STATE NAME=" + name)
-    try:
-        # Shaping distances and rates must not depend on print overrides.
-        gcode.run_script_from_command("M221 S100\nM220 S100\nM83")
-        gcode.run_script_from_command(sequence)
-        gcode.run_script_from_command("M400")
-    finally:
-        try:
-            gcode.run_script_from_command("RESTORE_GCODE_STATE NAME=" + name + " MOVE=0")
-            # Vendor RESTORE omits base_position restoration. Shaping uses G92,
-            # so explicitly restore logical E *after* the saved flow factor.
-            gcode.run_script_from_command("G92 E%.17g" % old_e)
-        finally:
-            move.saved_states.pop(name, None)
+try:
+    from .wmp_filament_recipes import withdrawal_recipe, run_standalone_extrusion_sequence  # noqa: F401  re-exported
+except ImportError:
+    from wmp_filament_recipes import withdrawal_recipe, run_standalone_extrusion_sequence  # noqa: F401  re-exported
 
 
 class WMMaterial:
+    withdrawal_recipe = staticmethod(withdrawal_recipe)
     def __init__(self, config):
         self.printer = config.get_printer()
         self.load_feed_mm = config.getfloat("load_feed_mm", 55., minval=1., maxval=200.)
@@ -150,10 +137,8 @@ class WMMaterial:
         self._execution_last_boundary = None
         self._execution_error = ""
         self._filament_checks = {}
-        self._filament_requests = set()
         self.filament_operation = {}
         self.toolhead_operation = {}
-        self._toolhead_requests = set()
         self._print_requests = set()
         self.print_submission = {}
         self._pending_recovery_submission = None
@@ -162,6 +147,16 @@ class WMMaterial:
         self.profile_path = os.path.join(os.path.dirname(self.ini_path), "wmp_filaments.json")
         self.recovery_checkpoint_dir = os.path.abspath(os.path.expanduser(
             config.get("recovery_checkpoint_dir", "~/TM_T1/bin")))
+        self._withdrawal_motion = wmp_printer_motion.PrinterWithdrawal(
+            self.printer, self._attachment, self._manual_withdrawal_plan, withdrawal_recipe,
+            lambda head, now: self._sensor_filament_status(now).get(head, {}).get('state', 'unknown'))
+        self._extruder_service = wmp_extruder_service.ExtruderService(self)
+        self._filament_service = wmp_openace_filament_service.FilamentService(self, self._extruder_service.ace,
+            capture_context=lambda session, request_id: wmp_openace_filament_service.FilamentCommandContext(
+                self, session + ':' + request_id))
+        self._tool_map_service = wmp_openace_tool_map_service.ToolMapService(self)
+        self._dryer_service = wmp_openace_dryer_service.DryerService(self)
+        self._openace_print_cancellation = OpenACEPrintCancellation(self)
         self._restore_filament_operation()
         self._restore_toolhead_operation()
         self._restore_recovery_attempt()
@@ -178,6 +173,7 @@ class WMMaterial:
         self._async_completions = queue.SimpleQueue()
         self._mtime = None
         self._slots = {}
+        self.printer.register_event_handler("klippy:ready", self._retire_unreadable_motion_history)
         self.printer.register_event_handler("klippy:ready", self._filament_sensors_ready)
         self.printer.register_event_handler("klippy:disconnect", self._filament_sensors_unavailable)
         self.printer.register_event_handler("klippy:shutdown", self._filament_sensors_unavailable)
@@ -197,11 +193,11 @@ class WMMaterial:
         self.printer.register_event_handler("virtual_sdcard:reset_file", self._close_stop_waits)
         self.printer.register_event_handler("virtual_sdcard:reset_file", self._cancellation().note_sd_reset)
         self.printer.lookup_object("webhooks").register_endpoint(
-            "wmp/toolhead/cancel", self._handle_toolhead_cancel)
-        self.printer.lookup_object("webhooks").register_endpoint(
             "wmp/filament/cancel", self._handle_filament_cancel)
         self.printer.lookup_object("webhooks").register_endpoint(
             "wmp/filament/details", self._material_status().handle_details)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/filament/screen_details", self._material_status().handle_screen_details)
         self.printer.lookup_object("webhooks").register_endpoint(
             "wmp/print/cancel_review", self._handle_print_cancel_review)
         self.printer.lookup_object("webhooks").register_endpoint(
@@ -221,6 +217,10 @@ class WMMaterial:
         gcode = self.printer.lookup_object("gcode")
         gcode.register_command("WMP_RETIRE_RECOVERY", self.cmd_RETIRE_RECOVERY,
                                desc="Explicitly archive and retire reviewed saved recovery evidence; no motion")
+        gcode.register_command("WMP_RECOVERY_DIAGNOSTIC", self.cmd_RECOVERY_DIAGNOSTIC,
+                               desc="Report recovery context without heating or motion")
+        gcode.register_command("WMP_RECOVERY_RETRY_TOOL", self._recovery_worker().cmd_RECOVERY_RETRY_TOOL,
+                               desc="Retry the saved openACE tool before continuing recovery")
         gcode.register_command("WMP_RECOVERY_CONTINUE", self.cmd_RECOVERY_CONTINUE,
                                desc="Run an explicitly selected managed recovery attempt")
         gcode.register_command("WMP_RECOVERY_RESOLVE", self.cmd_RECOVERY_RESOLVE,
@@ -231,8 +231,6 @@ class WMMaterial:
                                desc="Resolve a separately reviewed interrupted print cancellation")
         gcode.register_command("WMP_CHECK_SCRIPT_GENERATION", self.cmd_CHECK_SCRIPT_GENERATION,
                                when_not_ready=True, desc="Check legacy script admission after waiting for command ownership")
-        gcode.register_command("WMP_CHECK_COMMAND_GENERATION", self.cmd_CHECK_COMMAND_GENERATION,
-                               desc="Refuse commands queued before cancellation or restart")
         gcode.register_command("WMP_CHECK_RESUME", self.cmd_CHECK_RESUME,
                                desc="Verify paused filament service is complete before resume")
         gcode.register_command("WMP_PREPARE_RESUME_E", self.cmd_PREPARE_RESUME_E)
@@ -250,6 +248,8 @@ class WMMaterial:
                                desc="Begin display-only print preparation progress")
         gcode.register_command("_WMP_PRINT_STAGE", self.cmd_PRINT_STAGE,
                                desc="Update display-only print preparation progress")
+        gcode.register_command("_WMP_WAIT_START_BED", self.cmd_WAIT_START_BED,
+                               desc="Wait for the print bed and assist cooldown")
         gcode.register_command("_WMP_WAIT_CHAMBER", self.cmd_WAIT_CHAMBER,
                                desc="Wait for slicer temperatures and closed doors to stabilize")
         gcode.register_command("WMP_START_PRINT", self.cmd_START_PRINT,
@@ -298,6 +298,54 @@ class WMMaterial:
         gcode.register_command("WM_MATERIAL_STATUS", self.cmd_STATUS,
                                desc=self.cmd_STATUS_help)
 
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/filament_service/review", self._filament_service.handle_review)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/filament_service/refresh", self._filament_service.handle_refresh)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/filament_service/recover", self._filament_service.handle_recover)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/filament_service/cancel", self._filament_service.handle_cancel)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/filament_service/submit", self._filament_service.handle_submit)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/filament_service/continue", self._filament_service.handle_continue)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/toolhead/cancel", self._handle_toolhead_cancel)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/dryer/start", self._dryer_service.handle_start)
+        self.printer.lookup_object("webhooks").register_endpoint(
+            "wmp/dryer/stop", self._dryer_service.handle_stop)
+
+        # The screen observes this cached publication instead of repeatedly
+        # constructing the legacy material status. It owns no command authority.
+        try:
+            from .wmp_screen_features import MaterialScreen
+        except ImportError:
+            from wmp_screen_features import MaterialScreen
+        self._screen_publication = MaterialScreen(self)
+        self._screen_publication.install()
+
+    _apply_toolhead_service_result = component_method("_toolheads", "_apply_toolhead_service_result")
+    _check_physical_head_context = component_method("_toolheads", "_check_physical_head_context")
+    _execute_physical_head_change = component_method("_toolheads", "_execute_physical_head_change")
+    _observe_toolhead_service = component_method("_toolheads", "_observe_toolhead_service")
+    _toolhead_adapter = component_method("_toolheads", "_toolhead_adapter")
+    _manual_filament_plan = component_method("_filament_planning", "_manual_filament_plan")
+    _manual_withdrawal_plan = component_method("_filament_planning", "_manual_withdrawal_plan")
+    _execute_legacy_openace_filament = component_method("_standalone_filament", "_execute_legacy_openace_filament")
+    _execute_managed_manual_filament = component_method("_standalone_filament", "_execute_managed_manual_filament")
+    _execute_manual_filament = component_method("_standalone_filament", "_execute_manual_filament")
+    _manual_filament_recipe = component_method("_standalone_filament", "_manual_filament_recipe")
+    _handfed_recipe_identity = component_method("_standalone_filament", "_handfed_recipe_identity", FilamentService._handfed_recipe_identity)
+    _take_head_for_manual_service = component_method("_standalone_filament", "_take_head_for_manual_service")
+    _filament_service_unresolved = component_method("_material_owners", "_filament_service_unresolved")
+    _openace_assigned_identity = component_method("_material_owners", "_openace_assigned_identity", MaterialOwners._openace_assigned_identity)
+    _openace_cancel_port = component_method("_material_owners", "_openace_cancel_port")
+    _openace_handfed_assignment = component_method("_material_owners", "_openace_handfed_assignment", MaterialOwners._openace_handfed_assignment)
+    _nozzle_edit_problem = component_method("_material_settings", "_nozzle_edit_problem")
+    _print_cancel_unresolved = component_method("_cancellation", "_print_cancel_unresolved")
+    _recovery_attempt_unresolved = component_method("_recovery_lifecycle", "_recovery_attempt_unresolved")
     _stop_points = component_accessor(StopPoints, '_stop_points_component')
     _stop_waits = component_state("_stop_points", "_stop_waits")
     _wait_wrappers_installed = component_state("_stop_points", "_wait_wrappers_installed")
@@ -320,7 +368,6 @@ class WMMaterial:
     _toolheads = component_accessor(ToolheadService, '_toolhead_service')
 
     toolhead_operation = component_state("_toolheads", "toolhead_operation")
-    _toolhead_requests = component_state("_toolheads", "_toolhead_requests")
     _execution_evidence = component_accessor(ExecutionEvidence, '_plr_execution_component')
 
     _deposition_envelope = component_state("_execution_evidence", "_deposition_envelope")
@@ -337,7 +384,6 @@ class WMMaterial:
     _print_recovery_error = component_state("_execution_evidence", "_print_recovery_error")
     _recovery_invalidation_error = component_state("_execution_evidence", "_recovery_invalidation_error")
     _recovery_motion = component_accessor(RecoveryMotion, '_plr_motion_component')
-
 
     _recovery_storage = component_accessor(RecoveryStorage, '_plr_storage_component')
     _recovery_worker = component_accessor(RecoveryWorker, '_plr_worker_component')
@@ -358,7 +404,6 @@ class WMMaterial:
     _print_mesh_persisted = component_state("_recovery_jobs", "_print_mesh_persisted")
     _recovery_review_service = component_accessor(RecoveryReview, '_plr_review_component')
 
-    _recovery_tickets = component_state("_recovery_review_service", "_recovery_tickets")
     _recovery_resolution = component_state("_recovery_review_service", "_recovery_resolution")
     _recovery_resolution_ids = component_state("_recovery_review_service", "_recovery_resolution_ids")
     _recovery_stop_request = component_state("_recovery_review_service", "_recovery_stop_request")
@@ -370,6 +415,7 @@ class WMMaterial:
     _print_preparation = component_accessor(PrintPreparation, '_print_preparation_component')
     cmd_PRINT_PREPARE_BEGIN = component_method('_print_preparation', 'cmd_BEGIN')
     cmd_PRINT_STAGE = component_method('_print_preparation', 'cmd_STAGE')
+    cmd_WAIT_START_BED = component_method('_print_preparation', 'cmd_WAIT_START_BED')
     cmd_WAIT_CHAMBER = component_method('_print_preparation', 'cmd_WAIT_CHAMBER')
 
     _print_requests = component_state("_print_service", "_print_requests")
@@ -380,10 +426,9 @@ class WMMaterial:
         return run_standalone_extrusion_sequence(printer, sequence)
 
     _filament_planning = component_accessor(FilamentPlanning, '_filament_planning_component')
-    _filament_service = component_accessor(FilamentService, '_filament_service_component')
+    _standalone_filament = component_accessor(FilamentService, '_filament_service_component')
 
-    filament_operation = component_state("_filament_service", "filament_operation")
-    _filament_requests = component_state("_filament_service", "_filament_requests")
+    filament_operation = component_state("_standalone_filament", "filament_operation")
     _toolchange_repair = component_accessor(ToolchangeRepair, '_toolchange_repair_component')
 
     _toolchange_pause = component_state("_toolchange_repair", "_toolchange_pause")
@@ -424,8 +469,6 @@ class WMMaterial:
 
     _cancel_script_wrapper = component_state("_command_routing", "_cancel_script_wrapper")
     _command_generation = component_state("_command_routing", "_command_generation")
-    _filament_request_sequence = component_state("_command_routing", "_filament_request_sequence")
-    _toolhead_request_sequence = component_state("_command_routing", "_toolhead_request_sequence")
     _material_owners = component_accessor(MaterialOwners, '_material_owners_component')
 
     _afc_busy = component_state("_material_owners", "_afc_busy")
@@ -434,7 +477,6 @@ class WMMaterial:
     _afc_last = component_state("_material_owners", "_afc_last")
     _afc_stopped = component_state("_material_owners", "_afc_stopped")
     _openace_filament_cancel = component_state("_material_owners", "_openace_filament_cancel")
-    _openace_filament_recovery = component_state("_material_owners", "_openace_filament_recovery")
 
     def _drain_async_completions(self, now=None):
         # Only called by the reactor. A lost wake-up must not strand a finished
@@ -470,8 +512,6 @@ class WMMaterial:
     _refresh = component_method("_material_status", "_refresh")
     get_status = component_method("_material_status", "get_status")
 
-
-
     _handle_toolhead_cancel = component_method("_toolheads", "_handle_toolhead_cancel")
     _restore_toolhead_operation = component_method("_toolheads", "_restore_toolhead_operation")
     _material_operation_active = component_method("_command_routing", "_material_operation_active")
@@ -480,7 +520,6 @@ class WMMaterial:
 
     _ordinary_paused_toolhead_status = component_method("_toolheads", "_ordinary_paused_toolhead_status")
 
-    _admit_material_sequence = component_method("_command_routing", "_admit_material_sequence")
     cmd_TOOLHEAD_PROGRESS = component_method("_toolheads", "cmd_TOOLHEAD_PROGRESS")
     cmd_TOOLHEAD_ACTION = component_method("_toolheads", "cmd_TOOLHEAD_ACTION")
 
@@ -492,11 +531,11 @@ class WMMaterial:
 
     _filament_plan = component_method("_filament_planning", "_filament_plan")
     _openace_idle_status = component_method("_material_owners", "_openace_idle_status")
+    _openace_paused_direct_status = component_method("_material_owners", "_openace_paused_direct_status")
 
     _openace_load_plans = component_method("_material_owners", "_openace_load_plans")
     _openace_unload_plan = component_method("_material_owners", "_openace_unload_plan")
 
-    _recovery_attempt_path = component_method("_recovery_lifecycle", "_recovery_attempt_path")
     _restore_recovery_attempt = component_method("_recovery_lifecycle", "_restore_recovery_attempt")
 
     _recovery_attempt_status = component_method("_recovery_lifecycle", "_recovery_attempt_status")
@@ -505,15 +544,21 @@ class WMMaterial:
 
     _require_no_recovery_attempt = component_method("_recovery_lifecycle", "_require_no_recovery_attempt")
 
+    def _retire_unreadable_motion_history(self):
+        # Restore failures have no operation ID and can never be reconciled.
+        # Keep the diagnostic text and journal bytes for inspection.
+        if self.printer.lookup_object("openace", None) is not None:
+            for operation in (self.filament_operation, self.toolhead_operation):
+                if operation.get("state") == "unknown" and not operation.get("id"):
+                    operation["state"] = "refused"
 
-    _restore_filament_operation = component_method("_filament_service", "_restore_filament_operation")
+    _restore_filament_operation = component_method("_standalone_filament", "_restore_filament_operation")
 
-    cmd_FILAMENT_SERVICE = component_method("_filament_service", "cmd_FILAMENT_SERVICE")
-    cmd_FILAMENT_SEQUENCE = component_method("_filament_service", "cmd_FILAMENT_SEQUENCE")
+    cmd_FILAMENT_SERVICE = component_method("_standalone_filament", "cmd_FILAMENT_SERVICE")
+    cmd_FILAMENT_SEQUENCE = component_method("_standalone_filament", "cmd_FILAMENT_SEQUENCE")
 
     _config_save_routes_ready = component_method("_configuration_save", "_config_save_routes_ready")
     cmd_SAVE_PRINT_MESH = component_method("_configuration_save", "cmd_SAVE_PRINT_MESH")
-
 
     _stock_startup_file = component_method("_configuration_save", "_stock_startup_file")
     _restart_requested = component_method("_configuration_save", "_restart_requested")
@@ -540,23 +585,19 @@ class WMMaterial:
     _handle_print_cancel_resolution_review = component_method("_cancellation", "_handle_print_cancel_resolution_review")
     cmd_RESOLVE_PRINT_CANCEL = component_method("_cancellation", "cmd_RESOLVE_PRINT_CANCEL")
 
-
-
     _print_cancel_active = component_method("_cancellation", "_print_cancel_active")
 
     _CANCEL_STAGES = PrintCancellation._CANCEL_STAGES
-
 
     _restore_print_cancel = component_method("_cancellation", "_restore_print_cancel")
 
     _begin_print_cancel = component_method("_cancellation", "_begin_print_cancel")
 
-    _handle_filament_cancel = component_method("_filament_service", "_handle_filament_cancel")
-    cmd_RECOVER_FILAMENT = component_method("_filament_service", "cmd_RECOVER_FILAMENT")
+    _handle_filament_cancel = component_method("_standalone_filament", "_handle_filament_cancel")
+    cmd_RECOVER_FILAMENT = component_method("_standalone_filament", "cmd_RECOVER_FILAMENT")
 
-    _filament_checkpoint = component_method("_filament_service", "_filament_checkpoint")
+    _filament_checkpoint = component_method("_standalone_filament", "_filament_checkpoint")
 
-    _openace_filament_context = component_method("_material_owners", "_openace_filament_context")
     _finish_openace_filament_stop = component_method("_material_owners", "_finish_openace_filament_stop")
 
     _attachment = component_method("_material_status", "_attachment")
@@ -568,7 +609,6 @@ class WMMaterial:
 
     _profiles = component_method("_material_settings", "_profiles")
 
-
     _validate_identity = staticmethod(wmp_filament_profiles.validate_identity)
 
     cmd_CAPTURE_PAUSE = component_method("_paused_service", "cmd_CAPTURE_PAUSE")
@@ -579,10 +619,8 @@ class WMMaterial:
     _filament_context_valid = component_method("_paused_service", "_filament_context_valid")
     cmd_CHECK_SCRIPT_GENERATION = component_method("_command_routing", "cmd_CHECK_SCRIPT_GENERATION")
 
-    cmd_CHECK_COMMAND_GENERATION = component_method("_command_routing", "cmd_CHECK_COMMAND_GENERATION")
     _check_command_generation = component_method("_command_routing", "_check_command_generation")
 
-    _retire_changed_print_recovery = component_method("_paused_service", "_retire_changed_print_recovery")
     _observe_resume = component_method("_paused_service", "_observe_resume")
 
     cmd_CHECK_RESUME = component_method("_paused_service", "cmd_CHECK_RESUME")
@@ -598,7 +636,6 @@ class WMMaterial:
 
     _profile_recipes = component_method("_material_settings", "_profile_recipes")
 
-
     _begin_usage_scan = component_method("_material_settings", "_begin_usage_scan")
     _finish_usage_scan = component_method("_material_settings", "_finish_usage_scan")
 
@@ -611,14 +648,12 @@ class WMMaterial:
 
     _filament_sensors_ready = component_method("_filament_state", "_filament_sensors_ready")
 
-
     _filament_sensors_unavailable = component_method("_filament_state", "_filament_sensors_unavailable")
     _hotend_material_history = component_method("_filament_state", "_hotend_material_history")
 
     _record_hotend_material = component_method("_filament_state", "_record_hotend_material")
 
     _set_filament_loaded = component_method("_filament_state", "_set_filament_loaded")
-
 
     _job_filament_losses = component_method("_filament_state", "_job_filament_losses")
 
@@ -633,27 +668,16 @@ class WMMaterial:
     _print_admission = component_method("_print_service", "_print_admission")
     _openace_print_plan = component_method("_material_owners", "_openace_print_plan")
 
-
-
     _print_file_identity = component_method("_print_service", "_print_file_identity")
 
     _print_file = component_method("_print_service", "_print_file")
     _recovery_active_file = component_method("_recovery_storage", "_recovery_active_file")
 
-    _recovery_job_path = component_method("_recovery_storage", "_recovery_job_path")
     _recovery_read_bytes = component_method("_recovery_storage", "_recovery_read_bytes", RecoveryStorage._recovery_read_bytes)
 
-    _read_recovery_job = component_method("_recovery_storage", "_read_recovery_job")
     _recovery_offsets = component_method("_recovery_storage", "_recovery_offsets", RecoveryStorage._recovery_offsets)
 
-    _recovery_context = component_method("_recovery_storage", "_recovery_context", RecoveryStorage._recovery_context)
-    _recovery_fingerprint = component_method("_recovery_storage", "_recovery_fingerprint", RecoveryStorage._recovery_fingerprint)
-
-    _recovery_checkpoint_evidence = component_method("_recovery_storage", "_recovery_checkpoint_evidence")
-
     _recovery_runtime_path = component_method("_recovery_storage", "_recovery_runtime_path")
-    _deposition_envelope_path = component_method("_execution_evidence", "_deposition_envelope_path")
-
 
     _disable_print_recovery = component_method("_execution_evidence", "_disable_print_recovery")
     _install_deposition_observer = component_method("_execution_evidence", "_install_deposition_observer")
@@ -668,37 +692,14 @@ class WMMaterial:
 
     _execution_command_completed = component_method("_execution_evidence", "_execution_command_completed")
 
-    _recovery_mesh_fingerprint = component_method("_execution_evidence", "_recovery_mesh_fingerprint")
-
     _restore_recovery_mesh = component_method("_execution_evidence", "_restore_recovery_mesh")
-
-    _recovery_retirement_store = component_method("_recovery_review_service", "_recovery_retirement_store")
 
     _handle_recovery_retirement_review = component_method("_recovery_review_service", "_handle_recovery_retirement_review")
     cmd_RETIRE_RECOVERY = component_method("_recovery_review_service", "cmd_RETIRE_RECOVERY")
 
     _handle_recovery_retirement_result = component_method("_recovery_review_service", "_handle_recovery_retirement_result")
-    _recovery_execution_path = component_method("_execution_evidence", "_recovery_execution_path")
-
-    _recovery_execution_bytes = component_method("_execution_evidence", "_recovery_execution_bytes")
-    _parse_recovery_execution_format = component_method("_execution_evidence", "_parse_recovery_execution_format", ExecutionEvidence._parse_recovery_execution_format)
-
-    _require_recovery_not_retired = component_method("_recovery_review_service", "_require_recovery_not_retired")
-    _read_completed_recovery_execution = component_method("_execution_evidence", "_read_completed_recovery_execution")
-
 
     _recovery_heater_state = component_method("_recovery_review_service", "_recovery_heater_state")
-
-    _reconcile_recovery_continuation = component_method("_recovery_lifecycle", "_reconcile_recovery_continuation")
-    _archive_recovery_evidence = component_method("_recovery_storage", "_archive_recovery_evidence")
-
-    _read_archived_recovery_evidence = component_method("_recovery_storage", "_read_archived_recovery_evidence")
-    _recovery_offer = component_method("_recovery_storage", "_recovery_offer")
-
-    _clear_recovery_offer = component_method("_recovery_storage", "_clear_recovery_offer")
-    _recovery_archive_matches_attempt = component_method("_recovery_storage", "_recovery_archive_matches_attempt")
-
-    _abandon_recovery_attempt = component_method("_recovery_lifecycle", "_abandon_recovery_attempt")
 
     _run_recovery_stages = component_method("_recovery_lifecycle", "_run_recovery_stages")
     cmd_FAILED_PICKUP_CLEANUP = component_method("_toolheads", "cmd_FAILED_PICKUP_CLEANUP")
@@ -732,14 +733,10 @@ class WMMaterial:
 
     _recovery_initial_stages = component_method("_recovery_motion", "_recovery_initial_stages")
 
-
-
-
     _recovery_disarm_worker = component_method("_recovery_worker", "_recovery_disarm_worker")
 
     _recovery_queue_worker = component_method("_recovery_worker", "_recovery_queue_worker")
     _recovery_release_paused_worker = component_method("_recovery_worker", "_recovery_release_paused_worker")
-
 
     _recovery_activate_worker = component_method("_recovery_worker", "_recovery_activate_worker")
     _validate_recovery_accounting = component_method("_recovery_worker", "_validate_recovery_accounting", RecoveryWorker._validate_recovery_accounting)
@@ -749,14 +746,7 @@ class WMMaterial:
 
     _recovery_file_effect_contract = component_method("_recovery_clearance", "_recovery_file_effect_contract")
 
-    _recovery_deposition_payload = component_method("_recovery_clearance", "_recovery_deposition_payload")
-    _recovery_clearance_evidence = component_method("_recovery_clearance", "_recovery_clearance_evidence")
-
     _decode_recovery_json = component_method("_recovery_review_service", "_decode_recovery_json", RecoveryReview._decode_recovery_json)
-
-    _verify_recovery_native_selection = component_method("_recovery_review_service", "_verify_recovery_native_selection")
-
-
 
     _handle_recovery_review = component_method("_recovery_review_service", "_handle_recovery_review")
 
@@ -765,17 +755,14 @@ class WMMaterial:
     cmd_RECOVERY_RESOLVE = component_method("_recovery_review_service", "cmd_RECOVERY_RESOLVE")
     _handle_recovery_stop = component_method("_recovery_review_service", "_handle_recovery_stop")
 
+    cmd_RECOVERY_DIAGNOSTIC = component_method("_recovery_review_service", "cmd_RECOVERY_DIAGNOSTIC")
     cmd_RECOVERY_CONTINUE = component_method("_recovery_review_service", "cmd_RECOVERY_CONTINUE")
-
-
-    _recovery_material_evidence = component_method("_recovery_review_service", "_recovery_material_evidence")
 
     cmd_RECOVERY_JOB_BEGIN = component_method("_recovery_jobs", "cmd_RECOVERY_JOB_BEGIN")
 
     cmd_RECOVERY_JOB_COMMIT = component_method("_recovery_jobs", "cmd_RECOVERY_JOB_COMMIT")
     cmd_RECOVERY_JOB_CLEAR = component_method("_recovery_jobs", "cmd_RECOVERY_JOB_CLEAR")
 
-    _write_recovery_job = component_method("_recovery_storage", "_write_recovery_job")
     _write_recovery_json = component_method("_recovery_storage", "_write_recovery_json", RecoveryStorage._write_recovery_json)
 
     _stage_recovery_job = component_method("_recovery_jobs", "_stage_recovery_job")

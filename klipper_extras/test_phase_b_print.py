@@ -2,23 +2,12 @@ import pytest
 from test_wm_material import material, print_material, start_command
 
 
-def test_sequenced_print_requests_do_not_exhaust_or_replay(print_material):
-    material, objects, request, path = print_material
-    material._print_requests = {'old-%d' % i for i in range(1024)}
-    for sequence in range(1, 1030):
-        candidate = dict(request, id='print_%d' % sequence, sequence=sequence)
-        assert material._print_service()._remember_print_ticket(candidate)
-        assert not material._print_service()._remember_print_ticket(candidate)
-    assert len(material._print_requests) == 1024
-    assert not material._print_service()._remember_print_ticket(dict(request, id='print_1', sequence=1))
-
-
 @pytest.mark.parametrize('sensor', ['empty', 'unknown'])
 def test_confirmation_never_overrides_empty_sensor(print_material, sensor):
     material, objects, request, path = print_material
     request['material_confirmation'] = True
     material._filament_state()._sensor_filament_status = lambda now: {'h2': {'state': sensor}}
-    with pytest.raises(ValueError, match='sensor is empty or unavailable'):
+    with pytest.raises(ValueError, match='no filament at its sensor'):
         material.cmd_START_PRINT(start_command(request))
     assert objects['gcode'].scripts == []
 
@@ -32,23 +21,13 @@ def test_present_filament_missing_profile_can_be_explicitly_confirmed(print_mate
     assert material.print_submission['state'] == 'submitted'
 
 
-def test_sliced_material_mismatch_requires_confirmation(print_material):
-    material, objects, request, path = print_material
-    request['sliced_materials'] = {'0': 'ABS'}
-    with pytest.raises(ValueError, match='Confirm filament'):
-        material.cmd_START_PRINT(start_command(request))
-    request.update(id='new-request', material_confirmation=True)
-    material.cmd_START_PRINT(start_command(request))
-    assert material.print_submission['state'] == 'submitted'
-
-
 def test_staging_failure_is_optional_but_final_sensor_rechecked(print_material):
     material, objects, request, path = print_material
     def fail(*args):
         material._filament_state()._sensor_filament_status = lambda now: {'h2': {'state': 'empty'}}
         raise OSError('disk full')
     material._recovery_jobs()._stage_recovery_job = fail
-    with pytest.raises(ValueError, match='sensor is empty'):
+    with pytest.raises(ValueError, match='no filament at its sensor'):
         material.cmd_START_PRINT(start_command(request))
     assert material.print_submission['state'] == 'not_started'
     assert not any(line.startswith('SDCARD_PRINT_FILE') for line in objects['gcode'].scripts)

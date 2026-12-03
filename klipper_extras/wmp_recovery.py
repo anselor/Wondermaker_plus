@@ -22,18 +22,18 @@ from contextlib import contextmanager
 
 try:
     from .wmp_xy_homing import XYHoming
-    from .wmp_calibration_records import ProbeSaveRecord, CalibrationSaveRecord
     from .wmp_probe_state import ProbeConfigChange, ProbeEditorReceipt
     from .wmp_probe_editor import ProbeEditorCommands
     from .wmp_calibration import CalibrationHeaterOwnership, CalibrationCommands
     from . import wmp_tool_probe
+    from .wmp_bed_mesh_discard import BedMeshDiscard
 except ImportError:
     from wmp_xy_homing import XYHoming
-    from wmp_calibration_records import ProbeSaveRecord, CalibrationSaveRecord
     from wmp_probe_state import ProbeConfigChange, ProbeEditorReceipt
     from wmp_probe_editor import ProbeEditorCommands
     from wmp_calibration import CalibrationHeaterOwnership, CalibrationCommands
     import wmp_tool_probe
+    from wmp_bed_mesh_discard import BedMeshDiscard
 
 
 class ClearanceStopped(Exception):
@@ -58,13 +58,24 @@ class ObservedBottomEndstop:
         return result
 
 
+# A load-cell stop before this much travel in a segment is a bad zero, not
+# contact (as for tool-setter touches, wmp_tool_probe.MIN_TRAVEL).
+CLEARANCE_MIN_TRAVEL = 0.1
+CLEARANCE_MAX_REPEATS = 2
+
+
 def raise_for_clearance(printer, homing_move, *, clearance_confirmed, lift_mm, verified_travel_mm, stop_requested,
-                        report_progress=lambda mm: None):
+                        report_progress=lambda mm: None, rezero=None):
     """Run a probe-guarded lift with a temporary coordinate and no XY travel.
 
     The caller must own idle motion, verify near-bottom clearance, and establish
     that the attached nozzle is over a clear plate. A failed bottom seek is not
     evidence of any of those conditions.
+
+    A probe stop with less than CLEARANCE_MIN_TRAVEL in a segment repeats that
+    segment after rezero() (slow load-cell zero), at most CLEARANCE_MAX_REPEATS
+    times per segment; then the lift ends with "probe_unsettled". Any stop after real
+    travel is contact.
     """
     if not clearance_confirmed:
         raise ValueError("Confirm the starting clearance before raising the bed")
@@ -97,12 +108,15 @@ def raise_for_clearance(printer, homing_move, *, clearance_confirmed, lift_mm, v
         position = list(toolhead.get_position())
         position[2] = maximum
         toolhead.set_position(position, homing_axes=(2,))
-        for segment in range(1, math.ceil(lift_mm / 2.) + 1):
+        repeats = 0
+        segment = 1
+        while segment <= math.ceil(lift_mm / 2.):
             if stop_requested():
                 return "stopped"
             target = list(toolhead.get_position())
             target[2] = maximum - min(2. * segment, lift_mm)
-            if not 0. < toolhead.get_position()[2] - target[2] <= 2.01:
+            start = toolhead.get_position()[2]
+            if not 0. < start - target[2] <= 2.01:
                 raise ValueError("Unexpected Z position after clearance segment")
             endstop = ObservedProbe(probe)
             move = homing_move(printer, [(endstop, "probe")])
@@ -110,17 +124,32 @@ def raise_for_clearance(printer, homing_move, *, clearance_confirmed, lift_mm, v
                 # The proxy is deliberately distinct from the registered probe,
                 # so the vendor event handlers do not prepare or finish it again.
                 probe.probe_prepare(move)
+                if repeats:
+                    # Replace the activate_gcode quick zero with a settled one.
+                    rezero()
                 toolhead.wait_moves()
                 if probe.query_endstop(toolhead.get_last_move_time()):
                     return "probe_already_triggered"
-                move.homing_move(target, 2., probe_pos=True, check_triggered=False)
+                stopped = move.homing_move(target, 2., probe_pos=True, check_triggered=False)
                 toolhead.wait_moves()
                 if endstop.triggered:
-                    return "probe_contact"
+                    travel = start - stopped[2]
+                    logging.info("Bed clearance: probe stopped segment %d after %.4f mm (attempt %d; steps %s)",
+                                 segment, travel, repeats + 1,
+                                 ", ".join("%s=%d" % (p.stepper_name, p.trig_pos - p.start_pos)
+                                           for p in getattr(move, "stepper_positions", ())))
+                    if travel >= CLEARANCE_MIN_TRAVEL:
+                        return "probe_contact"
+                    if rezero is None or repeats >= CLEARANCE_MAX_REPEATS:
+                        return "probe_unsettled"
+                    repeats += 1
+                    continue
             finally:
                 probe.probe_finish(move)
                 toolhead.wait_moves()
             report_progress(maximum - target[2])
+            segment += 1
+            repeats = 0
         return "travel_limit"
     except Exception:
         printer.invoke_shutdown("Guarded bed clearance failed; Z position remains unknown")
@@ -159,6 +188,9 @@ class BottomZ:
         self.clearance = {}
         self.clearance_stop = False
         self.platform_stall_pending = False
+        # True only between home_rails_begin and home_rails_end for Z: the bed
+        # is moving down in a homing seek.
+        self.z_seek = False
         self.calibration = CalibrationCommands(self.printer, self.gcode, config)
         self.identification = None
         webhooks = self.printer.lookup_object('webhooks', None)
@@ -176,6 +208,9 @@ class BottomZ:
         self.gcode.register_command('_WMP_RAISE_BED_CLEARANCE', self.cmd_raise_clearance)
         self.gcode.register_command('_WMP_HOME_Z_BOTTOM', self.cmd_home,
                                     desc='Home Z at the bottom endstop before X/Y travel')
+        self.mesh_discard = BedMeshDiscard(self.printer, self._mesh_discard_busy)
+        self.gcode.register_command('WMP_DISCARD_BED_MESH', self.mesh_discard.cmd_WMP_DISCARD_BED_MESH,
+                                    desc='Discard an unsaved bed mesh and restore the saved one')
 
     def _connect(self):
         enable = self.printer.lookup_object('stepper_enable').lookup_enable('stepper_z')
@@ -193,21 +228,41 @@ class BottomZ:
         self.identification.check_startup()
         self._restore_platform_stall()
 
-    def _standalone_clearance_idle(self):
+    def _mesh_discard_busy(self):
+        """Why a bed mesh discard must wait, or '' when the printer is idle."""
+        now = self.printer.get_reactor().monotonic()
+        sd = self.printer.lookup_object('virtual_sdcard', None)
+        if (self.printer.lookup_object('pause_resume').get_status(now)['is_paused']
+                or self.printer.lookup_object('print_stats').get_status(now)['state'] in ('printing', 'paused')
+                or (sd is not None and sd.get_status(now).get('is_active', False))):
+            return 'Finish or cancel the print first.'
+        if self.active or self.calibration.active or self.calibration.probe_editor.busy():
+            return 'Wait for homing or calibration to finish.'
+        material = self.printer.lookup_object('wm_material', None)
+        if material is not None and (
+                any(material._material_operation_active(kind) for kind in ('filament_operation', 'toolhead_operation'))
+                or material._recovery_attempt_active()):
+            return 'Wait for the current filament, head or recovery operation to finish.'
+        return ''
+
+    def _clearance_idle(self):
+        """Live state only: no print running or paused and the SD file idle."""
         now = self.printer.get_reactor().monotonic()
         sd = self.printer.lookup_object('virtual_sdcard', None)
         return ((sd is None or not sd.get_status(now).get('is_active', False))
                 and self.printer.lookup_object('wm_material', None) is not None
-                and all(self.printer.lookup_object(name, None) is None for name in ('openace', 'AFC'))
                 and not self.printer.lookup_object('pause_resume').get_status(now)['is_paused']
                 and self.printer.lookup_object('print_stats').get_status(now)['state']
                     in ('standby', 'complete', 'cancelled', 'error'))
 
     def _handle_shutdown(self):
+        seeking, self.z_seek = self.z_seek, False
         self._invalidate()
         message, state = self.printer.get_state_message()
-        if state == 'shutdown' and message.startswith('ZRU-C016:'):
-            self.platform_stall_pending = self._standalone_clearance_idle()
+        # The stall sensor stays armed after the seek (stock G1 Z7 raise), so
+        # only a stall during the downward seek leaves the bed low.
+        if state == 'shutdown' and message.startswith('ZRU-C016:') and seeking:
+            self.platform_stall_pending = self._clearance_idle()
 
     def _platform_stall_path(self):
         config_path = self.printer.get_start_args()['config_file']
@@ -250,13 +305,14 @@ class BottomZ:
             age = time.monotonic() - json.loads(payload)['observed']
         except (ValueError, KeyError, TypeError):
             return
-        if 0. <= age <= self.STALL_RECEIPT_MAX_AGE and self._standalone_clearance_idle():
+        if 0. <= age <= self.STALL_RECEIPT_MAX_AGE and self._clearance_idle():
             self.clearance = dict(ticket=uuid.uuid4().hex, sequence=0, state='blocked',
                                   origin='platform_stall', raised_mm=0., target_mm=0.)
             logging.info('Restored attended bed clearance offer after platform stall')
 
     def _invalidate(self, *args):
         self.valid = False
+        self.z_seek = False
         self.bottom_switch_missed = False
         self.clearance_stop = True
         self.clearance = {}
@@ -272,12 +328,21 @@ class BottomZ:
     def _home_begin(self, homing_state, rails):
         if self._z_rail(rails):
             self._invalidate()
+            self.z_seek = True
 
     def _home_end(self, homing_state, rails):
+        # A completed Z home ends every fault offer; the bed may move up next.
         if self._z_rail(rails):
+            self.z_seek = False
             self.valid = True
+            self.platform_stall_pending = False
+            self.clearance = {}
 
     def get_status(self, eventtime):
+        try:
+            xy_probe_height = self.calibration.xy_probe_height()
+        except ValueError:
+            xy_probe_height = {}
         axes = self.printer.lookup_object('toolhead').get_status(eventtime)['homed_axes']
         editor = self.calibration.probe_editor
         calibration_active = self.calibration.active or editor.busy()
@@ -291,6 +356,9 @@ class BottomZ:
                 'bed_clearance': dict(self.clearance),
                 'platform_stall_recovery_pending': self.platform_stall_pending,
                 'bed_clearance_protocol': 1,
+                'bed_raise_available': self._raise_offered(),
+                'bed_mesh_discard_available': self.mesh_discard.available(),
+                'clearance_home': self.clearance_home_pending(),
                 'calibration_failed': self.calibration.failure,
                 'calibration_active': calibration_active,
                 'calibration_active_reason': active_reason,
@@ -299,18 +367,22 @@ class BottomZ:
                 'calibration_checkpoint': self.calibration.checkpoint,
                 'calibration_save_result': dict(self.calibration.save_result),
                 'calibration_attempt_protocol': 1,
-                'calibration_ticket_protocol': 1,
                 'calibration_cancel_protocol': 2,
                 'homing_operation_protocol': 1,
                 'homing_raw_protocol': int(self.calibration.raw_homing.installed),
                 'calibration_checkpoint_protocol': 1,
-                'calibration_next_ticket': str(self.calibration._ticket_counter + 1),
                 'calibration_attempt': self.calibration.attempt_status(),
                 'nozzle_scrub': self.calibration.nozzle_scrub.get_status(),
+                'xy_probe_height': xy_probe_height,
                 'calibration_progress': self.calibration.progress.get_status(),
+                'bed_level': self.calibration.bed_level_status(),
                 'nozzle_touch': self.calibration.nozzle_touch.get_status(),
-                'identification': self.identification.get_status() if self.identification else
-                    {'protocol': 2, 'state': 'idle', 'steps': [], 'failure': '', 'restart_required': False}}
+                'identification': self.identification_status()}
+
+    def identification_status(self):
+        if self.identification:
+            return self.identification.get_status()
+        return {'protocol': 2, 'state': 'idle', 'steps': [], 'failure': '', 'restart_required': False}
 
     def handle_identification_cancel(self, request):
         if self.identification is None:
@@ -395,32 +467,27 @@ class BottomZ:
             namespace['HomingMove'] = original
 
     def handle_clearance_stop(self, request):
-        ticket = request.get_str('ticket')
-        sequence = request.get_int('sequence')
-        if (ticket != self.clearance.get('ticket') or sequence != self.clearance.get('sequence')
-                or self.clearance.get('state') not in ('raising', 'stopping')):
-            raise request.error('Bed clearance lift is no longer active')
+        """Stop a running lift. Request fields are ignored."""
         self.clearance_stop = True
-        self.clearance['state'] = 'stopping'
-        request.send({'ticket': ticket, 'sequence': sequence, 'state': 'stopping'})
+        if self.clearance.get('state') in ('raising', 'stopping'):
+            self.clearance['state'] = 'stopping'
+            return request.send({'state': 'stopping'})
+        request.send({'state': self.clearance.get('state', 'idle')})
 
     def _clearance_position(self, require_xy=True):
         now = self.printer.get_reactor().monotonic()
         material = self.printer.lookup_object('wm_material', None)
         if (self.printer.is_shutdown() or material is None
-                or any(self.printer.lookup_object(name, None) is not None for name in ('openace', 'AFC'))
                 or self.active or self.calibration.active or self.calibration.probe_editor.busy()
                 or any(material._material_operation_active(kind)
                        for kind in ('filament_operation', 'toolhead_operation'))
                 or self.printer.lookup_object('pause_resume').get_status(now)['is_paused']
                 or self.printer.lookup_object('print_stats').get_status(now)['state']
                    not in ('standby', 'complete', 'cancelled', 'error')):
-            raise ValueError('Bed clearance requires an idle standalone printer')
+            raise ValueError('Wait until the printer is idle, then raise the bed.')
         attachment = material._attachment(now)
-        saved = self.printer.lookup_object('save_variables').get_status(now)['variables']
-        if (attachment.get('state') != 'attached' or saved.get('fail_flag', 0) != 0
-                or attachment.get('head') != 'h%s' % saved.get('current_extruder')):
-            raise ValueError('Verify the mounted head before raising the bed')
+        if attachment.get('state') != 'attached':
+            raise ValueError('No head is mounted. Mount a head before raising the bed.')
         toolhead = self.printer.lookup_object('toolhead')
         axes = toolhead.get_status(now)['homed_axes']
         if 'z' in axes or (require_xy and not all(axis in axes for axis in 'xy')):
@@ -433,16 +500,42 @@ class BottomZ:
             raise ValueError('The configured plate bounds are unavailable')
         return toolhead, tuple((lo + hi) / 2. for lo, hi in zip(minimum, maximum))
 
+    # Offers exist only after a fault in a downward seek: a ZRU-C016 stall
+    # restored after restart, or a bottom-switch miss in the WM+ bottom seek.
+    FAULT_ORIGINS = ('platform_stall', 'bottom_switch')
+    RAISE_STATES = ('blocked', 'clear', 'probe_already_triggered', 'probe_unsettled')
+
+    def _raise_offered(self):
+        """A fault offer is pending and the printer can run the guarded lift."""
+        if (self.clearance.get('origin') not in self.FAULT_ORIGINS
+                or self.clearance.get('state') not in self.RAISE_STATES):
+            return False
+        try:
+            self._clearance_position(require_xy=False)
+            return True
+        except Exception:  # Status reads must never fail on a missing object.
+            return False
+
+    def clearance_home_pending(self):
+        """Home Z must stay at the bottom while a clearance record is open."""
+        return bool(self.clearance.get('state')) and self.clearance.get('state') != 'homed'
+
+    def _clearance_rezero(self):
+        """The slow load-cell zero, or None when the vendor macro is absent."""
+        if self.printer.lookup_object('gcode_macro _LEVELING_TRIGGER_S', None) is None:
+            return None
+        return lambda: self.gcode.run_script_from_command('_LEVELING_TRIGGER_S')
+
     def cmd_raise_clearance(self, gcmd):
-        ticket = gcmd.get('TICKET', '')
-        sequence = gcmd.get_int('SEQUENCE', minval=0)
+        # TICKET, SEQUENCE and CONFIRM are accepted from older screens and ignored.
         record = self.clearance
-        if (not ticket or ticket != record.get('ticket') or sequence != record.get('sequence')
-                or record.get('state') not in ('blocked', 'clear', 'probe_already_triggered')
-                or gcmd.get('CONFIRM', '0') != '1'):
-            raise gcmd.error('Review the current bed clearance prompt before lifting')
+        if record.get('state') not in self.RAISE_STATES:
+            raise gcmd.error('Raise bed is offered only after the bed fails to lower '
+                             '(platform lowering error or bottom switch not reached).')
+        sequence = record.get('sequence', 0)
         initial = record['raised_mm']
-        if record.get('origin') == 'platform_stall' and initial < 25.:
+        # A fault offer starts with the 25 mm "Raise bed 25 mm" lift.
+        if record.get('origin') in self.FAULT_ORIGINS and initial < 25.:
             requested = 25. - initial
         else:
             requested = 150. - initial if initial < 150. else 25.
@@ -484,11 +577,14 @@ class BottomZ:
                 self.printer, homing_move, clearance_confirmed=True,
                 lift_mm=requested, verified_travel_mm=travel,
                 stop_requested=lambda: self.clearance is not record or self.clearance_stop,
-                report_progress=lambda mm: record.update(raised_mm=initial + mm))
+                report_progress=lambda mm: record.update(raised_mm=initial + mm),
+                rezero=self._clearance_rezero())
             if result in ('stopped', 'travel_limit'):
                 record['state'] = 'clear'
+            elif result in ('probe_already_triggered', 'probe_unsettled'):
+                record['state'] = result
             else:
-                record['state'] = 'probe_already_triggered' if result == 'probe_already_triggered' else 'contact'
+                record['state'] = 'contact'
             logging.info('Bed clearance lift ended: %s at %.1f of %.1f mm',
                          result, record['raised_mm'], record['target_mm'])
         except ClearanceStopped:
@@ -503,6 +599,18 @@ class BottomZ:
                 record['state'] = 'fault'
             raise
 
+    def _log_bottom_switch(self):
+        """Record whether the bottom switch (PD2) reads pressed before the seek."""
+        try:
+            toolhead = self.printer.lookup_object('toolhead')
+            rail = toolhead.get_kinematics().rails[2]
+            pressed = [bool(endstop.query_endstop(toolhead.get_last_move_time()))
+                       for endstop, name in rail.get_endstops()]
+            logging.info('WMP bottom Z: bottom switch %s before the seek',
+                         'pressed' if all(pressed) else 'open' if not any(pressed) else 'mixed %s' % pressed)
+        except Exception:
+            logging.exception('WMP bottom Z: bottom switch state unavailable before the seek')
+
     def cmd_home(self, gcmd):
         # A preflight refusal has performed no homing. Only a failed started
         # home invalidates physical position and must retire queued movement.
@@ -511,14 +619,11 @@ class BottomZ:
         clearance_request = attempt.get('request', '') if attempt.get('clearance_recovery') else ''
         recovery_ticket = gcmd.get('RECOVERY_TICKET', '')
         receipt = None
-        if recovery_ticket:
-            if (recovery_ticket != self.clearance.get('ticket')
-                    or self.clearance.get('state') not in ('clear', 'contact')
-                    or gcmd.get_int('SEQUENCE', minval=0) != self.clearance.get('sequence')
-                    or gcmd.get('CONFIRM', '0') != '1'):
-                raise gcmd.error('Confirm the obstruction is removed before homing Z')
+        # The ticket value, SEQUENCE and CONFIRM are not checked; the press is
+        # the confirmation that the obstruction was removed.
+        if recovery_ticket and self.clearance.get('state') in ('clear', 'contact'):
             receipt = dict(self.clearance)
-            receipt['sequence'] += 1
+            receipt['sequence'] = receipt.get('sequence', 0) + 1
         try:
             now = self.printer.get_reactor().monotonic()
             ps = self.printer.lookup_object('print_stats').get_status(now)
@@ -571,6 +676,7 @@ class BottomZ:
             # Discard compensation without moving. Native home resets the Z
             # base to the retained homing offset; do not erase tool offsets.
             self.gcode.run_script_from_command('BED_MESH_CLEAR')
+            self._log_bottom_switch()
             self.gcode.run_script_from_command('STEPPER_DIAG_ENABLE CHIP=stepper_z')
             try:
                 native = self.printer.lookup_object('homing')
@@ -589,11 +695,13 @@ class BottomZ:
                         missed = False
                 self.printer.lookup_object('toolhead').wait_moves()
             finally:
+                self.z_seek = False
                 self.gcode.run_script_from_command('STEPPER_DIAG_DISABLE CHIP=stepper_z')
             if missed:
                 self.bottom_switch_missed = True
                 if receipt is None:
-                    receipt = dict(ticket=uuid.uuid4().hex, request=clearance_request, sequence=0)
+                    receipt = dict(ticket=uuid.uuid4().hex, request=clearance_request, sequence=0,
+                                   origin='bottom_switch')
                 self.clearance = dict(receipt, state='blocked', raised_mm=0., target_mm=0.)
             else:
                 self.valid = True

@@ -1,0 +1,1253 @@
+[
+  {
+    "status": {
+      "openace_live": {
+        "material_change_prompt": null,
+        "session_id": "ed652e1397944d0b967c2846b0e78e0f",
+        "config_revision": 0,
+        "operation": null,
+        "fault_sequence": 0,
+        "recovery_pending": false,
+        "connected": {
+          "ace0": true
+        },
+        "slot_presence": {
+          "ace0": [
+            true,
+            null,
+            null,
+            null
+          ]
+        },
+        "tag_revision": 1
+      },
+      "openace_material_state": {
+        "session_id": "ed652e1397944d0b967c2846b0e78e0f",
+        "legacy_session_id": 100,
+        "loaded": {
+          "h0": {
+            "state": "unknown",
+            "destination": null,
+            "identity": null,
+            "evidence": "none",
+            "verified": false
+          },
+          "h1": {
+            "state": "unknown",
+            "destination": null,
+            "identity": null,
+            "evidence": "none",
+            "verified": false
+          }
+        },
+        "active_tool_map": {},
+        "blocked_tools": {},
+        "job": {
+          "source": "default",
+          "file": null,
+          "config_revision": 0,
+          "pairs": [],
+          "active": false,
+          "state": "none",
+          "restored_from": "none",
+          "staged": "none",
+          "staged_reason": ""
+        },
+        "filament_repair": [],
+        "manual_flow": {
+          "version": 1,
+          "available": false,
+          "reason": "no captured paused direct-tool context",
+          "context": null,
+          "tool": null,
+          "head": null,
+          "source": null,
+          "change_id": null,
+          "identity": null,
+          "loaded": null,
+          "temperature": {
+            "print_c": null,
+            "procedure_c": null
+          },
+          "target_prime_mm": null,
+          "presence": null,
+          "mounted": null,
+          "operation": "idle",
+          "correction_required": false,
+          "correction_reason": "",
+          "purge": {
+            "declared_mm": null,
+            "completed_mm": 0.0,
+            "remaining_mm": null,
+            "state": "undeclared",
+            "receipt_write_pending": false,
+            "known_partial_continuation": false
+          },
+          "prepare_completion": "not_recorded"
+        }
+      }
+    },
+    "configuration_reply": {
+      "result": {
+        "status": {
+          "openace": {
+            "session_id": 100,
+            "config_revision": 0,
+            "management": {
+              "capabilities": {
+                "version": 1,
+                "unit_add_expect_context": 1,
+                "unit_accept_expect_context": 1,
+                "effective_settings": 1,
+                "identity_settings": 1
+              },
+              "add_candidates": [],
+              "units": {
+                "ace0": {
+                  "accepted_identity": {
+                    "location": "/dev/serial/by-path/p1",
+                    "adapter": "SN1",
+                    "device": "uid:111111112222222233333333"
+                  },
+                  "observed_identity": null,
+                  "candidate_incarnation": "('/dev/pts/24', '1a86', '55d3', 'ace2', 'SN1', None, '/dev/serial/by-path/p1', None)",
+                  "generation": "ace2",
+                  "binding": "usb_serial:SN1",
+                  "runtime_epoch": 0,
+                  "accept_context": null
+                }
+              },
+              "head_settings": {
+                "h0": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                },
+                "h1": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                }
+              },
+              "source_settings": {
+                "ace0:0": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:1": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:2": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:3": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                }
+              },
+              "identity_settings": {
+                "h0": null,
+                "h1": null,
+                "ace0:0": {
+                  "values": {
+                    "material": "PLA",
+                    "color": "#00ff00",
+                    "nozzle_temp": 0,
+                    "bed_temp": 0,
+                    "name": "",
+                    "vendor": "",
+                    "line": "",
+                    "color_name": "",
+                    "spool_id": null,
+                    "nozzle_temp_min": 0,
+                    "nozzle_temp_max": 0
+                  },
+                  "display_name": "",
+                  "provenance": {
+                    "source": "rfid",
+                    "weight": null
+                  }
+                },
+                "ace0:1": null,
+                "ace0:2": null,
+                "ace0:3": null
+              }
+            },
+            "units": [
+              {
+                "id": "ace0",
+                "generation": "ace2",
+                "binding": "usb_serial:SN1",
+                "slots": 4,
+                "name": "ace0"
+              }
+            ],
+            "default_tool_map": {},
+            "unit_settings": {
+              "ace0": {
+                "effective": {
+                  "generation": "ace2",
+                  "usb_serial": "SN1",
+                  "usb_path": null,
+                  "slots": 4,
+                  "assist_mode": "buffer",
+                  "stop_survives_disconnect": false,
+                  "feed_speed": 50,
+                  "retract_speed": 50,
+                  "max_feed_mm": 1500
+                },
+                "origins": {
+                  "generation": "config",
+                  "usb_serial": "config",
+                  "usb_path": "default",
+                  "slots": "default",
+                  "assist_mode": "config",
+                  "stop_survives_disconnect": "default",
+                  "feed_speed": "default",
+                  "retract_speed": "default",
+                  "max_feed_mm": "default"
+                }
+              }
+            },
+            "identity_persistence": null,
+            "capabilities": {
+              "job_map": 1,
+              "preheat": 1,
+              "owns_tool_commands": false,
+              "native_select": true,
+              "max_virtual_tools": 8,
+              "max_map_pairs": 256,
+              "inventory_publication": true,
+              "drivers_loaded": true
+            }
+          }
+        }
+      }
+    },
+    "inventory_reply": {
+      "result": {
+        "status": {
+          "openace": {
+            "inventory": {
+              "ace0:0": {
+                "material": "PLA",
+                "color": "#00ff00",
+                "nozzle_temp": 0,
+                "bed_temp": 0,
+                "name": "",
+                "vendor": "",
+                "line": "",
+                "color_name": "",
+                "spool_id": null,
+                "weight": null,
+                "source": "rfid"
+              }
+            },
+            "management": {
+              "capabilities": {
+                "version": 1,
+                "unit_add_expect_context": 1,
+                "unit_accept_expect_context": 1,
+                "effective_settings": 1,
+                "identity_settings": 1
+              },
+              "add_candidates": [],
+              "units": {
+                "ace0": {
+                  "accepted_identity": {
+                    "location": "/dev/serial/by-path/p1",
+                    "adapter": "SN1",
+                    "device": "uid:111111112222222233333333"
+                  },
+                  "observed_identity": null,
+                  "candidate_incarnation": "('/dev/pts/24', '1a86', '55d3', 'ace2', 'SN1', None, '/dev/serial/by-path/p1', None)",
+                  "generation": "ace2",
+                  "binding": "usb_serial:SN1",
+                  "runtime_epoch": 0,
+                  "accept_context": null
+                }
+              },
+              "head_settings": {
+                "h0": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                },
+                "h1": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                }
+              },
+              "source_settings": {
+                "ace0:0": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:1": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:2": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:3": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                }
+              },
+              "identity_settings": {
+                "h0": null,
+                "h1": null,
+                "ace0:0": {
+                  "values": {
+                    "material": "PLA",
+                    "color": "#00ff00",
+                    "nozzle_temp": 0,
+                    "bed_temp": 0,
+                    "name": "",
+                    "vendor": "",
+                    "line": "",
+                    "color_name": "",
+                    "spool_id": null,
+                    "nozzle_temp_min": 0,
+                    "nozzle_temp_max": 0
+                  },
+                  "display_name": "",
+                  "provenance": {
+                    "source": "rfid",
+                    "weight": null
+                  }
+                },
+                "ace0:1": null,
+                "ace0:2": null,
+                "ace0:3": null
+              }
+            }
+          },
+          "openace_live": {
+            "session_id": "ed652e1397944d0b967c2846b0e78e0f",
+            "config_revision": 0,
+            "tag_revision": 1,
+            "connected": {
+              "ace0": true
+            },
+            "slot_presence": {
+              "ace0": [
+                true,
+                null,
+                null,
+                null
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "status": {
+      "openace_live": {
+        "tag_revision": 2
+      }
+    },
+    "configuration_reply": {
+      "result": {
+        "status": {
+          "openace": {
+            "session_id": 100,
+            "config_revision": 0,
+            "management": {
+              "capabilities": {
+                "version": 1,
+                "unit_add_expect_context": 1,
+                "unit_accept_expect_context": 1,
+                "effective_settings": 1,
+                "identity_settings": 1
+              },
+              "add_candidates": [],
+              "units": {
+                "ace0": {
+                  "accepted_identity": {
+                    "location": "/dev/serial/by-path/p1",
+                    "adapter": "SN1",
+                    "device": "uid:111111112222222233333333"
+                  },
+                  "observed_identity": null,
+                  "candidate_incarnation": "('/dev/pts/24', '1a86', '55d3', 'ace2', 'SN1', None, '/dev/serial/by-path/p1', None)",
+                  "generation": "ace2",
+                  "binding": "usb_serial:SN1",
+                  "runtime_epoch": 0,
+                  "accept_context": null
+                }
+              },
+              "head_settings": {
+                "h0": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                },
+                "h1": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                }
+              },
+              "source_settings": {
+                "ace0:0": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:1": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:2": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:3": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                }
+              },
+              "identity_settings": {
+                "h0": null,
+                "h1": null,
+                "ace0:0": {
+                  "values": {
+                    "material": "PLA",
+                    "color": "#0000ff",
+                    "nozzle_temp": 0,
+                    "bed_temp": 0,
+                    "name": "",
+                    "vendor": "",
+                    "line": "",
+                    "color_name": "",
+                    "spool_id": null,
+                    "nozzle_temp_min": 0,
+                    "nozzle_temp_max": 0
+                  },
+                  "display_name": "",
+                  "provenance": {
+                    "source": "rfid",
+                    "weight": null
+                  }
+                },
+                "ace0:1": null,
+                "ace0:2": null,
+                "ace0:3": null
+              }
+            },
+            "units": [
+              {
+                "id": "ace0",
+                "generation": "ace2",
+                "binding": "usb_serial:SN1",
+                "slots": 4,
+                "name": "ace0"
+              }
+            ],
+            "default_tool_map": {},
+            "unit_settings": {
+              "ace0": {
+                "effective": {
+                  "generation": "ace2",
+                  "usb_serial": "SN1",
+                  "usb_path": null,
+                  "slots": 4,
+                  "assist_mode": "buffer",
+                  "stop_survives_disconnect": false,
+                  "feed_speed": 50,
+                  "retract_speed": 50,
+                  "max_feed_mm": 1500
+                },
+                "origins": {
+                  "generation": "config",
+                  "usb_serial": "config",
+                  "usb_path": "default",
+                  "slots": "default",
+                  "assist_mode": "config",
+                  "stop_survives_disconnect": "default",
+                  "feed_speed": "default",
+                  "retract_speed": "default",
+                  "max_feed_mm": "default"
+                }
+              }
+            },
+            "identity_persistence": null,
+            "capabilities": {
+              "job_map": 1,
+              "preheat": 1,
+              "owns_tool_commands": false,
+              "native_select": true,
+              "max_virtual_tools": 8,
+              "max_map_pairs": 256,
+              "inventory_publication": true,
+              "drivers_loaded": true
+            }
+          }
+        }
+      }
+    },
+    "inventory_reply": {
+      "result": {
+        "status": {
+          "openace": {
+            "inventory": {
+              "ace0:0": {
+                "material": "PLA",
+                "color": "#0000ff",
+                "nozzle_temp": 0,
+                "bed_temp": 0,
+                "name": "",
+                "vendor": "",
+                "line": "",
+                "color_name": "",
+                "spool_id": null,
+                "weight": null,
+                "source": "rfid"
+              }
+            },
+            "management": {
+              "capabilities": {
+                "version": 1,
+                "unit_add_expect_context": 1,
+                "unit_accept_expect_context": 1,
+                "effective_settings": 1,
+                "identity_settings": 1
+              },
+              "add_candidates": [],
+              "units": {
+                "ace0": {
+                  "accepted_identity": {
+                    "location": "/dev/serial/by-path/p1",
+                    "adapter": "SN1",
+                    "device": "uid:111111112222222233333333"
+                  },
+                  "observed_identity": null,
+                  "candidate_incarnation": "('/dev/pts/24', '1a86', '55d3', 'ace2', 'SN1', None, '/dev/serial/by-path/p1', None)",
+                  "generation": "ace2",
+                  "binding": "usb_serial:SN1",
+                  "runtime_epoch": 0,
+                  "accept_context": null
+                }
+              },
+              "head_settings": {
+                "h0": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                },
+                "h1": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                }
+              },
+              "source_settings": {
+                "ace0:0": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:1": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:2": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:3": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                }
+              },
+              "identity_settings": {
+                "h0": null,
+                "h1": null,
+                "ace0:0": {
+                  "values": {
+                    "material": "PLA",
+                    "color": "#0000ff",
+                    "nozzle_temp": 0,
+                    "bed_temp": 0,
+                    "name": "",
+                    "vendor": "",
+                    "line": "",
+                    "color_name": "",
+                    "spool_id": null,
+                    "nozzle_temp_min": 0,
+                    "nozzle_temp_max": 0
+                  },
+                  "display_name": "",
+                  "provenance": {
+                    "source": "rfid",
+                    "weight": null
+                  }
+                },
+                "ace0:1": null,
+                "ace0:2": null,
+                "ace0:3": null
+              }
+            }
+          },
+          "openace_live": {
+            "session_id": "ed652e1397944d0b967c2846b0e78e0f",
+            "config_revision": 0,
+            "tag_revision": 2,
+            "connected": {
+              "ace0": true
+            },
+            "slot_presence": {
+              "ace0": [
+                true,
+                null,
+                null,
+                null
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "status": {
+      "openace_live": {
+        "tag_revision": 3
+      }
+    },
+    "configuration_reply": {
+      "result": {
+        "status": {
+          "openace": {
+            "session_id": 100,
+            "config_revision": 0,
+            "management": {
+              "capabilities": {
+                "version": 1,
+                "unit_add_expect_context": 1,
+                "unit_accept_expect_context": 1,
+                "effective_settings": 1,
+                "identity_settings": 1
+              },
+              "add_candidates": [],
+              "units": {
+                "ace0": {
+                  "accepted_identity": {
+                    "location": "/dev/serial/by-path/p1",
+                    "adapter": "SN1",
+                    "device": "uid:111111112222222233333333"
+                  },
+                  "observed_identity": null,
+                  "candidate_incarnation": "('/dev/pts/24', '1a86', '55d3', 'ace2', 'SN1', None, '/dev/serial/by-path/p1', None)",
+                  "generation": "ace2",
+                  "binding": "usb_serial:SN1",
+                  "runtime_epoch": 0,
+                  "accept_context": null
+                }
+              },
+              "head_settings": {
+                "h0": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                },
+                "h1": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                }
+              },
+              "source_settings": {
+                "ace0:0": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:1": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:2": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:3": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                }
+              },
+              "identity_settings": {
+                "h0": null,
+                "h1": null,
+                "ace0:0": null,
+                "ace0:1": null,
+                "ace0:2": null,
+                "ace0:3": null
+              }
+            },
+            "units": [
+              {
+                "id": "ace0",
+                "generation": "ace2",
+                "binding": "usb_serial:SN1",
+                "slots": 4,
+                "name": "ace0"
+              }
+            ],
+            "default_tool_map": {},
+            "unit_settings": {
+              "ace0": {
+                "effective": {
+                  "generation": "ace2",
+                  "usb_serial": "SN1",
+                  "usb_path": null,
+                  "slots": 4,
+                  "assist_mode": "buffer",
+                  "stop_survives_disconnect": false,
+                  "feed_speed": 50,
+                  "retract_speed": 50,
+                  "max_feed_mm": 1500
+                },
+                "origins": {
+                  "generation": "config",
+                  "usb_serial": "config",
+                  "usb_path": "default",
+                  "slots": "default",
+                  "assist_mode": "config",
+                  "stop_survives_disconnect": "default",
+                  "feed_speed": "default",
+                  "retract_speed": "default",
+                  "max_feed_mm": "default"
+                }
+              }
+            },
+            "identity_persistence": null,
+            "capabilities": {
+              "job_map": 1,
+              "preheat": 1,
+              "owns_tool_commands": false,
+              "native_select": true,
+              "max_virtual_tools": 8,
+              "max_map_pairs": 256,
+              "inventory_publication": true,
+              "drivers_loaded": true
+            }
+          }
+        }
+      }
+    },
+    "inventory_reply": {
+      "result": {
+        "status": {
+          "openace": {
+            "inventory": {},
+            "management": {
+              "capabilities": {
+                "version": 1,
+                "unit_add_expect_context": 1,
+                "unit_accept_expect_context": 1,
+                "effective_settings": 1,
+                "identity_settings": 1
+              },
+              "add_candidates": [],
+              "units": {
+                "ace0": {
+                  "accepted_identity": {
+                    "location": "/dev/serial/by-path/p1",
+                    "adapter": "SN1",
+                    "device": "uid:111111112222222233333333"
+                  },
+                  "observed_identity": null,
+                  "candidate_incarnation": "('/dev/pts/24', '1a86', '55d3', 'ace2', 'SN1', None, '/dev/serial/by-path/p1', None)",
+                  "generation": "ace2",
+                  "binding": "usb_serial:SN1",
+                  "runtime_epoch": 0,
+                  "accept_context": null
+                }
+              },
+              "head_settings": {
+                "h0": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                },
+                "h1": {
+                  "effective": {
+                    "capture_mm": 10,
+                    "capture_step_mm": 5
+                  },
+                  "origins": {
+                    "capture_mm": "config",
+                    "capture_step_mm": "default"
+                  }
+                }
+              },
+              "source_settings": {
+                "ace0:0": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:1": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:2": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                },
+                "ace0:3": {
+                  "effective": {
+                    "feeder_hold_mm": 100,
+                    "feed_to_sensor_mm": 1200,
+                    "feed_timeout_s": 60.0,
+                    "path_clear_mm": null,
+                    "feeder_to_inlet_mm": null,
+                    "unload_mode": "rollback_assist"
+                  },
+                  "origins": {
+                    "feeder_hold_mm": "default",
+                    "feed_to_sensor_mm": "default",
+                    "feed_timeout_s": "default",
+                    "path_clear_mm": "unset",
+                    "feeder_to_inlet_mm": "unset",
+                    "unload_mode": "default"
+                  },
+                  "geometry": "unestablished"
+                }
+              },
+              "identity_settings": {
+                "h0": null,
+                "h1": null,
+                "ace0:0": null,
+                "ace0:1": null,
+                "ace0:2": null,
+                "ace0:3": null
+              }
+            }
+          },
+          "openace_live": {
+            "session_id": "ed652e1397944d0b967c2846b0e78e0f",
+            "config_revision": 0,
+            "tag_revision": 3,
+            "connected": {
+              "ace0": true
+            },
+            "slot_presence": {
+              "ace0": [
+                true,
+                null,
+                null,
+                null
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+]

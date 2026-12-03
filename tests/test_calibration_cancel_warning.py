@@ -14,17 +14,17 @@ def test_only_matching_confirmed_cancel_suppresses_warning(tmp_path):
 using namespace wmp_ui::native;
 using wmp_ui::Json;
 int main() {
- const std::string session(32,'a'), request(32,'b'), ticket="7";
+ const std::string session(32,'a'), request(32,'b');
  Json data{{"fresh",true},{"printer_state","ready"},{"owner","standalone"},
    {"calibration_session",session},{"maintenance_cancel_requested",true},
    {"maintenance_cancel_session",session},{"maintenance_cancel_request",request},
    {"calibration_active",false},
-   {"calibration_attempt",{{"protocol",1},{"session",session},{"request",request},{"ticket",ticket},
+   {"calibration_attempt",{{"protocol",1},{"session",session},{"request",request},
      {"operation","home"},{"state","failed"},{"cancel_requested",true},
      {"cancel_phase","after Y homing"},{"error","Homing cancellation requested; stopped after Y homing"},
      {"cancel_cleanup",{{"state","complete"},{"offsets","not_needed"},{"park","held"},{"error",""}}}}}};
  const auto text=data["calibration_attempt"]["error"].get<std::string>();
- auto matches=[&](const Json&d,const std::string&m){return confirmed_calibration_cancel_notice(d,session,request,ticket,m);};
+ auto matches=[&](const Json&d,const std::string&m){return confirmed_calibration_cancel_notice(d,session,request,m);};
  assert(matches(data,text));
  assert(!matches(data,"ZRU-B001: Screen-Mainboard communication error"));
  assert(!matches(data,text+"; transport failed"));
@@ -33,7 +33,7 @@ int main() {
  for(const auto*key:{"calibration_session","maintenance_cancel_session","maintenance_cancel_request"}){auto d=data;d[key]=std::string(32,'c');assert(!matches(d,text));}
  for(const auto*owner:{"openace","AFC","unknown"}){auto d=data;d["owner"]=owner;assert(!matches(d,text));}
  auto d=data;d["calibration_active"]=true;assert(!matches(d,text));
- for(const auto*key:{"session","request","ticket"}){d=data;d["calibration_attempt"][key]="replacement";assert(!matches(d,text));}
+ for(const auto*key:{"session","request"}){d=data;d["calibration_attempt"][key]="replacement";assert(!matches(d,text));}
  for(const auto*state:{"pending","complete","refused"}){d=data;d["calibration_attempt"]["state"]=state;assert(!matches(d,text));}
  d=data;d["calibration_attempt"]["cancel_requested"]=false;assert(!matches(d,text));
  d=data;d["calibration_attempt"]["cancel_phase"]="";assert(!matches(d,text));
@@ -45,9 +45,10 @@ int main() {
  d["calibration_attempt"]["error"]="Calibration cancellation requested; stopped during heater wait";
  d["calibration_attempt"]["cancel_cleanup"]["park"]="parked";
  assert(matches(d,d["calibration_attempt"]["error"]));
- assert(!confirmed_calibration_cancel_notice(data,"",request,ticket,text));
- assert(!confirmed_calibration_cancel_notice(data,session,"",ticket,text));
- assert(!confirmed_calibration_cancel_notice(data,session,request,"",text));
+ assert(!confirmed_calibration_cancel_notice(data,"",request,text));
+ assert(!confirmed_calibration_cancel_notice(data,session,"",text));
+ // An older printer's ticket in the record changes nothing.
+ d=data;d["calibration_attempt"]["ticket"]="7";assert(matches(d,text));
  // Bad or absent data cannot silence a warning, and must never throw.
  for(const auto&bad:{Json(),Json::array(),Json{{"fresh","bad"}},Json{{"calibration_attempt",17}}})assert(!matches(bad,text));
 }
@@ -87,16 +88,16 @@ void*test_resolve(std::uintptr_t){assert(false);return nullptr;}
 struct RuntimeReceiptTest {
  static void bind(Runtime&r){
   const std::string session(32,'a'),request(32,'b');
-  r.calibration_binding_={&r,session,request};r.calibration_binding_.ticket="7";
-  r.calibration_cancel_requested_=true;r.at_=1000;
-  r.normalized_={{"fresh",true},{"printer_state","ready"},{"owner","standalone"},
+  r.calibration_binding_={&r,session,request};
+  r.calibration_cancel_requested_=true;r.status_.received(1000);
+  r.status_.edit()={{"fresh",true},{"printer_state","ready"},{"owner","standalone"},
    {"calibration_session",session},{"calibration_active",false},
-   {"calibration_attempt",{{"protocol",1},{"session",session},{"request",request},{"ticket","7"},
+   {"calibration_attempt",{{"protocol",1},{"session",session},{"request",request},
     {"operation","home"},{"state","failed"},{"cancel_requested",true},
     {"cancel_phase","after Y homing"},{"error","Homing cancellation requested; stopped after Y homing"},
     {"cancel_cleanup",{{"state","complete"},{"offsets","not_needed"},{"park","held"},{"error",""}}}}}};
  }
- static void stale(Runtime&r){r.at_=-1;}
+ static void stale(Runtime&r){r.status_.received(-1);}
  static void replaced(Runtime&r){r.calibration_binding_.request=std::string(32,'c');}
 };
 }}

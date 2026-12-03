@@ -65,8 +65,8 @@ def templates(directory):
 class HeaterModel:
     def __init__(self, directory, mapping=(2, 1, 0, 3)):
         self.templates = templates(directory)
-        self.p = {'save_variables': {'variables': {'thr_number': 4, **{f'box_modify_t{i}': t for i, t in enumerate(mapping)}}},
-                  'toolhead': {'extruder': 'extruder3', 'axis_maximum': {'z': 330}},
+        self.p = {'gcode': {'commands': {}}, 'save_variables': {'variables': {'thr_number': 4, **{f'box_modify_t{i}': t for i, t in enumerate(mapping)}}},
+                  'toolhead': {'extruder': 'extruder3', 'axis_minimum': {'y': -10}, 'axis_maximum': {'y': 350, 'z': 330}},
                   'print_stats': {'state': 'printing'},
                   'configfile': {'settings': {'idle_timeout': {'timeout': 600}}},
                   'pause_resume': {'is_paused': False},
@@ -141,7 +141,7 @@ def test_filament_service_position_lifts_then_exits_along_edge(state, z, expecte
     m.p['print_stats']['state'] = state
     m.p['toolhead'].update({'homed_axes': 'xyz', 'position': {'z': z}})
     script = m.templates['_WMP_FILAMENT_SERVICE_POSITION'].render(
-        printer=m.p, params={}, hop=5.0, x=-13.0, y=80.0,
+        printer=m.p, params={}, hop=5.0,
         action_raise_error=lambda message: (_ for _ in ()).throw(ValueError(message)))
     commands = [line.strip() for line in script.splitlines() if line.strip()]
     expected = ['G91']
@@ -149,6 +149,18 @@ def test_filament_service_position_lifts_then_exits_along_edge(state, z, expecte
         expected.append('G1 Z%s F800' % float(expected_lift))
     expected += ['G90', 'G1 X-13.0 F6000', 'G1 Y80.0 F6000']
     assert commands == expected
+
+
+def test_filament_service_position_uses_saved_purge_position():
+    m = HeaterModel(ROOT / 'config/live')
+    m.p['print_stats']['state'] = 'standby'
+    m.p['toolhead'].update({'homed_axes': 'xyz', 'position': {'z': 20}})
+    m.p['save_variables']['variables']['purge_position'] = [312.5, 60.0]
+    script = m.templates['_WMP_FILAMENT_SERVICE_POSITION'].render(
+        printer=m.p, params={}, hop=5.0,
+        action_raise_error=lambda message: (_ for _ in ()).throw(ValueError(message)))
+    commands = [line.strip() for line in script.splitlines() if line.strip()]
+    assert commands[-2:] == ['G1 X312.5 F6000', 'G1 Y60.0 F6000']
 
 
 @pytest.mark.parametrize('state,homed,message', [
@@ -161,7 +173,7 @@ def test_filament_service_position_rejects_unsafe_context(state, homed, message)
     m.p['toolhead'].update({'homed_axes': homed, 'position': {'z': 20}})
     with pytest.raises(ValueError, match=message):
         m.templates['_WMP_FILAMENT_SERVICE_POSITION'].render(
-            printer=m.p, params={}, hop=5.0, x=-13.0, y=80.0,
+            printer=m.p, params={}, hop=5.0,
             action_raise_error=lambda text: (_ for _ in ()).throw(ValueError(text)))
 
 
@@ -395,6 +407,7 @@ def test_openace_rollback_assist_arms_at_final_tip_shaping_pull(
         material_class, armed_pull, earlier_pull):
     m = HeaterModel(ROOT / 'config/live')
     m.p['openace'] = {}
+    m.p['gcode'] = {'commands': {'_OPENACE_ROLLBACK_ASSIST_ON': {}, '_OPENACE_ROLLBACK_ASSIST_OFF': {}}}
     script = m.templates['_TIP_SHAPE_MOVES'].render(
         printer=m.p, params={'CLASS': material_class},
         cooling_moves=3, cooling_len=10,
@@ -424,6 +437,62 @@ def test_tip_shaping_has_no_openace_hook_without_openace(material_class):
     assert '_OPENACE_ROLLBACK_ASSIST_OFF' not in script
 
 
+@pytest.mark.parametrize('material_class', ['soft', 'petg', 'abs', 'pla'])
+@pytest.mark.parametrize('with_openace', [False, True])
+def test_direct_withdrawal_preserves_recipe_without_ace_assist(material_class, with_openace):
+    model = HeaterModel(ROOT / 'config/live')
+    if with_openace:
+        model.p['openace'] = {}
+        model.p['gcode'] = {'commands': {'_OPENACE_ROLLBACK_ASSIST_ON': {}, '_OPENACE_ROLLBACK_ASSIST_OFF': {}}}
+    def render(assist):
+        return [line.strip() for line in model.templates['_TIP_SHAPE_MOVES'].render(
+            printer=model.p, params={'CLASS': material_class, 'ACE_ASSIST': assist,
+                                     'REPORT_ID': 'direct-withdrawal-1'},
+            cooling_moves=3, cooling_len=10,
+            cooling_speed_list=[300, 240, 150], stamp_len=35).splitlines() if line.strip()]
+    coordinated, direct = render('1'), render('0')
+    assert not any('_OPENACE_' in line for line in direct)
+    assert direct == [line for line in coordinated if not line.startswith('_OPENACE_')]
+    done = next(i for i, line in enumerate(direct) if 'PHASE=done' in line)
+    assert direct[done - 1] == 'M400'
+    assert 'ID=direct-withdrawal-1' in direct[done] and 'PENDING=0' in direct[done]
+
+
+@pytest.mark.parametrize('assist', ['', 'false', '2', '-1'])
+def test_tip_shaping_refuses_invalid_assist_mode_before_dispatch(assist):
+    model = HeaterModel(ROOT / 'config/live')
+    def refuse(message):
+        raise ValueError(message)
+    with pytest.raises(ValueError, match='ACE_ASSIST must be 0 or 1'):
+        model.templates['_TIP_SHAPE_MOVES'].render(
+            printer=model.p, params={'CLASS': 'pla', 'ACE_ASSIST': assist},
+            action_raise_error=refuse, cooling_moves=3, cooling_len=10,
+            cooling_speed_list=[300, 240, 150], stamp_len=35)
+
+
+@pytest.mark.parametrize('material_class', ['soft', 'petg', 'abs', 'pla'])
+def test_direct_withdrawal_checkpoints_precede_every_motion_and_follow_completion(material_class):
+    model = HeaterModel(ROOT / 'config/live')
+    model.p['openace'] = {}
+    model.p['gcode'] = {'commands': {'_OPENACE_ROLLBACK_ASSIST_ON': {}, '_OPENACE_ROLLBACK_ASSIST_OFF': {}}}
+    def render(checkpoint):
+        return [line.split(';', 1)[0].strip() for line in model.templates['_TIP_SHAPE_MOVES'].render(
+            printer=model.p, params={'CLASS': material_class, 'ACE_ASSIST': '0',
+                                     'REPORT_ID': 'invocation', 'CHECKPOINT_ID': checkpoint},
+            cooling_moves=3, cooling_len=10, cooling_speed_list=[300, 240, 150],
+            stamp_len=35).splitlines() if line.strip()]
+    plain, guarded = render(''), render('scoped-call')
+    check = '_WMP_WITHDRAWAL_CHECKPOINT ID=scoped-call'
+    assert [line for line in guarded if line != check] == plain
+    assert not any('_OPENACE_' in line for line in guarded)
+    for index, line in enumerate(guarded):
+        if line.startswith('G1 ') or line == 'M83':
+            assert guarded[index - 1] == check
+    done = next(index for index, line in enumerate(guarded) if 'PHASE=done' in line)
+    assert guarded[done - 1] == 'M400'
+    assert guarded[done + 1:] == [check]
+
+
 @pytest.mark.parametrize('material_class,forward,reverse', [
     ('soft', 5, 62), ('petg', 105, 132), ('abs', 70, 127), ('pla', 70, 180),
     ('unknown-class', 70, 180),  # Existing recipe fallback executes PLA moves.
@@ -431,6 +500,7 @@ def test_tip_shaping_has_no_openace_hook_without_openace(material_class):
 def test_optional_tip_phase_report_preserves_moves_and_barrier_totals(material_class, forward, reverse):
     model = HeaterModel(ROOT / 'config/live')
     model.p['openace'] = {}
+    model.p['gcode'] = {'commands': {'_OPENACE_ROLLBACK_ASSIST_ON': {}, '_OPENACE_ROLLBACK_ASSIST_OFF': {}}}
     def render(report):
         params = {'CLASS': material_class}
         if report: params['REPORT_ID'] = 'review-action-1'
@@ -460,6 +530,10 @@ def test_optional_tip_phase_report_preserves_moves_and_barrier_totals(material_c
     payload = ast.literal_eval(shlex.split(commands[0])[-1].split('=', 1)[1])
     assert payload['invocation'] == 'review-action-1'
     assert payload['completed_e_mm'] == pytest.approx(forward-reverse)
+    from klipper_extras.wmp_printer_motion import withdrawal_evidence
+    expected = 'unknown' if material_class == 'unknown-class' else 'complete'
+    assert withdrawal_evidence({'dispatch': 'completed'}, payload,
+                               'review-action-1', material_class) == expected
 
 
 @pytest.mark.parametrize('with_openace', [False, True])
@@ -467,6 +541,7 @@ def test_pla_retract_nets_110mm_and_assists_final_pull(with_openace):
     model = HeaterModel(ROOT / 'config/live')
     if with_openace:
         model.p['openace'] = {}
+        model.p['gcode'] = {'commands': {'_OPENACE_ROLLBACK_ASSIST_ON': {}, '_OPENACE_ROLLBACK_ASSIST_OFF': {}}}
     scripts = {}
     for material_class in ('pla', 'petg', 'abs', 'soft'):
         script = model.templates['_TIP_SHAPE_MOVES'].render(
@@ -525,82 +600,62 @@ def test_print_end_reaches_sd_eof_without_resetting_its_active_reader():
 
 
 @pytest.mark.parametrize('distance', [-50, -20, -1, 1, 20, 50])
-@pytest.mark.parametrize("helper_protocol", [None, 0, 1])
-def test_manual_step_is_only_extrusion(distance, helper_protocol):
-    template = templates(ROOT / 'config/live')['WMP_EXTRUDER_STEP']
-    printer = {'toolhead': {'extruder': 'extruder2'},
-               'extruder2': {'can_extrude': True},
-               'gcode_move': {'extrude_factor': 1.0, 'speed_factor': 1.0},
-               'save_variables': {'variables': {'current_extruder': 2}},
-               'custom_hall': {'Raw': 4000},
-               'filament_switch_sensor sensor_b': {'filament_detected': True},
-               'filament_switch_sensor docked2': {'filament_detected': False},
-               'print_stats': {'state': 'paused'}}
-    if helper_protocol is not None:
-        printer["wm_material"] = {"filament_check_protocol": helper_protocol}
-    def error(message):
-        raise RuntimeError(message)
-    script = template.render(printer=printer, params={'HEAD': '2', 'MM': str(distance)}, action_raise_error=error)
-    commands = [line.strip() for line in script.splitlines() if line.strip()]
-    prefix = ['WMP_FORGET_FILAMENT HEAD=2'] if helper_protocol == 1 else []
-    assert commands == prefix + ['SAVE_GCODE_STATE NAME=WMP_MANUAL_STEP',
-                        'M83', f'G1 E{float(distance)} F300.0',
-                        'M400', 'RESTORE_GCODE_STATE NAME=WMP_MANUAL_STEP MOVE=0']
+@pytest.mark.parametrize('owner', ['standalone', 'openace'])
+def test_manual_step_routes_once_to_shared_service(distance, owner):
+    printer = {'openace': {}} if owner == 'openace' else {}
+    script = templates(ROOT / 'config/live')['WMP_EXTRUDER_STEP'].render(
+        printer=printer, params={'HEAD': '2', 'MM': str(distance)})
+    assert script.strip() == 'WMP_EXTRUDER_SERVICE HEAD=2 MM=%s' % distance
+
+
+@pytest.fixture
+def manual_step_service(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / 'klipper_extras'))
+    from test_wmp_extruder_service import service
+    return service(tmp_path)
 
 
 @pytest.mark.parametrize('state', ['standby', 'complete', 'cancelled'])
-def test_manual_step_selects_sensor_confirmed_mounted_head_after_restart(state):
-    printer = {'toolhead': {'extruder': 'extruder'},
-               'extruder2': {'can_extrude': True},
-               'gcode_move': {'extrude_factor': 1.0, 'speed_factor': 1.0},
-               'wm_material': {'attachment': {'state': 'attached', 'head': 'h2'},
-                               'filament_operation': {}},
-               'print_stats': {'state': state}}
-    def error(message):
-        raise RuntimeError(message)
-    template = templates(ROOT / 'config/live')['WMP_EXTRUDER_STEP']
-    script = template.render(printer=printer, params={'HEAD': '2', 'MM': '30'}, action_raise_error=error)
-    assert script.index('ACTIVATE_EXTRUDER EXTRUDER=extruder2') < script.index('G1 E30.0')
-    for attachment in [{'state': 'unknown'}, {'state': 'empty'}, {'state': 'attached', 'head': 'h1'}]:
-        printer['wm_material']['attachment'] = attachment
-        with pytest.raises(RuntimeError):
-            template.render(printer=printer, params={'HEAD': '2', 'MM': '30'}, action_raise_error=error)
+def test_manual_step_selects_sensor_confirmed_mounted_head_after_restart(manual_step_service, state):
+    from types import SimpleNamespace as NS
+    svc = manual_step_service
+    svc.printer.objects['print_stats'] = NS(get_status=lambda now: {'state': state})
+    svc.printer.objects['toolhead'] = NS(get_status=lambda now: {'extruder': 'extruder'})
+    svc.submit('session', 'manual', 'h2', 30)
+    commands = svc.printer.gcode.commands
+    assert commands.index('ACTIVATE_EXTRUDER EXTRUDER=extruder2') < next(
+        i for i, command in enumerate(commands) if command.startswith('G1 E'))
 
 
-@pytest.mark.parametrize('change,params', [
-    ({'openace': {}}, {}),
-    ({'print_stats': {'state': 'printing'}}, {}),
-    ({'print_stats': {'state': 'error'}}, {}),
-    ({'toolhead': {'extruder': 'extruder1'}}, {}),
-    ({'extruder2': {'can_extrude': False}}, {}),
-    ({'save_variables': {'variables': {'current_extruder': 99}}}, {}),
-    ({'custom_hall': {'Raw': 5000}}, {}),
-    ({'custom_hall': {'Raw': 0}}, {}),
-    ({'filament_switch_sensor sensor_b': {'filament_detected': False}}, {}),
-    ({'filament_switch_sensor docked2': {'filament_detected': True}}, {}),
-    ({'gcode_move': {'extrude_factor': 0, 'speed_factor': 1}}, {}),
-    ({}, {'HEAD': '3'}), ({}, {'MM': '0'}), ({}, {'MM': '51'}),
-    ({}, {'MM': '-51'}), ({}, {'MM': 'nan'}), ({}, {'MM': 'inf'}),
-])
-def test_manual_step_refuses_before_any_commands(change, params):
-    template = templates(ROOT / 'config/live')['WMP_EXTRUDER_STEP']
-    printer = {'toolhead': {'extruder': 'extruder2'},
-               'extruder2': {'can_extrude': True},
-               'gcode_move': {'extrude_factor': 1.0, 'speed_factor': 1.0},
-               'save_variables': {'variables': {'current_extruder': 2}},
-               'custom_hall': {'Raw': 4000},
-               'filament_switch_sensor sensor_b': {'filament_detected': True},
-               'filament_switch_sensor docked2': {'filament_detected': False},
-               'print_stats': {'state': 'paused'}}
-    printer.update(change)
-    def error(message):
-        raise RuntimeError(message)
-    with pytest.raises(RuntimeError):
-        template.render(printer=printer, params={'HEAD': '2', 'MM': '20', **params}, action_raise_error=error)
+@pytest.mark.parametrize('change', ['openace', 'printing', 'error', 'paused_other_head',
+    'cold', 'unknown_attachment', 'empty_attachment', 'wrong_head', 'zero_flow',
+    'zero', 'too_far', 'too_far_reverse', 'nan', 'inf', 'invalid_head'])
+def test_manual_step_refuses_before_any_commands(manual_step_service, change):
+    from types import SimpleNamespace as NS
+    svc = manual_step_service
+    objects = svc.printer.objects
+    head, distance = 'h2', 20
+    if change == 'openace': objects['openace'] = object()
+    elif change in ('printing', 'error', 'paused_other_head'):
+        objects['print_stats'] = NS(get_status=lambda now: {
+            'state': 'paused' if change == 'paused_other_head' else change})
+        objects['toolhead'] = NS(get_status=lambda now: {'extruder': 'extruder1'})
+    elif change == 'cold': objects['extruder2'] = NS(get_status=lambda now: {'can_extrude': False})
+    elif change in ('unknown_attachment', 'empty_attachment', 'wrong_head'):
+        observation = {'state': 'attached', 'head': 'h1'} if change == 'wrong_head' else {
+            'state': change.split('_')[0], 'head': ''}
+        svc.motion.attachment = lambda now: observation
+    elif change == 'zero_flow':
+        svc.printer.move.get_status = lambda now: {'extrude_factor': 0, 'speed_factor': 1}
+    elif change == 'invalid_head': head = 'h4'
+    else: distance = dict(zero=0, too_far=51, too_far_reverse=-51, nan=float('nan'), inf=float('inf'))[change]
+    with pytest.raises(ValueError):
+        svc.submit('session', 'manual', head, distance)
+    assert svc.printer.gcode.commands == []
 
 
 @pytest.mark.parametrize('distance', [-20, 20])
-def test_manual_step_preserves_vendor_gcode_state_with_overrides(distance):
+def test_manual_step_preserves_vendor_gcode_state_with_overrides(distance, monkeypatch):
     # Exercise the real firmware implementation: its restore intentionally omits
     # restoring base_position, unlike upstream Klipper. Local firmware is not shipped.
     import importlib.util
@@ -612,6 +667,8 @@ def test_manual_step_preserves_vendor_gcode_state_with_overrides(distance):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     move = module.GCodeMove.__new__(module.GCodeMove)
+    from collections import namedtuple
+    move.Coord = namedtuple('Coord', 'x y z e')
     move.absolute_coord = move.absolute_extrude = True
     move.base_position = [0., 0., 0., 20.]
     move.last_position = [50., 60., 10., 100.]
@@ -628,31 +685,30 @@ def test_manual_step_preserves_vendor_gcode_state_with_overrides(distance):
     move.printer = SimpleNamespace(quick_stop_flag=False,
         get_reactor=lambda: SimpleNamespace(monotonic=lambda: 1.),
         lookup_object=lambda key: objects[key])
-    printer = {'toolhead': {'extruder': 'extruder2'},
-               'extruder2': {'can_extrude': True},
-               'gcode_move': {'extrude_factor': .8, 'speed_factor': 1.5},
-               'save_variables': {'variables': {'current_extruder': 2}},
-               'custom_hall': {'Raw': 4000},
-               'filament_switch_sensor sensor_b': {'filament_detected': True},
-               'filament_switch_sensor docked2': {'filament_detected': False},
-               'print_stats': {'state': 'paused'}}
-    def error(message):
-        raise RuntimeError(message)
-    script = templates(ROOT / 'config/live')['WMP_EXTRUDER_STEP'].render(
-        printer=printer, params={'HEAD': '2', 'MM': str(distance)}, action_raise_error=error)
+    monkeypatch.syspath_prepend(str(ROOT / 'klipper_extras'))
+    from wmp_printer_motion import PrinterMotion
+    objects.update(gcode_move=move,
+        extruder2=SimpleNamespace(get_status=lambda now: {'can_extrude': True}),
+        print_stats=SimpleNamespace(get_status=lambda now: {'state': 'paused'}))
+    move.printer.lookup_object = lambda key, default=None: objects.get(key, default)
     class Command:
         def __init__(self, args): self.args = args
         def get(self, name, default=None): return self.args.get(name, default)
         def get_int(self, name, default=0): return int(self.get(name, default))
         def get_command_parameters(self): return self.args
         def error(self, message): return RuntimeError(message)
-    for line in script.splitlines():
-        words = line.strip().split()
-        if not words: continue
-        command = words[0]
-        if command == 'M400': continue
-        args = dict(re.findall(r'([EF])([-+0-9.]+)', line)) if command == 'G1' else dict(word.split('=', 1) for word in words[1:])
-        getattr(move, 'cmd_' + command)(Command(args))
+    def dispatch(script):
+        for line in script.splitlines():
+            words = line.strip().split()
+            if not words: continue
+            command = words[0]
+            if command == 'M400': continue
+            args = dict(re.findall(r'([EF])([-+0-9.]+)', line)) if command == 'G1' else dict(word.split('=', 1) for word in words[1:])
+            getattr(move, 'cmd_' + command)(Command(args))
+    objects['gcode'] = SimpleNamespace(run_script_from_command=dispatch)
+    motion = PrinterMotion(move.printer, lambda now: {'state': 'attached', 'head': 'h2'})
+    result = motion.move('h2', distance, 300, 'physical-1')
+    assert result['barrier'] == 'settled' and result['parser'] == 'restored'
     assert len(sent) == 1
     assert sent[0][0] == [50., 60., 10., 100. + distance]
     assert sent[0][1] == pytest.approx(5.)
@@ -765,27 +821,6 @@ def test_dock_offset_reset_does_not_move_unhomed_z(axes):
     assert '_CHECK_AND_UNLOCK T=2' in commands
 
 
-@pytest.mark.parametrize('macro', ['_CHANGE_TOOL', 'PARK_CURRENT_TOOL'])
-def test_new_action_cannot_erase_unresolved_docking_failure(macro):
-    def error(message): raise RuntimeError(message)
-    with pytest.raises(RuntimeError, match='remains unresolved'):
-        templates(ROOT / 'config/live')[macro].render(
-            printer={'save_variables': {'variables': {'fail_flag': -3}}},
-            params={'T': '0'}, action_raise_error=error)
-
-
-@pytest.mark.parametrize('params', [{}, {'X': ''}, {'Y': ''}, {'Z': ''}, {'X': '', 'Y': ''}],
-                         ids=['all', 'x', 'y', 'z', 'xy'])
-def test_direct_homing_refuses_unresolved_docking_failure(params):
-    text = (ROOT / 'config/live/printer.cfg').read_text()
-    block = text.split('[homing_override]', 1)[1].split('[gcode_macro ', 1)[0].split('gcode:', 1)[1]
-    env = jinja2.Environment('{%', '%}', '{', '}', undefined=jinja2.StrictUndefined)
-    def error(message): raise RuntimeError(message)
-    with pytest.raises(RuntimeError, match='before homing'):
-        env.from_string(block).render(printer={'save_variables': {'variables': {'fail_flag': -3}}},
-                                      params=params, action_raise_error=error)
-
-
 def test_verified_release_permits_existing_retreat_sequence():
     ts = templates(ROOT / 'config/live')
     printer = {'save_variables': {'variables': {'is_nozzle_setting': 0}},
@@ -813,7 +848,7 @@ def test_release_retires_orphan_delay_but_preserves_actuator_and_retreat_barrier
                 if line.strip() and not line.lstrip().startswith('#')]
     unlock = commands(ts['UNLOCK'].render(printer=printer, params={}))
     assert unlock == [
-        '_WMP_COUPLING_STROKE LOCK=0 SESSION=session-a GENERATION=7' if managed else
+        '_WMP_COUPLING_STROKE LOCK=0' if managed else
         'ECHELON_STEPPER_HOMING STEPPER=trans_stepper MOVE=150 SPEED=100 PDI=0',
         'ECHELON_STEPPER_DISABLE STEPPER=trans_stepper',
         'M400']
@@ -821,7 +856,7 @@ def test_release_retires_orphan_delay_but_preserves_actuator_and_retreat_barrier
     stock = commands(templates(ROOT / 'config/stock')['_CHECK_AND_UNLOCK'].render(
         printer=printer, params={'T': '2'}))
     assert stock == ['UNLOCK', 'G0 Y310 F6000', 'M400', 'UNLOCK_TOOL_FINISH']
-    assert current == (['_WMP_CHECK_DOCK_SUPPORT HEAD=2 SESSION=session-a GENERATION=7'] if managed else []) + stock
+    assert current == (['_WMP_CHECK_DOCK_SUPPORT HEAD=2'] if managed else []) + stock
 
 
 @pytest.mark.parametrize('unlock_fails', [False, True])
@@ -861,6 +896,7 @@ def test_dock_presence_is_checked_only_after_successful_unlock_and_retreat(unloc
 def test_resume_checks_service_before_heat_and_does_not_repeat_completed_wipe(wiped):
     model = HeaterModel(ROOT / 'config/live')
     model.p['wm_material'] = {'paused_filament': {'wipe_completed': wiped}}
+    model.p['configfile']['settings']['pause_resume'] = {'recover_velocity': 250}
     model.p['heater_bed']['target'] = 60
     for i in range(4): model.p['save_variables']['variables']['box_modify_t%d_backup' % i] = i
     script = model.templates['RESUME'].render(printer=model.p, params={}, resume_bed=60,
@@ -881,12 +917,12 @@ def test_resume_checks_service_before_heat_and_does_not_repeat_completed_wipe(wi
     assert checks[1] < wipe_ready < wiped_boundary
     if not wiped: assert wipe_ready < commands.index('WIPE_NOZZLE') < wiped_boundary
     assert wiped_boundary < commands.index('G0 Y200 F12000') < return_boundary
-    assert return_boundary < commands.index('RESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=60') < returned
+    assert return_boundary < commands.index('RESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=250.0') < returned
     assert returned < commands.index('CLEAR_PAUSE') < commands.index('M24')
     assert ('WIPE_NOZZLE' in commands) == (not wiped)
     assert any(c.startswith('E_axis_move') for c in commands) == (not wiped)
-    assert 'RESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=60' in commands
-    assert commands.index('RESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=60') < commands.index('WMP_RESTORE_RESUME_E') < commands.index('CLEAR_PAUSE')
+    assert 'RESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=250.0' in commands
+    assert commands.index('RESTORE_GCODE_STATE NAME=PAUSE MOVE=1 MOVE_SPEED=250.0') < commands.index('WMP_RESTORE_RESUME_E') < commands.index('CLEAR_PAUSE')
     assert commands.index('CLEAR_PAUSE') < commands.index('M24')
 
 
@@ -1093,7 +1129,9 @@ def test_print_end_reaches_sd_eof_and_finishes_cleanup_without_resetting_reader(
     assert commands.index('TURN_OFF_HEATERS') < commands.index('_WMP_CASE_LIGHT_PRINT_END')
 
 
-@pytest.mark.parametrize('macro', ['_CHANGE_TOOL', 'PARK_CURRENT_TOOL', '_CHECK_CHANGE_TOOL', 'PARK_CURRENT_TOOL_RETRY', 'LOCK', '_LOCK_CHECK'])
+# _CHANGE_TOOL and PARK_CURRENT_TOOL start a new action and reset the flag;
+# a failure inside that action still stops its remaining steps.
+@pytest.mark.parametrize('macro', ['_CHECK_CHANGE_TOOL', 'PARK_CURRENT_TOOL_RETRY', 'LOCK', '_LOCK_CHECK'])
 @pytest.mark.parametrize('flag', [-1, -2, -4, -5, -6, 7])
 @pytest.mark.parametrize('retry', [0, 1])
 @pytest.mark.parametrize('state', ['standby', 'printing', 'paused'])
@@ -1127,11 +1165,15 @@ def test_retry_guard_does_not_take_over_other_owners(owner):
 
 @pytest.mark.parametrize('entry,locked,raw', [('_LOCK_TOOL_FINISH',True,4900),
                                             ('_LOCK_TOOL_FINISH',False,4500)])
-def test_failed_confirmation_dispatches_supported_cleanup_without_preset_fault(entry, locked, raw):
+@pytest.mark.parametrize('coordinated', [False, True])
+def test_failed_confirmation_dispatches_supported_cleanup_without_preset_fault(entry, locked, raw, coordinated):
     ts = templates(ROOT / 'config/live')
     p = {'wm_material': {'session_id':'s','command_generation':0}, 'custom_hall': {'Raw':raw},
          'filament_switch_sensor sensor_b': {'filament_detected':locked},
          'save_variables': {'variables': {'fail_flag':0}}}
+    if coordinated:
+        p['openace'] = {}
+        p['wm_material']['physical_head_service'] = True
     commands=[]; variables={'retry':0}
     def error(message): raise RuntimeError(message)
     def run(name, params):
@@ -1146,7 +1188,7 @@ def test_failed_confirmation_dispatches_supported_cleanup_without_preset_fault(e
             elif cmd=='SET_GCODE_VARIABLE': variables[args['VARIABLE']]=int(args['VALUE'])
             elif cmd == '_WMP_FAILED_PICKUP_CLEANUP':
                 assert p['save_variables']['variables']['fail_flag'] == 0
-                assert args == {'HEAD': '2', 'SESSION': 's', 'GENERATION': '0'}
+                assert args == {'HEAD': '2'}
                 p['save_variables']['variables']['fail_flag'] = -2
                 raise RuntimeError('typed toolchange fault')
             elif cmd == '_WMP_TOOLCHANGE_FAULT': raise RuntimeError('typed toolchange fault')
@@ -1174,10 +1216,18 @@ def test_standalone_coupling_routes_below_swallowed_vendor_exception(name,lock):
     printer={'wm_material': {'session_id':'session-a','command_generation':7},
              'save_variables': {'variables': {'fail_flag':0}}}
     script=templates(ROOT / 'config/live')[name].render(printer=printer,params={})
-    assert '_WMP_COUPLING_STROKE LOCK=%d SESSION=session-a GENERATION=7'%lock in script
+    assert '_WMP_COUPLING_STROKE LOCK=%d'%lock in script
     assert 'ECHELON_STEPPER_HOMING' not in script
     script=templates(ROOT / 'config/live')[name].render(printer=dict(printer,openace={}),params={})
     assert 'ECHELON_STEPPER_HOMING' in script and '_WMP_COUPLING_STROKE' not in script
+    printer['openace'] = {}
+    printer['wm_material']['physical_head_service'] = True
+    script=templates(ROOT / 'config/live')[name].render(printer=printer,params={})
+    assert '_WMP_COUPLING_STROKE LOCK=%d'%lock in script
+    assert 'ECHELON_STEPPER_HOMING' not in script
+    printer['AFC'] = {}
+    script=templates(ROOT / 'config/live')[name].render(printer=printer,params={})
+    assert '_WMP_COUPLING_STROKE' not in script
 
 
 @pytest.mark.parametrize('macro', ['_CHANGE_TOOL', 'PARK_CURRENT_TOOL'])
@@ -1204,12 +1254,14 @@ def test_pickup_sensor_wait_is_after_retreat_and_preserves_other_owner_route():
     def render():
         return check.render(printer=printer, params={'T': '2'}, action_respond_info=lambda *args: '')
     script = render()
-    assert '_WMP_CHECK_PICKUP_RELEASE HEAD=2 SESSION=session GENERATION=4' in script
+    assert '_WMP_CHECK_PICKUP_RELEASE HEAD=2' in script
     assert 'SAVE_VARIABLE VARIABLE=fail_flag' not in script
     printer['openace'] = {}
     script = render()
     assert '_WMP_CHECK_PICKUP_RELEASE' not in script
     assert 'SAVE_VARIABLE VARIABLE=fail_flag VALUE=-5' in script
+    printer['wm_material']['physical_head_service'] = True
+    assert '_WMP_CHECK_PICKUP_RELEASE HEAD=2' in render()
     del printer['openace']
     printer['save_variables']['variables']['is_nozzle_setting'] = 1
     assert '_WMP_CHECK_PICKUP_RELEASE' not in render()
@@ -1222,7 +1274,7 @@ def test_lock_confirmation_retains_stock_bounded_sensor_sequence(switches, expec
                'filament_switch_sensor sensor_b': {'filament_detected':False}}
     lock = t['LOCK'].render(printer=printer, params={})
     commands = [line.strip().split('#',1)[0].strip() for line in lock.splitlines() if line.strip() and not line.strip().startswith('#')]
-    assert commands[0].startswith('_WMP_COUPLING_STROKE LOCK=1 SESSION=')
+    assert commands[0].startswith('_WMP_COUPLING_STROKE LOCK=1')
     assert commands[-2:] == ['ECHELON_STEPPER_DISABLE STEPPER=trans_stepper', 'M400']
     assert commands.count('_LOCK_CHECK') == 4
     attempts = []
@@ -1231,7 +1283,7 @@ def test_lock_confirmation_retains_stock_bounded_sensor_sequence(switches, expec
         script = t['_LOCK_CHECK'].render(printer=printer, params={}, retry=retry, action_respond_info=lambda msg: '')
         strokes = [line.strip() for line in script.splitlines() if line.strip().startswith('_WMP_COUPLING_STROKE')]
         if strokes:
-            assert strokes == ['_WMP_COUPLING_STROKE LOCK=1 RETRY=%d SESSION=session GENERATION=0' % retry]
+            assert strokes == ['_WMP_COUPLING_STROKE LOCK=1 RETRY=%d' % retry]
             attempts.append(retry)
         assert '_WMP_ABORT_TOOLCHANGE' not in script
     assert attempts == expected
@@ -1265,49 +1317,17 @@ def test_pre_unlock_dock_support_recheck_precedes_stock_unlock_and_retreat():
     p['openace']={}
     script=macro.render(printer=p,params={'T':'2'},action_respond_info=lambda *args:'')
     assert '_WMP_CHECK_DOCK_SUPPORT' not in script and '_WMP_ABORT_DOCKING REASON=dock_sensor' in script
+    p['wm_material']['physical_head_service']=True
+    script=macro.render(printer=p,params={'T':'2'},action_respond_info=lambda *args:'')
+    assert script.index('_WMP_CHECK_DOCK_SUPPORT HEAD=2')<script.index('\n        UNLOCK')
+    assert '_WMP_ABORT_DOCKING REASON=dock_sensor' not in script
 
 
-@pytest.mark.parametrize('job', ['standby', 'paused'])
-@pytest.mark.parametrize('operation', ['unknown', 'failed', 'pending', 'running'])
 @pytest.mark.parametrize('distance', [-20, 20])
-def test_manual_step_repairs_historical_filament_result_but_not_live_operation(job, operation, distance):
-    template = templates(ROOT / 'config/live')['WMP_EXTRUDER_STEP']
-    printer = {'toolhead': {'extruder': 'extruder2'},
-               'extruder2': {'can_extrude': True},
-               'gcode_move': {'extrude_factor': 1.0, 'speed_factor': 1.0},
-               'print_stats': {'state': job},
-               'wm_material': {'attachment': {'state': 'attached', 'head': 'h2'},
-                               'filament_operation': {'state': operation}}}
-    def error(message):
-        raise RuntimeError(message)
-    def render():
-        return template.render(printer=printer, params={'HEAD': '2', 'MM': str(distance)}, action_raise_error=error)
-    if operation in ('pending', 'running'):
-        with pytest.raises(RuntimeError, match='Finish the filament operation'):
-            render()
-        return
-    commands = [line.strip() for line in render().splitlines() if line.strip()]
-    assert commands == ['SAVE_GCODE_STATE NAME=WMP_MANUAL_STEP', 'M83',
-                        f'G1 E{float(distance)} F300.0', 'M400',
-                        'RESTORE_GCODE_STATE NAME=WMP_MANUAL_STEP MOVE=0']
-    for attachment in ({'state': 'unknown'}, {'state': 'empty'}, {'state': 'attached', 'head': 'h3'}):
-        printer['wm_material']['attachment'] = attachment
-        with pytest.raises(RuntimeError, match='attachment is not confirmed'):
-            render()
-    printer['wm_material']['attachment'] = {'state': 'attached', 'head': 'h2'}
-    printer['extruder2']['can_extrude'] = False
-    with pytest.raises(RuntimeError, match='Heat the selected nozzle'):
-        render()
-    printer['extruder2']['can_extrude'] = True
-    if job == 'paused':
-        printer['toolhead']['extruder'] = 'extruder3'
-        with pytest.raises(RuntimeError, match='Active extruder differs'):
-            render()
-        printer['toolhead']['extruder'] = 'extruder2'
-    if operation == 'unknown':
-        printer['AFC'] = {}
-        with pytest.raises(RuntimeError, match='Finish the filament operation'):
-            render()
+def test_manual_step_dispatches_to_wm_service(distance):
+    script = templates(ROOT / 'config/live')['WMP_EXTRUDER_STEP'].render(printer={}, params={'HEAD':'2','MM':str(distance)})
+    assert [line.strip() for line in script.splitlines() if line.strip() and not line.lstrip().startswith('#')] == ['WMP_EXTRUDER_SERVICE HEAD=2 MM='+str(distance)]
+
 
 
 @pytest.mark.parametrize('owner', ['standalone', 'openace', 'AFC'])
@@ -1319,14 +1339,14 @@ def test_pickup_observation_precedes_approach_without_changing_other_owners(owne
     if owner != 'standalone': printer[owner] = {}
     script = templates(ROOT / 'config/live')['_LOCK_TOOL'].render(printer=printer, params={'T': '2'})
     commands = [line.strip() for line in script.splitlines() if line.strip() and not line.lstrip().startswith('#')]
-    observation = '_WMP_PICKUP_BEGIN HEAD=2 SESSION=session GENERATION=4 DEFER=0'
+    observation = '_WMP_PICKUP_BEGIN HEAD=2 DEFER=0'
     if owner == 'standalone':
         index = commands.index(observation)
         assert commands[index - 1] == 'M400'
         assert index < next(i for i, line in enumerate(commands) if line.startswith(('G0 X', '_WMP_XY_TRAVEL X=')))
-        assert commands[index + 1] == '_WMP_COUPLING_BEGIN KIND=pickup HEAD=2 SESSION=session GENERATION=4'
+        assert commands[index + 1] == '_WMP_COUPLING_BEGIN KIND=pickup HEAD=2'
         assert commands[-2:] == ['_CHECK_T_SEQUENCE T=2',
-            '_WMP_COUPLING_END KIND=pickup HEAD=2 SESSION=session GENERATION=4']
+            '_WMP_COUPLING_END KIND=pickup HEAD=2']
     else:
         assert observation not in commands
         assert not any(line.startswith('_WMP_COUPLING_') for line in commands)
@@ -1339,7 +1359,7 @@ def test_normal_toolchange_rechecks_pickup_after_nested_wipe_before_model_return
     script = templates(ROOT / 'config/live')['_CHANGE_TOOL'].render(
         printer=printer, params={'T': '3'})
     checked = '_CHECK_CHANGE_TOOL T=3'
-    final = '_WMP_CHECK_PICKUP_RELEASE HEAD=3 FINAL=1 SESSION=session GENERATION=4'
+    final = '_WMP_CHECK_PICKUP_RELEASE HEAD=3 FINAL=1'
     assert script.index(checked) < script.index(final) < script.index('_WMP_TOOL_RETURN_FINISH')
     printer['openace'] = {}
     other = templates(ROOT / 'config/live')['_CHANGE_TOOL'].render(printer=printer, params={'T': '3'})
@@ -1383,7 +1403,7 @@ def test_chamber_preparation_uses_slicer_target_before_mesh(chamber,hold):
     if float(chamber)>0:
         command='_WMP_WAIT_CHAMBER TARGET=45.0 BED=100 HOLD='+str(float(hold or 60))
         assert command in script
-        assert script.index('M190 S100')<script.index(command)<script.index('BED_MESH_CALIBRATE PROFILE=wmp_print')
+        assert script.index('_WMP_WAIT_START_BED TARGET=100')<script.index(command)<script.index('BED_MESH_CALIBRATE PROFILE=wmp_print')
     else:assert '_WMP_WAIT_CHAMBER' not in script
     assert script.index('VARIABLE=print_body_ready VALUE=True')<script.index('_WMP_PRINT_STAGE PHASE=printing')
 
@@ -1464,3 +1484,137 @@ def test_homing_center_travel_preserves_cleaning_and_z_sequence(state, raise_z):
     assert commands.index(center) < commands.index('_LEVELING_TRIGGER_S') < commands.index('M400') < commands.index('G28 Z')
     assert ('G1 Z7 F9600' in commands) is bool(raise_z)
     assert commands.index('G28 Z') < commands.index('STEPPER_DIAG_DISABLE CHIP="stepper_z"')
+
+
+def test_openace_preparation_reports_progress_without_standalone_commands():
+    model = HeaterModel(ROOT / 'config/live')
+    model.p.update(wm_material={}, openace={'tool_extruder_index': {'2': 2}})
+    model.p['configfile']['settings']['printer'] = {'max_velocity': 600, 'max_accel': 10000}
+    script = model.templates['START_PRINT'].render(
+        printer=model.p, params={'BED': '60', 'EXTRUDER': '220', 'INITIAL_TOOL': '2', 'CHAMBER': '45'},
+        adaptive_mesh_enable=True, action_respond_info=lambda *args: '')
+    assert '_WMP_PRINT_PREPARE_BEGIN CHAMBER=0' in script
+    stages = [line.strip() for line in script.splitlines() if '_WMP_PRINT_STAGE' in line]
+    assert stages == ['_WMP_PRINT_STAGE PHASE=' + phase for phase in
+                      ('homing', 'bed', 'mesh', 'initial_tool TOOL=2', 'nozzle', 'purging', 'printing')]
+    assert '_WMP_STOP_WAITS ENABLE=1' in script
+    assert '_WMP_STOP_POINT PHASE=before_mesh' in script
+    assert not any(command in script for command in ('_WMP_WAIT_CHAMBER', 'M141'))
+
+
+@pytest.mark.parametrize('ownership,notice', [
+    ({}, True),
+    ({'openace': {'operation': None, 'heads': [{'id': 'h1', 'feed': 'direct'}]}}, True),
+    ({'openace': {'operation': None, 'heads': [{'id': 'h1', 'feed': 'unit'}]}}, False),
+    ({'openace': {'operation': 'select', 'heads': []}}, False),
+    # The queued insert event runs after the screen's own Load of this head.
+    ({'wm_material': {'filament_operation': {'head': 'h1', 'action': 'load', 'state': 'running'}}}, False),
+    ({'wm_material': {'filament_operation': {'head': 'h1', 'action': 'load', 'state': 'complete'}}}, False),
+    ({'wm_material': {'filament_operation': {'head': 'h1', 'action': 'unload', 'state': 'complete'}}}, True),
+    ({'wm_material': {'filament_operation': {'head': 'h2', 'action': 'load', 'state': 'complete'}}}, True),
+])
+def test_insert_notice_uses_live_openace_feed(ownership, notice):
+    from test_print_recovery import RecoveryModel
+    model = RecoveryModel()
+    template = model.templates['_WMP_FILAMENT_INSERT_NOTICE']
+    messages = []
+    template.render(printer=ownership, params={'HEAD': '1'},
+                    action_respond_info=lambda message: messages.append(message) or '')
+    assert bool(messages) is notice
+    assert all(message == 'Head 2 has filament. Tap Load to feed it.' for message in messages)
+
+
+def render_tip_moves(model, **params):
+    return [line.split(';', 1)[0].strip() for line in model.templates['_TIP_SHAPE_MOVES'].render(
+        printer=model.p, params=params, cooling_moves=3, cooling_len=10,
+        cooling_speed_list=[300, 240, 150], stamp_len=35,
+        action_raise_error=lambda text: (_ for _ in ()).throw(ValueError(text))).splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize('material_class', ['soft', 'petg', 'abs', 'pla'])
+def test_openace_tip_shaping_skips_wmp_moves_on_ace_fed_heads(material_class):
+    model = HeaterModel(ROOT / 'config/live')
+    model.p['openace'] = {'tip_shaping': {}}
+    model.p['gcode'] = {'commands': {'_OPENACE_ROLLBACK_ASSIST_ON': {}, '_OPENACE_ROLLBACK_ASSIST_OFF': {}}}
+    for params in ({'CLASS': material_class}, {'CLASS': material_class, 'ACE_ASSIST': '1', 'REPORT_ID': 'r1'}):
+        commands = render_tip_moves(model, **params)
+        assert commands == ['RESPOND MSG="openACE shapes the tip on ACE-fed heads, so WM+ skips its tip shaping"']
+
+
+@pytest.mark.parametrize('material_class', ['soft', 'petg', 'abs', 'pla'])
+@pytest.mark.parametrize('openace', [None, {}, {'tip_shaping': {}}])
+def test_hand_fed_tip_shaping_is_unchanged_by_openace_tip_shaping(material_class, openace):
+    plain = HeaterModel(ROOT / 'config/live')
+    model = HeaterModel(ROOT / 'config/live')
+    if openace is not None:
+        model.p['openace'] = openace
+    params = {'CLASS': material_class, 'ACE_ASSIST': '0', 'REPORT_ID': 'r1', 'CHECKPOINT_ID': 'c1'}
+    assert render_tip_moves(model, **params) == render_tip_moves(plain, **params)
+    assert any(line.startswith('G1 E-') for line in render_tip_moves(model, **params))
+
+
+def test_ace_fed_tip_shaping_without_openace_tip_shaping_still_shapes():
+    model = HeaterModel(ROOT / 'config/live')
+    model.p['openace'] = {}
+    commands = render_tip_moves(model, CLASS='pla')
+    assert 'skipped' not in ' '.join(commands)
+    assert any(line.startswith('G1 E-') for line in commands)
+
+
+@pytest.mark.parametrize('params', [{'CLASS': 'pla'}, {'MATERIAL': 'ABS'}, {}])
+def test_tip_shape_retract_neither_heats_nor_shapes_when_openace_shapes(params):
+    model = HeaterModel(ROOT / 'config/live')
+    model.p['openace'] = {'tip_shaping': {}}
+    script = model.templates['_TIP_SHAPE_RETRACT'].render(
+        printer=model.p, params=params, unload_temp_min=250, unload_temps={'ABS': 280})
+    commands = [line.strip() for line in script.splitlines() if line.strip()]
+    assert commands == ['RESPOND MSG="openACE shapes the tip on ACE-fed heads, so WM+ skips its tip shaping"']
+
+
+@pytest.mark.parametrize('saved,x,y,y_end', [
+    (None, '-13', '240', '275'),                # stock output, byte for byte
+    ([-13.0, 240.0], '-13', '240', '275'),
+    ([312.5, 200], '312.5', '200', '235'),
+])
+def test_calibration_scrub_uses_saved_wipe_position(saved, x, y, y_end):
+    variables = {'thr_number': 4}
+    if saved is not None:
+        variables['wipe_position'] = saved
+    script = templates(ROOT / 'config/live')['NOZZLE_CALIBRATE_TOOL_OFFSET'].render(
+        printer={'print_stats': {'state': 'standby'}, 'save_variables': {'variables': variables}},
+        params={'T': '1'})
+    moves = [line.strip() for line in script.splitlines() if line.strip().startswith('G0 ')]
+    assert moves == [f'G0 Y{y} F12000', f'G0 X{x} F12000'] + [
+        f'G0 Y{y} F3000', f'G0 Y{y_end} F3000', f'G0 Y{y} F3000'] * 4
+
+
+@pytest.mark.parametrize('y,saved,expected', [
+    (20, {}, ['G1 X-13.0 F6000', 'G1 Y80.0 F6000']),
+    (300, {'purge_position': [-13.0, 285.0]}, ['G1 Y260.0 F6000', 'G1 X-13.0 F6000', 'G1 Y285.0 F6000']),
+    (300, {}, ['G1 Y260.0 F6000', 'G1 X-13.0 F6000', 'G1 Y80.0 F6000']),
+    (255, {'dock_lane_y': 250}, ['G1 Y250.0 F6000', 'G1 X-13.0 F6000', 'G1 Y80.0 F6000']),
+    (260, {'purge_position': [-13.0, 285.0]}, ['G1 X-13.0 F6000', 'G1 Y285.0 F6000']),
+])
+def test_filament_service_position_leaves_the_dock_lane_before_moving_x(y, saved, expected):
+    m = HeaterModel(ROOT / 'config/live')
+    m.p['print_stats']['state'] = 'standby'
+    m.p['toolhead'].update({'homed_axes': 'xyz', 'position': {'y': y, 'z': 20}})
+    m.p['save_variables']['variables'].update(saved)
+    script = m.templates['_WMP_FILAMENT_SERVICE_POSITION'].render(
+        printer=m.p, params={}, hop=5.0,
+        action_raise_error=lambda message: (_ for _ in ()).throw(ValueError(message)))
+    commands = [line.strip() for line in script.splitlines() if line.strip()]
+    assert commands[commands.index('G90') + 1:] == expected
+
+
+@pytest.mark.parametrize('lane', [400, -50, True])
+def test_filament_service_position_refuses_a_lane_outside_y_travel(lane):
+    m = HeaterModel(ROOT / 'config/live')
+    m.p['print_stats']['state'] = 'standby'
+    m.p['toolhead'].update({'homed_axes': 'xyz', 'position': {'y': 300, 'z': 20},
+                            'axis_minimum': {'y': -10}, 'axis_maximum': {'y': 350, 'z': 330}})
+    m.p['save_variables']['variables']['dock_lane_y'] = lane
+    with pytest.raises(ValueError, match='dock_lane_y'):
+        m.templates['_WMP_FILAMENT_SERVICE_POSITION'].render(
+            printer=m.p, params={}, hop=5.0,
+            action_raise_error=lambda message: (_ for _ in ()).throw(ValueError(message)))

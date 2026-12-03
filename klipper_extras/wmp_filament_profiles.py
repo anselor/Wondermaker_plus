@@ -16,7 +16,7 @@ except ImportError:
 
 
 def validate_identity(identity):
-    if not isinstance(identity, dict) or (not {"brand", "material", "color"}.issubset(identity) or set(identity) - {"brand", "material", "color", "appearance", "nozzle_temp", "nozzle_temp_min", "nozzle_temp_max", "bed_temp"}):
+    if not isinstance(identity, dict) or (not {"brand", "material", "color"}.issubset(identity) or set(identity) - {"brand", "material", "color", "additional_colors", "appearance", "nozzle_temp", "nozzle_temp_min", "nozzle_temp_max", "bed_temp"}):
         raise ValueError("Filament needs brand, material and color")
     if identity.get("appearance", "standard") not in ("standard", "translucent", "gradient", "co-extrusion"):
         raise ValueError("Invalid filament appearance")
@@ -31,6 +31,39 @@ def validate_identity(identity):
             raise ValueError("Invalid filament " + field)
     if not isinstance(identity["color"], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", identity["color"]):
         raise ValueError("Color must be #RRGGBB")
+    validate_colors(identity)
+
+
+# "color" is the primary colour; "additional_colors" lists the others, in order
+# (contract agreed with openACE 2026-11-29).
+MAX_COLOURS = {"gradient": 5, "co-extrusion": 3, "standard": 1, "translucent": 1}
+
+
+def prepare_identity_write(identity, previous):
+    """Apply the write rules: Standard/Translucent clear the extra colours; an
+    omitted additional_colors keeps the saved ones."""
+    if not isinstance(identity, dict):
+        return identity
+    identity = dict(identity)
+    appearance = identity.get("appearance", "standard")
+    if isinstance(appearance, str) and MAX_COLOURS.get(appearance) == 1:
+        identity.pop("additional_colors", None)
+    elif ("additional_colors" not in identity and isinstance(previous, dict)
+          and "additional_colors" in previous):
+        identity["additional_colors"] = copy.deepcopy(previous["additional_colors"])
+    return identity
+
+
+def validate_colors(identity):
+    extra = identity.get("additional_colors", [])
+    if not isinstance(extra, list) or any(not isinstance(c, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", c)
+                                          for c in extra):
+        raise ValueError("Extra filament colours must be a list of #RRGGBB values")
+    appearance = identity.get("appearance", "standard")
+    limit = MAX_COLOURS[appearance]
+    if 1 + len(extra) > limit:
+        raise ValueError("A %s filament has one colour." % appearance if limit == 1 else
+                         "A %s filament can have at most %d colours." % (appearance, limit))
 
 
 def read_legacy(path, read_variables):

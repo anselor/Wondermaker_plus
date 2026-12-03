@@ -20,8 +20,12 @@ int main(int argc,char**argv){assert(argc==2);Http http;UiChannel channel;Screen
   shared_channel.set_management_open(true);
   shared.observe_status(json{{"openace",before}},90);
   assert(shared_http.gets==0&&shared_channel.latest()->management);
+  auto original=shared_channel.latest();
+  assert(shared.renew_delivery(true,91));
+  assert(shared_channel.latest()->received_at_ms==91&&shared_channel.latest()->management==original->management);
+  assert(shared_channel.latest()->status_generation==original->status_generation);
   auto command=click(shared_channel);assert(shared_channel.enqueue(command));
-  shared.disconnected();assert(!shared_channel.latest()->view.data_current);
+  shared.disconnected();assert(!shared_channel.latest()->view.data_current);assert(!shared.renew_delivery(true,92));
   assert(!shared_channel.latest()->management&&!shared_channel.latest()->manual_status);
   shared.deliver(91);assert(shared_http.posts==0);
   shared.observe_status(json{{"openace",before}},92);assert(shared_channel.latest()->view.data_current);

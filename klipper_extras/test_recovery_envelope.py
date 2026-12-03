@@ -112,31 +112,27 @@ def test_deposition_adapter_passes_unmanaged_motion_and_installs_once(adapter, m
     assert material._install_deposition_observer() and queue.add_move is installed
     queue.add_move(move([0, 0, 2, 0], [1, 0, 2, 1]))
     assert events == [('queue', 2)]
-    assert not Path(material._deposition_envelope_path()).exists()
 
 
-def test_deposition_adapter_persists_before_queue_and_survives_restore(adapter, move):
-    import json
+def test_deposition_adapter_records_height_in_memory_before_queue(adapter, move):
     material, queue, objects, events, record = adapter
     assert material._begin_deposition_envelope(record)
     queue.add_move(move([0, 0, 8.2, 0], [1, 0, 8.2, 1]))
-    saved = json.loads(Path(material._deposition_envelope_path()).read_text())
-    assert saved['max_z'] == 9.
-    assert material._begin_deposition_envelope(record, saved)
+    assert material._deposition_envelope.record['max_z'] == 9.
     queue.add_move(move([0, 0, .2, 0], [1, 0, .2, 1]))
     assert material._deposition_envelope.record['max_z'] == 9.
+    assert not list(Path(material.profile_path).parent.glob('wmp_recovery_*.json'))
 
 
-def test_deposition_adapter_failed_write_disables_recovery_but_queues_once(adapter, move):
+def test_deposition_adapter_failed_height_reservation_disables_recovery_but_queues_once(adapter, move):
     material, queue, objects, events, record = adapter
     assert material._begin_deposition_envelope(record)
-    def fail(path, value): raise OSError('disk failure')
-    material._recovery_storage()._write_recovery_json = fail
+    def fail(height): raise OSError('disk failure')
+    material._execution_evidence()._checkpoint_writer.reserve_height = fail
     queue.add_move(move([0, 0, 2, 0], [1, 0, 2, 1]))
     assert events == [('queue', 2)]
     assert material._deposition_envelope is None
     assert 'disk failure' in material._print_recovery_error
-    assert not Path(material._deposition_envelope_path()).exists()
 
 
 @pytest.mark.parametrize('owner', ['openace', 'AFC', 'session'])
@@ -148,7 +144,7 @@ def test_deposition_adapter_changed_owner_disables_recording_without_blocking_qu
     queue.add_move(move([0, 0, 2, 0], [1, 0, 2, 1]))
     assert events == [('queue', 2)]
     assert material._deposition_envelope is None
-    assert 'ownership' in material._print_recovery_error
+    assert 'print owner' in material._print_recovery_error
 
 
 def test_deposition_adapter_replaced_hook_is_not_silently_wrapped(adapter):
@@ -180,8 +176,8 @@ def test_vendor_advanced_position_still_reaches_queue_on_record_failure(adapter,
     head.max_accel, head.junction_deviation, head.max_velocity, head.max_accel_to_decel = 1000., .02, 300., 500.
     head.kin = head.extruder = NS(check_move=lambda move: None)
     head.print_time, head.need_check_pause = 0., float('inf')
-    def fail(path, value): raise OSError('disk failure')
-    material._recovery_storage()._write_recovery_json = fail
+    def fail(height): raise OSError('disk failure')
+    material._execution_evidence()._checkpoint_writer.reserve_height = fail
     namespace['move'](head, [1., 0., 2., 1.], 10.)
     assert head.commanded_pos == [1., 0., 2., 1.]  # Vendor updates this before enqueue.
     assert events == [('queue', 2.)]

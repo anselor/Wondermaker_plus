@@ -1,0 +1,110 @@
+[
+  {
+    "label": "initial",
+    "visible": true,
+    "view": {
+      "session_id": "41f4f573302b45f3bd8d968e39c711f9",
+      "tag_revision": 1,
+      "config_revision": 0,
+      "slot_presence": {
+        "ace0": [
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "inventory_color": "#00ff00"
+  },
+  {
+    "label": "identical",
+    "visible": true,
+    "view": {
+      "session_id": "41f4f573302b45f3bd8d968e39c711f9",
+      "tag_revision": 1,
+      "config_revision": 0,
+      "slot_presence": {
+        "ace0": [
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "inventory_color": "#00ff00"
+  },
+  {
+    "label": "hidden_change",
+    "visible": false,
+    "view": {
+      "session_id": "41f4f573302b45f3bd8d968e39c711f9",
+      "tag_revision": 2,
+      "config_revision": 0,
+      "slot_presence": {
+        "ace0": [
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "inventory_color": "#0000ff"
+  },
+  {
+    "label": "page_open",
+    "visible": true,
+    "view": {
+      "session_id": "41f4f573302b45f3bd8d968e39c711f9",
+      "tag_revision": 2,
+      "config_revision": 0,
+      "slot_presence": {
+        "ace0": [
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "inventory_color": "#0000ff"
+  },
+  {
+    "label": "tag_cleared",
+    "visible": true,
+    "view": {
+      "session_id": "41f4f573302b45f3bd8d968e39c711f9",
+      "tag_revision": 3,
+      "config_revision": 0,
+      "slot_presence": {
+        "ace0": [
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "inventory_color": null
+  },
+  {
+    "label": "restart",
+    "visible": true,
+    "view": {
+      "session_id": "e5734b112c6f4fd8a2c598c293726797",
+      "tag_revision": 1,
+      "config_revision": 0,
+      "slot_presence": {
+        "ace0": [
+          true,
+          null,
+          null,
+          null
+        ]
+      }
+    },
+    "inventory_color": "#112233"
+  }
+]

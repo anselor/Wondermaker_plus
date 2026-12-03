@@ -33,7 +33,7 @@ def test_dock_seating_failure_is_distinct_from_release(macros):
 @pytest.mark.parametrize('field,expected', [
     ('version', 'wmp_print_context.version'), ('tool', 'wmp_print_context.tool'),
     ('mesh', 'wmp_print_context.mesh'), ('profiles', 'bed_mesh.profiles'),
-    ('offsets', 'saved tool offsets'), ('file_hex', 'wmp_print_context.file_hex'),
+    ('file_hex', 'wmp_print_context.file_hex'),
     ('mapping_length', 'exactly four heads'), ('mapping_value', 'values outside 0..3'),
 ])
 def test_recovery_combined_gate_reports_exact_mismatch(macros, field, expected):
@@ -64,9 +64,10 @@ def test_offset_save_reports_fault_or_changed_head(macros, flag, current):
     assert 'current_extruder=%d (expected 2)' % current in str(error.value)
 
 
-@pytest.mark.parametrize('field,expected', [('file', 'selected file identity'), ('profile', 'bed_mesh.profile_name'),
-    ('tool', 'saved probe_tool'), ('version', 'wmp_print_context.version'),
-    ('length', 'exactly four heads'), ('value', 'values outside 0..3')])
+# The saved context is not compared with the current file, mesh or probe
+# head (owner decision D5); only a mapping that cannot be restored stops.
+@pytest.mark.parametrize('field,expected', [('version', 'tool mapping is incomplete'),
+    ('length', 'tool mapping is incomplete'), ('value', 'tool mapping is incomplete')])
 def test_recovery_resume_reports_specific_gate_without_file_payload(macros, field, expected):
     context = {'version': 2, 'tool': 0, 'file_hex': 'PRIVATE_FILE'.encode().hex(), 'mapping': [0, 1, 2, 3]}
     sv = {'probe_tool': 0, 'wmp_print_context': context}

@@ -9,7 +9,7 @@ int main(){
  auto held=data;held["probe_editor"]["save_review_required"]=true;
  ProbeEditorFlow held_flow;assert(!held_flow.begin(held,request,true).empty());
  ProbeEditorFlow flow;
- assert(flow.begin(data,request,false).empty());assert(flow.message().find("not admitted")!=std::string::npos);
+ assert(flow.begin(data,request,false).empty());assert(flow.message()=="Calibration cannot start right now.");
  auto stale=data;stale["fresh"]=false;assert(flow.begin(stale,request,true).empty());assert(flow.message().find("fresh")!=std::string::npos);
  auto foreign=data;foreign["owner"]="afc";assert(flow.begin(foreign,request,true).empty());assert(flow.message().find("current=afc")!=std::string::npos);
  auto bad=data;bad["calibration_session"]="bad\nG28";

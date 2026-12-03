@@ -1,4 +1,4 @@
-"""The installer requires loaded protocols, not just correct files on disk."""
+"""The restarted backend is compared with the screen's contract; differences only warn."""
 import json
 from types import SimpleNamespace
 
@@ -6,27 +6,23 @@ import pytest
 from test_deploy import deploy
 from components import preload
 
+CONTRACT = preload.backend_contract()
+PROTOCOLS = tuple(CONTRACT['required']['wm_material'])
+COMMANDS = tuple(CONTRACT['required']['commands'])
+
 
 def status():
+    recovery = {}
+    for path, version in CONTRACT['required']['wmp_recovery'].items():
+        target = recovery
+        *parents, leaf = path.split('.')
+        for key in parents:
+            target = target.setdefault(key, {})
+        target[leaf] = version
     return {
-        'wm_material': dict({name:1 for name in preload.BACKEND_PROTOCOLS},
-                            session_id='fresh-session',
-                            # No legacy INI is needed for protocol acceptance.
-                            available=False,
-                            filament_presence={'h%d'%n:{'state':'unknown'} for n in range(4)},
-                            filament_loaded={'h%d'%n:{'state':'empty'} for n in range(4)}),
-        'wmp_recovery': {'identification': {'protocol':2}, 'z_reference_valid':False, 'homing':False,
-                         'calibration_active':False, 'calibration_failed':'',
-                         'calibration_ticket_protocol':1, 'calibration_next_ticket':'1',
-                         'calibration_checkpoint':'', 'calibration_session':'calibration-session',
-                         'probe_editor': {'protocol':1, 'stop_protocol':1, 'save_review_protocol':2,
-                                          'session':'calibration-session', 'binding_valid':True,
-                                          'save_review_required':False, 'save_review_confirmable':False,
-                                          'save_review_sequence':0},
-                         'nozzle_scrub': {'protocol':1, 'head':-1, 'phase':'idle', 'target':160.0, 'error':'', 'request':''},
-                         'calibration_progress': {'protocol':1, 'head':-1, 'phase':'idle', 'request':'', 'measured':[], 'measuring':False},
-                         'nozzle_touch': {'protocol':2, 'request':'', 'heads':[], 'flagged':[], 'restore':'none'}},
-        'gcode': {'commands': {name:{} for name in preload.BACKEND_COMMANDS}},
+        'wm_material': {name: version for name, version in CONTRACT['required']['wm_material'].items()},
+        'wmp_recovery': recovery,
+        'gcode': {'commands': {name: {} for name in COMMANDS}},
     }
 
 
@@ -35,155 +31,42 @@ def check(value):
     def api(path):
         paths.append(path)
         return json.dumps({'result':{'status':value}})
-    preload._verify_running_backend(SimpleNamespace(moonraker=api, DeployError=deploy.DeployError))
+    result = preload.backend_mismatch(SimpleNamespace(moonraker=api, DeployError=deploy.DeployError))
     assert paths==['/printer/objects/query?wm_material&wmp_recovery&gcode']
+    return result
 
 
-def test_current_standalone_backend_passes_without_moving_or_requiring_homing():
-    check(status())
+def test_current_backend_matches():
+    assert check(status()) is None
 
 
-@pytest.mark.parametrize('protocol', preload.BACKEND_PROTOCOLS)
-@pytest.mark.parametrize('version', [None, 0, 2, True])
-def test_unsupported_or_missing_protocol_rejected(protocol, version):
+@pytest.mark.parametrize('protocol', PROTOCOLS)
+@pytest.mark.parametrize('version', [None, 0, 99, True])
+def test_unsupported_or_missing_protocol_is_reported(protocol, version):
     value=status()
     value['wm_material'][protocol]=version
-    with pytest.raises(deploy.DeployError, match=protocol):
-        check(value)
+    assert protocol in check(value)
 
 
-@pytest.mark.parametrize('command', preload.BACKEND_COMMANDS)
-def test_each_required_command_must_be_loaded(command):
+@pytest.mark.parametrize('command', COMMANDS)
+def test_each_missing_command_is_reported(command):
     value=status()
     del value['gcode']['commands'][command]
-    with pytest.raises(deploy.DeployError, match=command):
-        check(value)
+    assert command in check(value)
 
 
 @pytest.mark.parametrize('obj', ['wm_material', 'wmp_recovery', 'gcode'])
-def test_missing_runtime_object_rejected(obj):
+def test_missing_runtime_object_is_reported_not_raised(obj):
     value=status()
     del value[obj]
-    with pytest.raises(deploy.DeployError):
-        check(value)
-
-
-@pytest.mark.parametrize('field', ['filament_presence', 'filament_loaded'])
-def test_missing_head_status_rejected(field):
-    value=status()
-    del value['wm_material'][field]['h3']
-    with pytest.raises(deploy.DeployError, match='four-head'):
-        check(value)
-
-
-def test_missing_recovery_contract_rejected():
-    value=status()
-    value['wmp_recovery']={}
-    with pytest.raises(deploy.DeployError, match='wmp_recovery.calibration_ticket_protocol'):
-        check(value)
-
-
-@pytest.mark.parametrize('key,value', [
-    ('calibration_checkpoint', None), ('calibration_checkpoint', 1),
-    ('calibration_session', None), ('calibration_session', ''),
-    ('calibration_session', 1), ('calibration_active', None),
-    ('calibration_active', 0), ('calibration_failed', None),
-    ('calibration_failed', False),
-    ('calibration_ticket_protocol', None), ('calibration_ticket_protocol', True),
-    ('calibration_ticket_protocol', 2), ('calibration_next_ticket', None),
-    ('calibration_next_ticket', 1), ('calibration_next_ticket', '0'),
-    ('calibration_next_ticket', '01'), ('calibration_next_ticket', '1.0'),
-    ('calibration_next_ticket', '١'), ('calibration_next_ticket', '1' * 257),
-])
-def test_calibration_status_contract_required(key, value):
-    current = status()
-    current['wmp_recovery'][key] = value
-    with pytest.raises(deploy.DeployError, match='calibration'):
-        check(current)
-
-
-@pytest.mark.parametrize('missing', [
-    'recovery_review_protocol', 'recovery_continue_protocol',
-    'recovery_stop_protocol', 'recovery_resolution_protocol',
-    'WMP_RECOVERY_CONTINUE', 'WMP_RECOVERY_RESOLVE',
-])
-def test_screen_recovery_contract_cannot_accept_older_helper(missing):
-    current = status()
-    if missing.startswith('WMP_'):
-        current['gcode']['commands'].pop(missing, None)
-    else:
-        current['wm_material'].pop(missing, None)
-    with pytest.raises(deploy.DeployError, match=missing):
-        check(current)
-
-
-@pytest.mark.parametrize('field,version', [('protocol',1), ('stop_protocol',1), ('save_review_protocol',2)])
-@pytest.mark.parametrize('bad', [None, False, True, '2', 0, 3])
-def test_probe_editor_protocol_must_be_loaded(field, version, bad):
-    current = status()
-    current['wmp_recovery']['probe_editor'][field] = bad
-    with pytest.raises(deploy.DeployError, match='probe_editor.' + field):
-        check(current)
-
-
-def test_legacy_unsequenced_save_review_protocol_rejected():
-    current = status()
-    current['wmp_recovery']['probe_editor']['save_review_protocol'] = 1
-    with pytest.raises(deploy.DeployError, match='save_review_protocol'):
-        check(current)
-
-
-@pytest.mark.parametrize('editor', [None, {}, [], 'unsupported'])
-def test_missing_editor_status_rejected(editor):
-    current = status()
-    current['wmp_recovery']['probe_editor'] = editor
-    with pytest.raises(deploy.DeployError, match='probe_editor'):
-        check(current)
-
-
-@pytest.mark.parametrize('field,bad', [
-    ('session', 'old'), ('session', None),
-    ('save_review_sequence', -1), ('save_review_sequence', 1000000000),
-    ('save_review_sequence', True), ('save_review_sequence', '1'),
-    ('save_review_required', 0), ('save_review_confirmable', None), ('binding_valid', 1),
-])
-def test_editor_loaded_status_shape_required(field, bad):
-    current = status()
-    current['wmp_recovery']['probe_editor'][field] = bad
-    with pytest.raises(deploy.DeployError, match='probe_editor'):
-        check(current)
-
-
-def test_save_review_hold_is_accepted_without_acknowledging_or_clearing_it():
-    current = status()
-    editor = current['wmp_recovery']['probe_editor']
-    editor.update(save_review_required=True, save_review_confirmable=False,
-                  binding_valid=False, save_review_sequence=7)
-    before = json.dumps(current, sort_keys=True)
-    check(current)
-    assert json.dumps(current, sort_keys=True) == before
-
-
-@pytest.mark.parametrize('protocol', [None, True, 0, 1, 3])
-def test_identification_receipt_protocol_required(protocol):
-    current=status()
-    current['wmp_recovery']['identification']['protocol']=protocol
-    with pytest.raises(deploy.DeployError, match='identification.protocol'):
-        check(current)
+    assert check(value).startswith('backend status unavailable')
 
 
 @pytest.mark.parametrize('owner', ['nozzle_scrub', 'calibration_progress', 'nozzle_touch'])
-@pytest.mark.parametrize('protocol', [None, True, 0, 'other'])
-def test_nozzle_scrub_protocols_required(owner, protocol):
+def test_nozzle_protocol_change_is_reported(owner):
     current=status()
-    # 'other': the protocol next to the required one (nozzle_touch 2, the others 1).
-    required=current['wmp_recovery'][owner]['protocol']
-    current['wmp_recovery'][owner]['protocol']=(1 if required==2 else 2) if protocol=='other' else protocol
-    with pytest.raises(deploy.DeployError, match=owner+'.protocol'):
-        check(current)
-    del current['wmp_recovery'][owner]
-    with pytest.raises(deploy.DeployError, match=owner+'.protocol'):
-        check(current)
+    current['wmp_recovery'][owner]['protocol']=0
+    assert owner+'.protocol' in check(current)
 
 
 def test_contract_declares_the_nozzle_scrub_backend():
@@ -195,12 +78,10 @@ def test_contract_declares_the_nozzle_scrub_backend():
     assert contract['required']['wmp_recovery']['nozzle_touch.protocol']==2
 
 
-def test_delivered_contract_is_sealed_and_matches_producer_consumer_sources():
+def test_delivered_contract_matches_producer_consumer_sources():
     from pathlib import Path
-    import preload_bundle
     root=Path(preload.ROOT)
     contract=preload.backend_contract()
-    assert preload.BACKEND_CONTRACT_PATH in preload_bundle.current_source_files(root)
     producers='\n'.join(p.read_text(encoding='utf-8') for p in (root/'klipper_extras').glob('*.py'))
     consumers='\n'.join(p.read_text(encoding='utf-8') for directory in ('client-preload','config/live')
         for p in (root/directory).rglob('*') if p.is_file() and p.suffix in ('.hpp','.cpp','.c','.cfg'))
@@ -208,16 +89,11 @@ def test_delivered_contract_is_sealed_and_matches_producer_consumer_sources():
         for path in contract['required'][owner]:
             leaf=path.split('.')[-1]
             assert ('"'+leaf+'"') in producers or ("'"+leaf+"'") in producers, path
-            if path not in contract['backend_owned_protocols']:
-                assert leaf in consumers, path
+            assert leaf in consumers, path
     for command in contract['required']['commands']:
         assert ('"'+command+'"') in producers or ("'"+command+"'") in producers, command
         if command not in contract['backend_owned_commands']:
             assert command in consumers, command
-    # These internal capabilities protect the backend script ingress itself;
-    # they deliberately are not guessed from touchscreen feature strings.
-    assert set(contract['backend_owned_protocols'])=={
-        'script_generation_protocol','print_cancel_ingress_protocol','command_generation_protocol'}
     assert 'prefix = "WMP_CHECK_SCRIPT_GENERATION SESSION=' in producers
 
 
@@ -226,7 +102,7 @@ def test_optional_capabilities_never_become_installation_requirements(value):
     current=status()
     for name in preload.backend_contract()['optional']['wm_material']:
         current['wm_material'][name]=value
-    check(current)
+    assert check(current) is None
 
 
 @pytest.mark.parametrize('change', ['version','protocol_type','duplicate_command','overlap','unknown_group'])
@@ -242,6 +118,17 @@ def test_malformed_delivered_contract_is_rejected(tmp_path,change):
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps(value))
     with pytest.raises(ValueError):preload.backend_contract(tmp_path)
+
+
+def test_malformed_contract_never_breaks_the_installer(tmp_path, monkeypatch):
+    """A bad backend_contract.json is reported after restart; uninstall and every other action still load."""
+    path=tmp_path/preload.BACKEND_CONTRACT_PATH
+    path.parent.mkdir(parents=True)
+    path.write_text('{not json')
+    monkeypatch.setattr(preload,'ROOT',str(tmp_path))
+    result=preload.backend_mismatch(SimpleNamespace(moonraker=lambda path: pytest.fail('queried with no contract'),
+                                                    DeployError=deploy.DeployError))
+    assert result.startswith('backend status unavailable')
 
 
 @pytest.mark.parametrize('state',['error','shutdown'])

@@ -20,6 +20,13 @@ int main(){
  auto changed=review;changed["selected_file"]="different.gcode";bool failed=false;
  try{recovery_continue_script(selection,changed);}catch(...){failed=true;}assert(failed);
 
+ auto openace=review;
+ openace["request"]["owner"]="openace";
+ openace["execution"]["openace_tool"]=7;
+ assert(recovery_continue_script(selection,openace,"openace").find(prefix)==0);
+ failed=false;try{recovery_continue_script(selection,openace);}catch(...){failed=true;}assert(failed);
+ openace["execution"].erase("openace_tool");
+ failed=false;try{recovery_continue_script(selection,openace,"openace");}catch(...){failed=true;}assert(failed);
  auto modern=review;modern["request"]["id"]="wmp2rc_1";
  modern["ticket"]={{"protocol",1},{"selection_id",selection.at("id")},{"sequence","1"},{"token",std::string(64,'e')}};
  assert(recovery_continue_script(selection,modern).find(" TICKET="+std::string(64,'e'))!=std::string::npos);

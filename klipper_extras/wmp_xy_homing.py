@@ -133,11 +133,21 @@ class XYHoming:
                 hmove.homing_move(target, yhi.second_homing_speed)
                 toolhead.wait_moves()
                 guard()
-                delta = {sp.stepper_name: (sp.trig_pos - sp.start_pos) * sp.stepper.get_step_dist()
-                         for sp in hmove.stepper_positions}
+                motor_positions = {sp.stepper_name: dict(
+                    start=sp.start_pos, trigger=sp.trig_pos,
+                    halt=getattr(sp, 'halt_pos', None), step_dist_mm=sp.stepper.get_step_dist())
+                    for sp in hmove.stepper_positions}
+                delta = {name: (p['trigger'] - p['start']) * p['step_dist_mm']
+                         for name, p in motor_positions.items()}
                 travel = abs((delta['stepper_x'] - delta['stepper_y']) * .5)
-                logging.info('Fixed-X Y home x=%.5f tap=%d travel=%.6f motor_delta=%s',
-                             reference_x, tap + 1, travel, delta)
+                halt_delta = {name: (p['halt'] - p['start']) * p['step_dist_mm']
+                              for name, p in motor_positions.items() if p['halt'] is not None}
+                halt_y_delta = ((halt_delta['stepper_x'] - halt_delta['stepper_y']) * .5
+                                if 'stepper_x' in halt_delta and 'stepper_y' in halt_delta else None)
+                logging.info('Fixed-X Y home x=%.5f tap=%d travel=%.6f motor_delta=%s '
+                             'motor_positions_steps=%s trigger_y_delta_mm=%.6f halt_y_delta_mm=%s',
+                             reference_x, tap + 1, travel, delta, motor_positions,
+                             (delta['stepper_x'] - delta['stepper_y']) * .5, halt_y_delta)
                 if hmove.check_no_movement() is not None or not .01 <= travel < 10.:
                     raise gcmd.error('Y homing failed: no valid movement before reference contact (%.5f mm)' % travel)
                 if tap and not 4. <= travel <= 6.:

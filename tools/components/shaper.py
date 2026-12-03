@@ -68,9 +68,6 @@ def install(ctx):
         # screen must not handle that reset without the head guard.
         from . import preload
         preload.verify_guard(ctx)
-    journal = getattr(getattr(ctx, 'rollback_backend', None), 'journal', None)
-    if journal is not None:
-        journal.prepare_component(NAME, receipt)
     if _run(ctx, tool.install) != 0:
         raise ctx.DeployError('Input shaper backport was not installed; the '
                               'stock files were restored.')
@@ -102,13 +99,11 @@ def preflight_uninstall(ctx):
         states=tool.survey(printer)
         if tool.describe(states)=='stock':
             return 0
-        if any(value not in ('stock','backport') for value in states.values()):
-            raise tool.BackportError('Unknown input shaper files; no components removed')
-        raw=printer.read(printer.state('manifest.json'))
-        if raw is None:
-            raise tool.BackportError('Missing stock input shaper originals')
-        import json
-        tool.stock_originals(printer,json.loads(raw.decode()))
+        changed=sorted(rel for rel,value in states.items() if value not in ('stock','backport'))
+        if changed:
+            raise tool.BackportError('Input shaper files changed outside WM+: '+', '.join(changed)
+                                     +'; no components removed')
+        tool.originals_for_removal(printer,states)
         return 0
     _run(ctx,inspect)
 
@@ -121,3 +116,16 @@ def uninstall(ctx):
 
 def status(ctx):
     _run(ctx, tool.cmd_status, None)
+
+
+def cleanup(ctx, action):
+    """Remove this component's attempt state and WM+ leftovers ('install'), or its baseline ('uninstall').
+
+    After an install run that left the six files stock (rolled back, or stopped
+    before this component), the stock copies preflight saved describe nothing:
+    the whole ~/wmp-shaper-backport goes, as after an uninstall.
+    """
+    import printer_cleanup
+    if action == 'install' and _run(ctx, lambda printer: tool.describe(tool.survey(printer))) == 'stock':
+        action = 'uninstall'
+    return printer_cleanup.run(ctx, NAME, action)

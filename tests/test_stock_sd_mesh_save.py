@@ -68,6 +68,9 @@ def test_retained_stock_sd_startup_mesh_save(guarded_config, blocker):
     recovery = recovery_module.BottomZ.__new__(recovery_module.BottomZ)
     recovery.printer, recovery.calibration = printer, calibration
     recovery.valid, recovery.active, recovery.identification = True, False, None
+    recovery.bottom_switch_missed, recovery.clearance, recovery.clearance_stop = False, {}, False
+    recovery.platform_stall_pending, recovery.z_seek = False, False
+    recovery.mesh_discard = recovery_module.BedMeshDiscard(printer, recovery._mesh_discard_busy)
     v.state['toolhead']['homed_axes'] = 'xyz'
     v.objects['wmp_recovery'] = recovery
     if blocker == 'probe_save_review':

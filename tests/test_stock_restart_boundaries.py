@@ -107,13 +107,13 @@ def test_startup_shell_trampoline_has_relocatable_prologue(client):
     (0x44a454, 'echo ok', False),
     (0x44a454, 'systemctl restart klipper\nother', False),
 ])
-def test_built_arm_shell_wrapper_return_and_forwarding(caller, command, suppressed):
+def test_built_arm_shell_wrapper_return_and_forwarding(caller, command, suppressed, native_candidate):
     """Execute built wrapper, substituting only C++ library calls and original shell."""
     unicorn = pytest.importorskip('unicorn')
     elf = pytest.importorskip('elftools.elf.elffile')
     from unicorn.arm64_const import (UC_ARM64_REG_X0, UC_ARM64_REG_X1,
         UC_ARM64_REG_X8, UC_ARM64_REG_X30, UC_ARM64_REG_SP, UC_ARM64_REG_PC)
-    directory = ROOT / 'analysis/unified-ui-native'
+    directory = native_candidate  # the packaged screen.so and its manifest
     artifact = directory / 'libwmp_unified_screen_candidate.so'
     if not artifact.exists():
         pytest.skip('built ARM candidate required')

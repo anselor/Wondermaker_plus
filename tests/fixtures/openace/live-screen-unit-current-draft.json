@@ -1,0 +1,54 @@
+{
+  "idle": {
+    "material_change_prompt": null,
+    "session_id": "316f9ac7fa5747d5a657608955b6179e",
+    "config_revision": 0,
+    "operation": null,
+    "fault_sequence": 0,
+    "recovery_pending": false,
+    "connected": {
+      "ace0": true
+    },
+    "slot_presence": {
+      "ace0": [
+        true,
+        false,
+        false,
+        false
+      ]
+    }
+  },
+  "unreadable_slot": {
+    "material_change_prompt": null,
+    "session_id": "316f9ac7fa5747d5a657608955b6179e",
+    "config_revision": 0,
+    "operation": null,
+    "fault_sequence": 0,
+    "recovery_pending": false,
+    "connected": {
+      "ace0": true
+    },
+    "slot_presence": {
+      "ace0": [
+        null,
+        false,
+        false,
+        false
+      ]
+    }
+  },
+  "disconnected": {
+    "material_change_prompt": null,
+    "session_id": "316f9ac7fa5747d5a657608955b6179e",
+    "config_revision": 0,
+    "operation": null,
+    "fault_sequence": 0,
+    "recovery_pending": false,
+    "connected": {
+      "ace0": false
+    },
+    "slot_presence": {
+      "ace0": null
+    }
+  }
+}

@@ -40,8 +40,8 @@ public:
   rendered_label_="COPY";rendered_message_.clear();
   if(!caption(widgets.start,"COPY")||!caption(widgets.cancel,"CANCEL"))return false;
   if(!controls_.attach(widgets,[this](unsigned action){dispatch(action);}))return false;
-  widgets_=widgets;attached_=true;submitted_=reviewed_=false;result_=Json::object();
-  if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(widgets.content,&deleted,33,this)){close();return false;}
+  widgets_=widgets;attached_=true;submitted_=reviewed_=false;result_=nullptr;
+  if(!lv::on_event<StockUsbPreview,&StockUsbPreview::deleted>(widgets.content,33,this)){close();return false;}
   for(auto*p:widgets.sources)stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(p,1);
   for(auto*p:widgets.destinations)stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(p,1);
   auto*panel=stock_function<void*(*)(void*)>(lv_obj_get_parent)(widgets.sources[0]);
@@ -58,7 +58,7 @@ public:
   update(Json::object(),false);return true;
  }
  void update(const Json&result,bool ready){
-  if(!active())return;
+  if(!active()||(result_==result&&ready_==ready))return;
   result_=result;ready_=ready;const auto state=result.value("state","");
   std::string text="Copy this file to the printer?";
   std::string label="COPY";bool enabled=ready&&!submitted_;
@@ -76,6 +76,6 @@ public:
  }
  void close(){controls_.retire();auto*content=attached_?widgets_.content:nullptr;attached_=false;message_=nullptr;ready_=false;if(stock_object_valid(content))stock_function<void(*)(void*)>(lv_obj_del)(content);}
 private:
- static void deleted(void*e)noexcept{try{auto*o=static_cast<StockUsbPreview*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(o&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==o->widgets_.content){o->attached_=false;o->message_=nullptr;}}catch(...){} }
+ void deleted(void*e){auto*o=this;if(o&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==o->widgets_.content){o->attached_=false;o->message_=nullptr;}}
 };
 }}

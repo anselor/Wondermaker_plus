@@ -1,0 +1,63 @@
+{
+  "provenance": "Captured public review and post-cancel receipt from first physical integration; pre-withdrawal docking refusal. No motion is replayed by this fixture.",
+  "plan": {
+    "backend_session": "5c929d88ac2b47f88cd5f6d4d70a2592",
+    "request": {
+      "client_session": "374a9e2f041e4d1abf24dbf89215c16f",
+      "request_id": "integration-h1-unload-1",
+      "head": "h1",
+      "action": "unload",
+      "source": null
+    },
+    "supported": true,
+    "allowed": true,
+    "reason": "",
+    "choices": [
+      {
+        "id": "ace0:1",
+        "head": "h1",
+        "kind": "ace",
+        "label": "ace0:1",
+        "unit": "ace0",
+        "slot": 1,
+        "tools": [
+          2
+        ]
+      }
+    ],
+    "selected_source": "ace0:1",
+    "context": "80a9d4b3b4f115610f07a94485fc977091a4f113ab2fb7f51744da42585c950f",
+    "no_op": false,
+    "version": 1
+  },
+  "result": {
+    "backend_session": "5c929d88ac2b47f88cd5f6d4d70a2592",
+    "client_session": "374a9e2f041e4d1abf24dbf89215c16f",
+    "request_id": "integration-h1-unload-1",
+    "operation_id": "filament-7f949467cac0daa8643468670c3732d5",
+    "head": "h1",
+    "action": "unload",
+    "source": "ace0:1",
+    "state": "unknown",
+    "reason": "Error evaluating 'gcode_macro _WMP_ABORT_DOCKING:gcode': gcode.CommandError: Docking or unlock failed. Stop and inspect the head before recovery; automatic homing is blocked.\n",
+    "progress": {
+      "phase": "unknown",
+      "temperature_c": 218.52,
+      "target_c": 220.0,
+      "ready_min_c": 215.0,
+      "ready_max_c": 225.0
+    },
+    "facts": {
+      "loaded": null,
+      "withdrawal": "unknown",
+      "removal_pending": null,
+      "motion_settled": true,
+      "assist_cleanup": "unknown",
+      "parser": "unknown",
+      "empty": null
+    },
+    "waiting": null,
+    "last_continuation": null,
+    "version": 1
+  }
+}

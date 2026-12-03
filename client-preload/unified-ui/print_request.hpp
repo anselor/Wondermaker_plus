@@ -6,10 +6,10 @@ namespace wmp_ui {
 // Pure preparation: no client flag writes, file edits, G-code or network I/O.
 inline Json standalone_print_request(const Json&snapshot,const Json&args,const std::string&id){
  auto fail=[](const char*message){throw std::runtime_error(message);};
- if(snapshot.value("owner","")!="standalone"||!snapshot.value("fresh",false))fail("Fresh standalone status is required.");
+ if(!mode_of(snapshot).standalone()||!snapshot.value("fresh",false))fail("Fresh standalone status is required.");
  auto state=snapshot.at("job").value("state","");if(state!="idle"&&state!="complete")fail("Another print is active.");
- if(snapshot.value("print_start_protocol",0)!=1)fail("Standalone submission helper is unavailable.");
- auto revision=snapshot.value("identity_revision","");if(revision.size()!=64||revision.find_first_not_of("0123456789abcdef")!=std::string::npos)fail("Invalid filament settings revision.");
+ if(snapshot.value("print_start_protocol",0)!=1)fail("Printing is not available right now. Try again in a moment.");
+ auto revision=snapshot.value("identity_revision","");if(revision.size()!=64||revision.find_first_not_of("0123456789abcdef")!=std::string::npos)fail("Filament settings are not ready. Try again in a moment.");
  auto existing=snapshot.at("physical_mapping");if(!existing.is_array()||existing.size()!=4)fail("Existing tool mapping is unavailable.");
  for(const auto&v:existing)if(!v.is_number_integer()||v.get<int>()<0||v.get<int>()>3)fail("Invalid existing tool mapping.");
  const auto&options=args.at("options");if(!options.is_object()||options.size()!=2||!options.at("leveling").is_boolean()||!options.at("timelapse").is_boolean())fail("Invalid print options.");
@@ -33,7 +33,7 @@ inline Json standalone_print_request(const Json&snapshot,const Json&args,const s
   auto head=route->at("head").get<std::string>();if(head.size()!=2||head[0]!='h'||head[1]<'0'||head[1]>'3')fail("Invalid physical destination.");
   bool installed=false,available=false;
   for(const auto&h:snapshot.at("heads"))if(h.at("id")==head)installed=true;
-  for(const auto&s:snapshot.at("sources"))if(s.at("id")==route->at("source")&&s.value("head","")==head&&s.value("kind","")=="external"){
+  for(const auto&s:snapshot.at("sources"))if(s.at("id")==route->at("source")&&s.value("head","")==head&&external_source(s)){
    available=s.value("available",false);
    const auto identity=s.value("identity",Json::object());
    for(const auto*field:{"brand","color"})if(identity.contains(field)&&(!identity[field].is_string()||
@@ -66,9 +66,9 @@ inline Json standalone_print_request(const Json&snapshot,const Json&args,const s
 // before dispatch, and confirm backend admission afterward.
 inline Json openace_print_request(const Json&snapshot,const Json&args){
  auto fail=[](const char*message){throw std::runtime_error(message);};
- if(snapshot.value("owner","")!="openace"||!snapshot.value("fresh",false))fail("Fresh openACE status is required.");
+ if(!mode_of(snapshot).openace()||!snapshot.value("fresh",false))fail("Fresh openACE status is required.");
  auto state=snapshot.at("job").value("state","");if(state!="idle"&&state!="complete")fail("Another print is active.");
- if(snapshot.value("session","").empty())fail("openACE session is unavailable.");
+ if(snapshot.value("session","").empty())fail("Waiting for openACE. Try again in a moment.");
  const auto&options=args.at("options");if(!options.is_object()||options.size()!=2||!options.at("leveling").is_boolean()||!options.at("timelapse").is_boolean())fail("Invalid print options.");
  auto path=args.at("file").get<std::string>();
  if(path.empty()||path.size()>1024||path.front()=='/'||path.back()=='/')fail("Unsupported print filename.");
@@ -102,8 +102,8 @@ inline Json openace_print_request(const Json&snapshot,const Json&args){
 
 inline Json openace_helper_print_request(const Json&snapshot,const Json&args,const std::string&id){
  auto prepared=openace_print_request(snapshot,args);
- if(snapshot.value("openace_print_start_protocol",0)!=1||snapshot.value("print_helper_session","").empty())throw std::runtime_error("Mapped submission helper is unavailable.");
- for(const auto&key:{"ace_session","ace_config_revision"})if(!snapshot.contains(key)||!snapshot[key].is_number_integer()||snapshot[key].get<long long>()<0)throw std::runtime_error("openACE revision evidence is unavailable.");
+ if(snapshot.value("openace_print_start_protocol",0)!=1||snapshot.value("print_helper_session","").empty())throw std::runtime_error("Printing is not available right now. Try again in a moment.");
+ for(const auto&key:{"ace_session","ace_config_revision"})if(!snapshot.contains(key)||!snapshot[key].is_number_integer()||snapshot[key].get<long long>()<0)throw std::runtime_error("Waiting for openACE. Try again in a moment.");
  auto identity=prepared.at("file_identity");
  return {{"id",id},{"session",snapshot.at("print_helper_session")},{"owner","openace"},
   {"ace_session",snapshot.at("ace_session")},{"config_revision",snapshot.at("ace_config_revision")},

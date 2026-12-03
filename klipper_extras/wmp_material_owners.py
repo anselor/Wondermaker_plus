@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Existing external material-manager adapters; no integration policy changes."""
 import copy
-import hashlib
 import json
 import math
 import re
@@ -11,11 +10,32 @@ import urllib.error
 import urllib.parse
 
 try:
+    from .wmp_openace_print_cancel import OpenACEPrintCancellation
+    from .wmp_openace_adapter import openace_status, openace_local_owner
     from .wmp_orca_mapping import OrcaMapping
     from .wmp_filament_types import MATERIALS
 except ImportError:
+    from wmp_openace_print_cancel import OpenACEPrintCancellation
+    from wmp_openace_adapter import openace_status, openace_local_owner
     from wmp_orca_mapping import OrcaMapping
     from wmp_filament_types import MATERIALS
+
+def openace_busy_now(printer, now, ace=None):
+    """openACE's live busy field at this moment.
+
+    The local owner's operation is read directly. Without it, the compact
+    openace_ui busy field is read fresh; failing that, the status this request
+    just read. A finished job record or a missing field does not count as busy.
+    """
+    owner = openace_local_owner(printer)
+    if owner is not None:
+        return owner.operation is not None
+    ui = printer.lookup_object("openace_ui", None)
+    if ui is not None:
+        status = ui.get_status(now)
+        return isinstance(status, dict) and status.get("busy") is not None
+    return isinstance(ace, dict) and ace.get("operation") is not None
+
 
 class MaterialOwners:
     def __init__(self, material):
@@ -144,6 +164,15 @@ class MaterialOwners:
             return reactor.NEVER
         if not self._afc_busy:
             try:
+                screen = getattr(self.material, '_screen_publication', None)
+                observed = screen.get_status(now) if screen is not None else {}
+                if observed.get('healthy') is True:
+                    key = (observed['session_id'], observed['owner'],
+                           observed['metadata_revisions'], observed['filament_loaded'])
+                    if (key == getattr(self, '_afc_screen_key', None)
+                            and self._afc_last is not None and not self._afc_error):
+                        return now + 2.
+                    self._afc_screen_key = copy.deepcopy(key)
                 rows = self._lane_data(now)
                 if rows != self._afc_last:
                     self._afc_busy = True
@@ -211,65 +240,107 @@ class MaterialOwners:
         self.material._queue_async_completion(finished)
 
 
-    def _openace_idle_status(self, now, ace_status_cache=None):
+    def _print_paused(self, now):
+        printer = self.material.printer
+        sd = printer.lookup_object("virtual_sdcard")
+        return (printer.lookup_object("print_stats").get_status(now).get("state") == "paused"
+                and printer.lookup_object("pause_resume").get_status(now).get("is_paused") is True
+                and not sd.is_active() and not sd.is_cmd_from_sd())
+
+    def _openace_idle_status(self, now, ace_status_cache=None, allow_paused=False):
+        """openACE status for a Load or Unload, refused while a print is running.
+
+        With allow_paused, a paused print is no reason to refuse (D4):
+        openACE itself decides whether it can service a head during a pause.
+        """
         stats = self.material.printer.lookup_object("print_stats").get_status(now)
         pause = self.material.printer.lookup_object("pause_resume").get_status(now)
         sd = self.material.printer.lookup_object("virtual_sdcard")
-        if (stats.get("state") not in ("standby", "complete", "cancelled")
-                or pause.get("is_paused") is not False or sd.is_active() or sd.is_cmd_from_sd()):
-            raise ValueError("Use the recovery flow during an active or paused print")
+        if allow_paused and self._print_paused(now):
+            pass
+        elif (stats.get("state") not in ("standby", "complete", "cancelled", "error")
+                or pause.get("is_paused") is not False or sd.is_active() or sd.is_cmd_from_sd()
+                or (stats.get("state") == "error" and getattr(sd, "current_file", None) is not None)):
+            raise ValueError("Not available while a print is running or paused.")
         # One read per status publication; command dispatch passes no cache and
         # therefore always validates against a fresh owner snapshot.
         if ace_status_cache is not None and "status" in ace_status_cache:
             ace = ace_status_cache["status"]
         else:
-            ace = self.material.printer.lookup_object("openace").get_status(now)
+            ace = openace_status(self.material.printer, now, publication=ace_status_cache is not None, read_only=True)
             if ace_status_cache is not None:
                 ace_status_cache["status"] = ace
-        if "job" not in ace or (ace["job"] is not None
-                and (not isinstance(ace["job"], dict) or ace["job"].get("active") is not False)):
-            raise ValueError("An openACE print map is active or unavailable; use recovery controls")
-        if "operation" not in ace or ace["operation"] is not None:
-            raise ValueError("Wait for the current openACE operation")
-        if type(ace.get("session_id")) is not int or type(ace.get("config_revision")) is not int:
-            raise ValueError("openACE session or configuration is unavailable")
+        if openace_busy_now(self.material.printer, now, ace):
+            raise ValueError("Wait for the current openACE operation to finish.")
         return ace
 
+    def _openace_paused_direct_status(self, head, now, cache=None):
+        printer = self.material.printer
+        owner = openace_local_owner(printer)
+        sd = printer.lookup_object("virtual_sdcard")
+        if (owner is None or owner.operation is not None
+                or printer.lookup_object("print_stats").get_status(now).get("state") != "paused"
+                or printer.lookup_object("pause_resume").get_status(now).get("is_paused") is not True
+                or sd.is_active() or sd.is_cmd_from_sd()):
+            raise ValueError("Wait for the print and openACE to finish pausing")
+        if self.material._attachment(now) != {"state": "attached", "head": head}:
+            raise ValueError("Use hand-fed service on the mounted head")
+        heater = "extruder" if head == "h0" else "extruder" + head[1:]
+        if printer.lookup_object("toolhead").get_status(now).get("extruder") != heater:
+            raise ValueError("Active extruder does not match the mounted head")
+        metadata = cache.get("paused_status") if cache is not None else None
+        if metadata is None:
+            metadata = openace_status(printer, now, publication=cache is not None, read_only=True)
+            if cache is not None:
+                cache["paused_status"] = metadata
+        if (metadata.get("operation") is not None
+                or not any(row.get("id") == head and row.get("feed") == "direct"
+                           for row in metadata.get("heads", ()))):
+            raise ValueError("Use Resume for an ACE-fed head")
+        return metadata
 
     def _openace_load_plans(self, head, now, ace_status_cache=None):
         self.material._require_no_recovery_attempt()
-        ace = self._openace_idle_status(now, ace_status_cache)
+        paused = self.material.printer.lookup_object("print_stats").get_status(now).get("state") == "paused"
+        ace = self._openace_idle_status(now, ace_status_cache, allow_paused=True)
         key = "h%d" % head
         loaded = ace.get("loaded", {}).get(key, {})
         routes = ace.get("default_tool_map", {})
         managed = any(isinstance(r, dict) and r.get("head") == key and r.get("unit") for r in routes.values())
         if not managed:
-            owner_load = copy.deepcopy(loaded)
-            loaded = self.material._sensor_filament_status(now).get(key, {})
-            # Presence at the inlet is not a completed load. Let the owning
-            # backend prepare/feed an inserted strand when it records empty;
-            # never use presence to resolve an unknown or already-loaded head.
-            inserted = (isinstance(owner_load, dict) and owner_load.get("state") == "empty"
-                        and loaded.get("state") == "loaded")
-            if loaded.get("state") != "empty" and not inserted:
-                raise ValueError("Head must be empty or contain an inserted, unloaded filament; resolve openACE state before loading")
-        elif not isinstance(loaded, dict) or loaded.get("state") != "empty":
-            raise ValueError("The head sensor must report empty before loading")
-        if not managed:
-            identity = copy.deepcopy(ace.get("management", {}).get("identity_settings", {}).get(key, {}).get("values", {}))
-            target = identity.get("nozzle_temp", identity.get("temp", 0))
-            if type(target) not in (int, float) or not math.isfinite(target) or target <= 0:
-                raise ValueError("Set a filament temperature before loading")
-            plan = {"owner": "openace", "direct": True, "head": key, "action": "load",
-                    "source": "external:" + key, "target": target,
-                    "destination": {"head": key, "unit": None, "slot": None},
-                    "session": self.material.session_id, "ace_session": ace["session_id"],
-                    "config_revision": ace["config_revision"], "loaded": loaded,
-                    "owner_load": owner_load, "identity": identity}
-            plan["command_generation"] = getattr(self.material, "_command_generation", 0)
-            plan["token"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-            plan["description"] = "Mount and heat Head %d. Insert filament when prompted." % (head + 1)
-            return [plan]
+            if paused:
+                metadata = self._openace_paused_direct_status(key, now, ace_status_cache)
+                return [self.material._manual_filament_plan(head, "load", now, metadata, paused_direct=True)]
+            return [self.material._manual_filament_plan(head, "load", now, ace)]
+        head_status = {}
+        retry = False
+        publication = self.material.printer.lookup_object("openace_ui", None)
+        present_sources = None
+        if publication is not None:
+            ui = publication.get_status(now)
+            if openace_busy_now(self.material.printer, now, ace):
+                raise ValueError("Wait for the current openACE operation to finish.")
+            head_status = next((row for row in ui.get("heads", ()) if row.get("id") == key), {})
+            actions = head_status.get("can")
+            retry = (head_status.get("feed") == "unit"
+                     and head_status.get("state") == "in_transit"
+                     and isinstance(actions, list) and "load" in actions)
+            present_sources = {
+                "%s:%d" % (unit["id"], slot["index"])
+                for unit in ui.get("units", ()) if unit.get("connected") is True
+                for slot in unit.get("slots", ()) if slot.get("present") is True
+            }
+        if not isinstance(loaded, dict):
+            loaded = {}
+        # The head sensor, not openACE's record, says whether the head is empty.
+        presence = self.material._sensor_filament_status(now, include_identity=False).get(key, {}).get("state")
+        swap_from = None
+        if presence == "loaded" and not retry:
+            # A head fed from an ACE slot can swap to another slot: openACE
+            # unloads and loads. Hand-fed or unknown filament is unloaded first.
+            swap_from = self._ace_loaded_source(head_status, loaded)
+            if swap_from is None:
+                raise ValueError("Head %d already has filament. Unload it first." % (head + 1))
         plans, sources = [], set()
         routes = ace.get("default_tool_map", {})
         for tool in range(32):
@@ -287,122 +358,130 @@ class MaterialOwners:
             if source in sources:
                 continue
             identity = ace.get("inventory", {}).get(source)
-            if (not isinstance(identity, dict) or not isinstance(identity.get("material"), str)
+            if present_sources is not None:
+                if source not in present_sources:
+                    continue
+                identity = identity if isinstance(identity, dict) else {}
+            elif (not isinstance(identity, dict) or not isinstance(identity.get("material"), str)
                     or not identity["material"] or not isinstance(identity.get("color"), str)):
                 continue
             sources.add(source)
             plan = {"owner": "openace", "head": key, "action": "load", "source": source,
                     "tool": tool, "destination": {"head": key, "unit": unit, "slot": slot},
-                    "session": self.material.session_id, "ace_session": ace["session_id"],
-                    "config_revision": ace["config_revision"], "loaded": copy.deepcopy(loaded), "identity": copy.deepcopy(identity)}
-            plan["command_generation"] = getattr(self.material, "_command_generation", 0)
-            plan["token"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-            plan["description"] = ("Load %s into Head %d using Tool T%d through openACE. " % (source, head + 1, tool)
-                + "This can select/park the head, heat, feed and prime filament. "
-                + "The backend owns movement and readiness checks. This does not start or resume a print.")
+                    "session": self.material.session_id, "ace_session": ace.get("session_id"),
+                    "config_revision": ace.get("config_revision"), "loaded": copy.deepcopy(loaded), "identity": copy.deepcopy(identity)}
+            plan["description"] = ("Load %s into Head %d. Keep hands out of the printer while it moves."
+                                   % (source, head + 1))
+            if swap_from is not None:
+                plan["swap_from"] = swap_from
+                if source == swap_from:
+                    plan["refusal"] = "Head %d is already loaded from this slot." % (head + 1)
+                else:
+                    plan["description"] = ("Unload %s and load %s into Head %d. Keep hands out of the printer while it moves."
+                                           % (swap_from, source, head + 1))
             plans.append(plan)
         if not plans:
-            raise ValueError("No connected ACE slot with a configured filament is available for this head; external loading needs its separate preparation flow")
+            raise ValueError("No connected ACE slot with filament is available for this head")
         return plans
 
 
+    @staticmethod
+    def _ace_loaded_source(head_status, loaded):
+        """The ACE slot ("unit:slot") a loaded head is fed from, or None."""
+        source = head_status.get("source") if isinstance(head_status, dict) else None
+        if head_status and head_status.get("feed") == "unit":
+            if isinstance(source, str) and re.fullmatch(r"[^:]+:[0-3]", source) and not source.startswith("external:"):
+                return source
+            return None
+        destination = loaded.get("destination") if isinstance(loaded, dict) else None
+        if (not head_status and isinstance(destination, dict) and isinstance(destination.get("unit"), str)
+                and destination["unit"] and type(destination.get("slot")) is int and 0 <= destination["slot"] <= 3):
+            return "%s:%d" % (destination["unit"], destination["slot"])
+        return None
+
     def _openace_unload_plan(self, head, action, now, ace_status_cache=None):
         if action != "unload":
-            raise ValueError("Select a source-specific openACE Load plan")
-        ace = self._openace_idle_status(now, ace_status_cache)
+            raise ValueError("Select an ACE slot in Filaments to load this head")
+        ace = self._openace_idle_status(now, ace_status_cache, allow_paused=True)
         key = "h%d" % head
-        loaded = ace.get("loaded", {}).get(key, {})
-        if not isinstance(loaded, dict):
-            raise ValueError("openACE loaded state is unavailable")
-        destination = loaded.get("destination", {})
-        direct = isinstance(destination, dict) and destination.get("unit") is None and destination.get("slot") is None
-        if direct:
-            raise ValueError("This openACE version does not support managed unloading of externally fed filament")
-        if (loaded.get("state") != "loaded" or loaded.get("verified") is not True
-                or not isinstance(destination, dict) or destination.get("head") != key
-                or (not direct and (not isinstance(destination.get("unit"), str) or not destination["unit"]
-                or type(destination.get("slot")) is not int or not 0 <= destination["slot"] <= 3))):
-            raise ValueError("A verified ACE-loaded source is required for this unload")
-        source = "external:" + key if direct else "%s:%d" % (destination["unit"], destination["slot"])
+        publication = self.material.printer.lookup_object("openace_ui", None)
+        if publication is not None:
+            ui = publication.get_status(now)
+            if openace_busy_now(self.material.printer, now, ace):
+                raise ValueError("Wait for the current openACE operation to finish.")
+            loaded = next((row for row in ui.get("heads", ()) if row.get("id") == key), {})
+            source = loaded.get("source")
+            actions = loaded.get("can")
+            if (not isinstance(actions, list) or "unload" not in actions
+                    or not isinstance(source, str) or not re.fullmatch(r"[^:]+:[0-3]", source)
+                    or source.startswith("external:")):
+                raise ValueError("Head %d has no ACE filament to unload." % (head + 1))
+        else:
+            loaded = ace.get("loaded", {}).get(key, {})
+            loaded = loaded if isinstance(loaded, dict) else {}
+            destination = loaded.get("destination")
+            if (not isinstance(destination, dict)
+                    or not isinstance(destination.get("unit"), str) or not destination["unit"]
+                    or type(destination.get("slot")) is not int or not 0 <= destination["slot"] <= 3):
+                # Fall back to the slot the head is routed to.
+                destination = next((dict(route, head=key) for route in ace.get("default_tool_map", {}).values()
+                                    if isinstance(route, dict) and route.get("head") == key
+                                    and isinstance(route.get("unit"), str) and type(route.get("slot")) is int), None)
+            if destination is None:
+                raise ValueError("Head %d has no ACE filament to unload." % (head + 1))
+            source = "%s:%d" % (destination["unit"], destination["slot"])
         plan = {"owner": "openace", "head": key, "action": "unload", "source": source,
-                "session": self.material.session_id, "ace_session": ace["session_id"],
-                "config_revision": ace["config_revision"], "loaded": copy.deepcopy(loaded)}
-        plan["command_generation"] = getattr(self.material, "_command_generation", 0)
-        plan["token"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-        plan["description"] = ("Unload Head %d from %s through openACE. " % (head + 1, source)
-            + "This can select/park the head, heat, shape the tip and retract with ACE assistance. "
-            + "This is not a distance-only retract. It does not eject the spool or resume a print.")
+                "session": self.material.session_id, "ace_session": ace.get("session_id"),
+                "config_revision": ace.get("config_revision"), "loaded": copy.deepcopy(loaded)}
+        plan["description"] = ("Unload %s from Head %d. Keep hands out of the printer while it moves."
+                               % (source, head + 1))
         return plan
 
 
-    def _openace_filament_context(self, plan, now):
-        # Preparation and the insertion wait yield to the reactor. A reviewed
-        # plan must not authorize feeding into a replacement owner/job/config.
-        binding = (getattr(self, "_openace_filament_cancel", None)
-                   or getattr(self, "_openace_filament_recovery", None))
-        if (binding is not None and self.material.printer.lookup_object("openace", None) is not binding["owner"]
-                or plan.get("session") != self.material.session_id
-                or not self.material._filament_context_valid(plan, now)):
-            raise ValueError("Filament service context changed")
-        ace = self._openace_idle_status(now)
-        identity = (ace.get("management", {}).get("identity_settings", {}).get(plan["head"], {}).get("values", {})
-                    if plan.get("direct") else ace.get("inventory", {}).get(plan.get("source"), {}))
-        if (ace["session_id"] != plan["ace_session"]
-                or ace["config_revision"] != plan["config_revision"]
-                or plan["action"] == "load" and identity != plan["identity"]):
-            raise ValueError("openACE filament context changed; review again")
-        return ace
-
-
     def _finish_openace_filament_stop(self, plan, head):
+        """After Stop: drain motion and turn the head's heater off."""
         reactor = self.material.printer.get_reactor()
         run = self.material.printer.lookup_object("gcode").run_script_from_command
-        self._openace_filament_context(plan, reactor.monotonic())
         self.material.filament_operation.update(phase="draining", steps=[
             {"phase": "draining", "label": "Wait for motion to stop"},
-            {"phase": "cooling", "label": "Turn heater off"},
-            {"phase": "verifying", "label": "Verify openACE stop"}])
-        run("M400")
-        self._openace_filament_context(plan, reactor.monotonic())
+            {"phase": "cooling", "label": "Turn heater off"}])
+        errors = []
+        try:
+            run("M400")
+        except Exception as error:
+            errors.append(str(error))
         self.material.filament_operation["phase"] = "cooling"
         heater = "extruder" if head == 0 else "extruder%d" % head
-        run("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % heater)
-        self.material.filament_operation["phase"] = "verifying"
-        ace = self._openace_filament_context(plan, reactor.monotonic())
-        devices = ace.get("devices", {})
-        abort = devices.get("abort", {})
-        if (abort.get("requested") is not False or abort.get("scopes") != []
-                or devices.get("stop_pending") != {}
-                or self.material.printer.lookup_object(heater).get_status(reactor.monotonic()).get("target") != 0):
-            raise ValueError("openACE stop or heater shutdown is not confirmed")
-        # Stopped motion is separate from the owner's filament assessment.
+        try:
+            run("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % heater)
+            if self.material.printer.lookup_object(heater).get_status(reactor.monotonic()).get("target") != 0:
+                errors.append("the heater target is not zero")
+        except Exception as error:
+            errors.append(str(error))
+        if errors:
+            self.material.filament_operation.update(state="unknown", cancelled=True, stopped=True,
+                message="Stopped. Turn the Head %d heater off: %s" % (head + 1, "; ".join(errors)))
+            raise ValueError(self.material.filament_operation["message"])
         self.material.filament_operation.update(state="failed", cancelled=True, stopped=True, recovered=True,
-            message="Stopped; heater off. Check openACE filament state before loading again.")
+            message="Stopped. Heater is off.")
 
 
     def _openace_print_plan(self, gcmd, request, recheck=False):
         sd = self.material._print_admission(gcmd, openace=True)
-        if not isinstance(request, dict) or set(request) != {
-                "id", "session", "owner", "ace_session", "config_revision",
-                "pairs", "file", "leveling"} or request["owner"] != "openace":
+        # session, ace_session and config_revision from the preview are
+        # accepted and not compared; the current openACE map is used.
+        if (not isinstance(request, dict) or not {"id", "owner", "pairs", "file", "leveling"} <= set(request)
+                or request["owner"] != "openace"):
             raise ValueError("Invalid openACE print request fields")
         ticket = request["id"]
         if not isinstance(ticket, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", ticket):
             raise ValueError("Invalid print request ID")
-        if request["session"] != self.material.session_id:
-            raise ValueError("Printer session changed; refresh preview")
-        if not recheck and (ticket in self.material._print_requests or len(self.material._print_requests) >= 1024):
-            raise ValueError("Print request already attempted or capacity reached")
         if type(request["leveling"]) is not bool:
             raise ValueError("Invalid leveling option")
         ace = self.material.printer.lookup_object("openace").get_status(
             self.material.printer.get_reactor().monotonic())
-        for key, expected in (("session_id", request["ace_session"]),
-                              ("config_revision", request["config_revision"])):
-            if type(expected) is not int or type(ace.get(key)) is not int or ace[key] != expected:
-                raise ValueError("openACE configuration or session changed")
-        if "operation" not in ace or ace["operation"] is not None:
-            raise ValueError("An openACE operation is active or unavailable")
+        if ace.get("operation") is not None:
+            raise ValueError("Wait for the current openACE operation to finish.")
         pairs = request["pairs"]
         if not isinstance(pairs, list) or not pairs or len(pairs) > 32:
             raise ValueError("Invalid openACE print mapping")
@@ -421,7 +500,72 @@ class MaterialOwners:
         if isinstance(request.get("file"), dict) and isinstance(request["file"].get("path"), str):
             if any(char in request["file"]["path"] for char in "#;"):
                 raise ValueError("Unsupported print filename")
-        full, identity = self.material._print_file(sd, request["file"])
+        full, identity = self.material._print_file(sd, request["file"], current=True)
         return None, full, identity
 
 
+
+
+    def _filament_service_unresolved(self, except_key=None):
+        service = getattr(self.material, '_filament_service', None)
+        return service is not None and service.unresolved(except_key=except_key)
+
+
+
+    @staticmethod
+    def _openace_assigned_identity(ace, source):
+        """Read the public assignment, independently of management form state.
+
+        Keep the owner's fields intact: WM recipe policy may consume a subset,
+        but review must bind to the complete assignment, including spool and
+        structured vendor information. This read never writes a WM profile.
+        """
+        inventory = ace.get("inventory")
+        identity = inventory.get(source) if isinstance(inventory, dict) else None
+        if (not isinstance(identity, dict)
+                or not isinstance(identity.get("material"), str)
+                or not identity["material"].strip()
+                or not isinstance(identity.get("color"), str)
+                or not re.fullmatch(r"#?[0-9a-fA-F]{6}", identity["color"])):
+            raise ValueError("Set the filament for this head first.")
+        return copy.deepcopy(identity)
+
+
+
+    def _openace_cancel_port(self):
+        if not hasattr(self.material, '_openace_print_cancellation'):
+            self.material._openace_print_cancellation = OpenACEPrintCancellation(self.material)
+        return self.material._openace_print_cancellation
+
+
+
+    @classmethod
+    def _openace_handfed_assignment(cls, metadata, head, allow_unknown=False, presence=None,
+                                    action=None, history=None):
+        """Filament identity for a hand-fed head.
+
+        Refuses only when the head is routed to an ACE unit, or still holds
+        ACE filament by its sensor. A missing or stale openACE record is not
+        a refusal. Unload falls back to the material last used in the nozzle.
+        """
+        label = "Head %d" % (int(head[1:]) + 1)
+        routes = metadata.get("default_tool_map")
+        for route in (routes.values() if isinstance(routes, dict) else ()):
+            if isinstance(route, dict) and route.get("head") == head and route.get("unit") is not None:
+                raise ValueError("%s is fed from the ACE. Use ACE Load or Unload." % label)
+        loaded = metadata.get("loaded", {}).get(head) if isinstance(metadata.get("loaded"), dict) else None
+        destination = loaded.get("destination") if isinstance(loaded, dict) else None
+        if (isinstance(destination, dict) and destination.get("unit") is not None
+                and presence == "loaded"):
+            raise ValueError("%s holds ACE filament. Use ACE Unload first." % label)
+        try:
+            return cls._openace_assigned_identity(metadata, head)
+        except ValueError:
+            if action == "unload":
+                residue = (history or {}).get("materials") or []
+                if residue and isinstance(residue[-1], dict) and residue[-1].get("material"):
+                    last = residue[-1]
+                    return {"material": last["material"], "color": last.get("color") or "#888888",
+                            **{k: last[k] for k in ("nozzle_temp", "nozzle_temp_min", "nozzle_temp_max") if k in last}}
+            raise ValueError("%s has no filament type set. Set the filament for %s, then press %s again."
+                             % (label, label, "Unload" if action == "unload" else "Load"))

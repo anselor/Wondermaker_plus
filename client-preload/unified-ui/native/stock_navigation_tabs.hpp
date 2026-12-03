@@ -11,9 +11,7 @@ class StockNavigationTabs {
  struct Files {void*video;std::array<void*,3>buttons;int x;bool selected;};
  std::list<Binding>bindings_;std::list<Files>files_;
  static bool visible(void*object){
-  for(auto*p=object;p;p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(p))
-   if(!stock_object_valid(p)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(p,1))return false;
-  return object!=nullptr;
+  return lv::shown_chain(object);
  }
  void bind(void*object,bool tools){
   stock_function<bool(*)(void*,void(*)(void*))>(lv_obj_remove_event_cb)(object,&event);

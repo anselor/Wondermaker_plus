@@ -18,9 +18,14 @@ public:
   QueuedCommand item;item.command=command;return put(std::move(item));
  }
  std::uint64_t enqueue_management(const json&request,const std::string&command,std::int64_t session){
-  static const std::set<std::string>actions={"scan","unit_add","unit_accept","unit_set","unit_remove","unit_rename","map_tool","unmap_tool","source_set","source_reset","head_set","head_reset","set_filament"};
+  static const std::set<std::string>actions={"scan","unit_add","unit_accept","unit_set","unit_remove","unit_rename","map_tool","unmap_tool","source_set","source_reset","head_set","head_reset","set_filament","tool_map_apply","tool_map_refresh","unit_remove_reviewed","unit_remove_refresh"};
   if(!request.is_object()||!request.contains("action")||!request["action"].is_string()
-    ||!actions.count(request["action"].get<std::string>())||request.dump().size()>2048||command.size()>384||session<0)return 0;
+    ||!actions.count(request["action"].get<std::string>())||session<0)return 0;
+  const bool mapping=request["action"]=="tool_map_apply"||request["action"]=="tool_map_refresh"||request["action"]=="unit_remove_reviewed"||request["action"]=="unit_remove_refresh";
+  // Whole-table CAS requests are larger than single-setting commands. Retain
+  // tight limits for legacy actions; delivery still rebuilds and compares the
+  // exact typed command against fresh status before sending anything.
+  if(request.dump().size()>(mapping?33792U:2048U)||command.size()>(mapping?66048U:384U))return 0;
   QueuedCommand item;item.command=command;item.request=request;item.management=true;item.kind=QueuedCommand::Management;item.session=session;return put(std::move(item));
  }
  std::uint64_t enqueue_manual(const std::string&action,const std::string&command,std::int64_t session){
@@ -88,12 +93,21 @@ public:
    ++status_generation_;publish();
   }catch(...){disconnected();}
  }
+ // A healthy, unchanged subscription cohort extends delivery freshness.
+ // It supplies no new command receipt or independently observed device state.
+ bool renew_delivery(bool present,std::int64_t now){
+  if(now<status_at_||present!=model_.view().connected)return false;
+  if(present&&!model_.renew_delivery(now))return false;
+  status_at_=now;
+  publish();
+  return true;
+ }
  void disconnected()noexcept {
   model_.disconnected();manual_.reset();management_.reset();
   try{publish();}catch(...){}
  }
  void deliver(std::int64_t now)noexcept {
-  QueuedCommand queued;bool attempted=false,replied=false;
+  QueuedCommand queued;bool attempted=false,replied=false,refused=false;
   try{
    queued=channel_.take();if(!queued.ticket)return;
    delivery_message_.clear();
@@ -103,6 +117,10 @@ public:
     if(!ScreenModel::acceptable_payload(body))return false;
     auto reply=json::parse(body);
     replied=reply.is_object()&&!reply.contains("error")&&reply.contains("result")&&reply["result"]=="ok";
+    const auto error=reply.is_object()?reply.value("error",json()):json();
+    refused=queued.management&&(queued.request.contains("editor_fence")||
+     (queued.request.value("action","")=="unit_remove"&&queued.request.value("unmap",false)))&&error.is_object()&&
+     error.value("code",json()).is_number_integer()&&error.value("message",json()).is_string();
     if(!replied)delivery_message_=backend_error(reply);
     return replied;
    };
@@ -125,7 +143,7 @@ public:
    }
 
    delivery_.ticket=queued.ticket;delivery_.status_generation=status_generation_;
-   delivery_.outcome=!attempted?Delivery::NotSent:replied?Delivery::Replied:Delivery::Unknown;
+   delivery_.outcome=!attempted?Delivery::NotSent:replied?Delivery::Replied:refused?Delivery::Refused:Delivery::Unknown;
    if(attempted&&model_.view().confirm_enabled)model_.command_failed();
    channel_.settle(queued.ticket);
    publish(); // Completion is delivery only, never approval or a retry request.

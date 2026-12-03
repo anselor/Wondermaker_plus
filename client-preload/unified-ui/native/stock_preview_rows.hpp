@@ -4,7 +4,7 @@
 #include "button_caption.hpp"
 #include "stock_preview_widgets.hpp"
 #include "stock_palette.hpp"
-#include "filament_appearance.hpp"
+#include "ui/slot_card.hpp"
 #include "stock_dialog_backdrop.hpp"
 #include "../model.hpp"
 #include <functional>
@@ -27,7 +27,7 @@ public:
   std::set<void*>seen;
   for(unsigned i=0;i<4;++i)for(auto*p:{w.sources[i],w.destinations[i]})if(!stock_object_valid(p)||parent(p)!=panel||!seen.insert(p).second)return false;
   if(panel_==panel)return true;
-  if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(panel,&panel_deleted,33,this))return false;
+  if(!lv::on_event<StockPreviewRows,&StockPreviewRows::panel_deleted>(panel,33,this))return false;
   clear();widgets_=w;panel_=panel;white_=white;
   const std::string large="screen_filament_edit_color_re_0.bin";
   if(white_.size()>=large.size()&&white_.compare(white_.size()-large.size(),large.size(),large)==0)
@@ -74,22 +74,11 @@ public:
    colour(right,source.is_object()?identity_display_text(source.value("identity",Json::object()),"color","#888888"):"#555555",width/2,y+2,false);
    for(auto*tile:view.tiles)if(stock_object_valid(tile))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(tile,1);
    // Verified stock preview asset: 50x50, nonzero alpha at [5,5]..[44,44].
-   const auto appearance=translucent_tiles(source.is_object()?source.value("identity",Json::object()):Json::object(),40,40);
+   const auto identity=source.is_object()?source.value("identity",Json::object()):Json::object();
    if(view.mask&&stock_object_valid(view.mask))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(view.mask,1);
-   if(!appearance.empty()){
-    if(!view.mask)view.mask=create(lv_obj_create,right);
-    stock_dialog_backdrop(view.mask);place(view.mask,5,5,40,40);clip_appearance(view.mask,32767);
-    stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(view.mask,1);
-    stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(view.mask,2);
-   }
-   for(unsigned i=0;i<appearance.size();++i){
-    if(i==view.tiles.size())view.tiles.push_back(create(lv_obj_create,view.mask));
-    auto*tile=view.tiles[i];const auto&t=appearance[i];stock_dialog_backdrop(tile);place(tile,t.x,t.y,t.w,t.h);
-    stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(tile,1);
-    stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(tile,2);
-    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(tile,t.colour,0);
-    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(tile,255,0);
-   }
+   appearance_swatch(identity,5,5,40,40,
+    [&]{if(!view.mask)view.mask=create(lv_obj_create,right);return view.mask;},
+    [&](void*mask,std::size_t i){if(i==view.tiles.size())view.tiles.push_back(create(lv_obj_create,mask));return view.tiles[i];});
    auto text="T"+id+": "+slice.value("material","Unknown");const auto brand=identity_display_text(slice,"brand","");if(!brand.empty())text+="\n"+brand;
    const auto usage=filament_usage_text(slice);if(!usage.empty())text+="\n"+usage;
    auto destination=route.is_object()?route.value("label","Choose source"):"Choose source";
@@ -102,7 +91,7 @@ public:
    const int button_height=std::max(54,caption_height+8);
    const int text_height=(!brand.empty()&&!usage.empty())?72:54;next_y+=std::max(text_height,button_height)+8;
    label(view.text,text,64,y,width/2-72,text_height);
-   place(view.button,width/2+56,y,width-width/2-64,button_height);
+   lv::place_aligned(view.button,width/2+56,y,width-width/2-64,button_height);
    label(view.caption,destination,4,3,width-width/2-72,caption_height);
    center_button_caption(view.button,view.caption,destination);
   }
@@ -127,22 +116,20 @@ private:
  }
  void clear(){for(auto*p:owned_)if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);owned_.clear();rows_.clear();}
  void*create(std::uintptr_t ctor,void*parent){auto*p=stock_function<void*(*)(void*)>(ctor)(parent);if(!p){fresh_=false;signature_.clear();throw std::runtime_error("Preview widget allocation failed");}owned_.push_back(p);return p;}
- static void place(void*p,int x,int y,int w,int h){stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(p,w,h);stock_function<void(*)(void*,int,int,int)>(lv_obj_align)(p,1,x,y);}
- void label(void*p,const std::string&text,int x,int y,int w,int h){place(p,x,y,w,h);stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(p,reinterpret_cast<void*>(MyriadPro_Regular_16),0);stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,0xffeeeeeeU,0);stock_function<void(*)(void*,const char*)>(lv_label_set_text)(p,text.c_str());}
+ void label(void*p,const std::string&text,int x,int y,int w,int h){lv::place_aligned(p,x,y,w,h);stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(p,reinterpret_cast<void*>(MyriadPro_Regular_16),0);stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,lv::theme::text,0);stock_function<void(*)(void*,const char*)>(lv_label_set_text)(p,text.c_str());}
  void colour(void*p,const std::string&hex,int x,int y,bool image_button){
-  stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,1);stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,2);place(p,x,y,50,50);
+  stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,1);stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,2);lv::place_aligned(p,x,y,50,50);
   if(image_button)for(int state:{0,1})stock_function<void(*)(void*,int,const void*,const void*,const void*)>(lv_imgbtn_set_src)(p,state,nullptr,white_.c_str(),nullptr);
   else stock_function<void(*)(void*,const void*)>(lv_img_set_src)(p,white_.c_str());
   std::uint32_t rgb=0xff888888;stock_rgb(hex,rgb);stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_img_recolor)(p,rgb,0);stock_function<void(*)(void*,unsigned char,unsigned)>(lv_obj_set_style_img_recolor_opa)(p,255,0);
  }
- static void panel_deleted(void*e)noexcept{try{auto*o=static_cast<StockPreviewRows*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(o&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==o->panel_){o->panel_=nullptr;o->owned_.clear();o->rows_.clear();o->signature_.clear();o->fresh_=false;++o->generation_;}}catch(...){} }
+ void panel_deleted(void*e){auto*o=this;if(o&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==o->panel_){o->panel_=nullptr;o->owned_.clear();o->rows_.clear();o->signature_.clear();o->fresh_=false;++o->generation_;}}
  static void event(void*e)noexcept{try{
   auto*b=static_cast<Binding*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(!b)return;auto*o=b->owner;
   const auto code=stock_function<int(*)(void*)>(lv_event_get_code)(e);
   if(code==33){for(auto it=o->bindings_.begin();it!=o->bindings_.end();++it)if(&*it==b){o->bindings_.erase(it);break;}return;}
   if(code!=7||b->generation!=o->generation_||!o->fresh_)return;
-  auto*p=b->object;bool inside=false;auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(stock_function<void*(*)()>(lv_disp_get_default)());
-  for(unsigned depth=0;p&&depth<32;++depth){if(!stock_object_valid(p)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(p,1))return;if(p==o->panel_)inside=true;if(p==screen){if(inside&&o->select)o->select(b->row);return;}p=parent(p);}
+  if(lv::on_active_screen(b->object)&&lv::inside(b->object,o->panel_)&&o->select)o->select(b->row);
  }catch(...){} }
 };
 }}

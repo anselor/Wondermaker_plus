@@ -53,4 +53,4 @@ def test_unused_recipe_edit_during_managed_staging_does_not_invalidate_used_head
     assert called
     assert objects['gcode'].scripts[-1].startswith('SDCARD_PRINT_FILE')
     assert obj._filament_recipe(obj._profiles()[0]['h2']) == before
-    assert set(obj._read_recovery_job()['heads']) == {'h2'}
+    assert set(obj._pending_recovery_submission['record']['heads']) == {'h2'}

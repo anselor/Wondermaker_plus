@@ -7,10 +7,14 @@ namespace wmp_ui { namespace native {
 class ProbeEditorFlow {
  std::string session_,request_,action_,message_;
  long long sequence_=-1,review_sequence_=0;
- bool pending_=false,invalidated_=false,receipt_observed_=false;
+ bool pending_=false,invalidated_=false,receipt_observed_=false,preparation_observed_=false;
  std::string reject(const std::string&reason){message_=reason;return {};}
  static bool hex(const std::string&v){if(v.size()!=32)return false;for(char c:v)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;return true;}
- static bool current(const Json&data){return data.value("fresh",false)&&data.value("owner","")=="standalone";}
+ static bool current(const Json&data){return data.value("fresh",false)&&supported_owner(data);}
+ static bool supported_owner(const Json&data){
+  const auto mode=mode_of(data);
+  return mode.standalone()||(mode.openace()&&data.value("probe_editor",Json::object()).value("openace_supported",false));
+ }
  static bool settled(const std::string&action,const std::string&state){
   if(state=="failed"||state=="unknown")return true;
   if(action=="BEGIN")return state=="editing"||state=="aborted"||state=="rejected";
@@ -32,9 +36,9 @@ class ProbeEditorFlow {
  }
 public:
  std::string begin(const Json&data,const std::string&request,bool admitted){
-  if(!admitted)return reject("Probe START was not admitted by maintenance controls.");
+  if(!admitted)return reject("Calibration cannot start right now.");
   if(!data.value("fresh",false))return reject("Probe START requires fresh status.");
-  if(data.value("owner","")!="standalone")return reject("Probe START requires standalone ownership; current="+rejection_value(data.value("owner",""))+".");
+  if(!supported_owner(data))return reject("Probe START requires a supported maintenance owner; current="+rejection_value(data.value("owner",""))+".");
   if(!hex(request))return reject("Probe START request identifier must be 32 lowercase hexadecimal characters.");
   const auto op=data.value("probe_editor",Json::object());
   const auto session=data.value("calibration_session","");
@@ -48,7 +52,7 @@ public:
   // Explicit START replaces history, never replays its JOG/SAVE or token.
   // The worker separately excludes queued or executing transport requests.
   session_=session;request_=request;sequence_=0;
-  pending_=invalidated_=receipt_observed_=false;
+  pending_=invalidated_=receipt_observed_=preparation_observed_=false;
   return command("BEGIN","","");
  }
  void observe(const Json&data){
@@ -56,6 +60,8 @@ public:
   if(data.value("calibration_session","")!=session_){invalidated_=true;message_="Printer restarted; review the calibration result.";return;}
   const auto op=data.value("probe_editor",Json::object());
   if(!matches(op))return;
+  if(pending_&&action_=="BEGIN"&&op.value("state","")=="preparing"&&op.value("stop_protocol",0)==1)
+   preparation_observed_=true;
   if(action_=="REVIEW"||action_=="ACK"||action_=="RETAIN"){
    const auto r=op.value("save_review_result",Json::object());
    if(r.value("session","")!=session_||r.value("request","")!=request_||r.value("sequence",-1LL)!=review_sequence_||r.value("action","")!=action_)return;
@@ -88,10 +94,10 @@ public:
   if(action=="REVIEW"||action=="ACK"||action=="RETAIN")return review(data,action,step);
   observe(data);
   if(request_.empty())return reject("No probe operation has been started.");
-  if(pending_)return reject("Previous probe command is awaiting its receipt.");
+  if(pending_)return reject("Wait for the previous probe step to finish.");
   if(invalidated_)return reject("Probe operation context was invalidated.");
   if(!data.value("fresh",false))return reject("Probe action requires fresh status.");
-  if(data.value("owner","")!="standalone")return reject("Probe action requires standalone ownership; current="+rejection_value(data.value("owner",""))+".");
+  if(!supported_owner(data))return reject("Probe action requires a supported maintenance owner; current="+rejection_value(data.value("owner",""))+".");
   const auto op=data.value("probe_editor",Json::object());
   if(!matches(op))return reject("Probe editor session or request differs from the retained operation.");
   if(!op.value("binding_valid",false))return reject("Probe editor binding_valid=false.");
@@ -113,8 +119,8 @@ public:
     const auto conflict=op.value("config_conflict",Json());
     if(state!="accepted")return reject("Probe KEEP requires accepted state; current="+rejection_value(state)+".");
     if(!conflict.is_object())return reject("Probe KEEP requires a configuration conflict review.");
-    if(step.size()!=64||!hex(step.substr(0,32))||!hex(step.substr(32)))return reject("Probe KEEP review token is malformed.");
-    if(conflict.value("review","")!=step)return reject("Probe KEEP review token changed.");
+    if(step.size()!=64||!hex(step.substr(0,32))||!hex(step.substr(32)))return reject("The probe result is not ready. Try again in a moment.");
+    if(conflict.value("review","")!=step)return reject("The probe result is not ready. Try again in a moment.");
    }
    else if(action=="SAVE"){if(state!="accepted")return reject("Probe SAVE requires accepted state; current="+rejection_value(state)+".");if(op.value("config_conflict",Json()).is_object())return reject("Probe SAVE requires resolving the configuration conflict.");}
    else if(action=="DISCARD"){if(state!="accepted"&&(state!="failed"||!op.value("failure_discard_available",false)))return reject("Probe DISCARD unavailable: state="+rejection_value(state)+", failure_discard_available="+std::to_string(op.value("failure_discard_available",false))+".");}
@@ -125,7 +131,7 @@ public:
  }
  std::string review(const Json&data,const std::string&action,const std::string&token){
   if(!data.value("fresh",false))return reject("Probe save review requires fresh status.");
-  if(data.value("owner","")!="standalone")return reject("Probe save review requires standalone ownership; current="+rejection_value(data.value("owner",""))+".");
+  if(!supported_owner(data))return reject("Probe save review requires a supported maintenance owner; current="+rejection_value(data.value("owner",""))+".");
   const auto op=data.value("probe_editor",Json::object());
   const auto session=data.value("calibration_session",""),request=op.value("request","");
   const auto state=op.value("state","");
@@ -136,7 +142,7 @@ public:
   if(!op.value("save_review_required",false))return reject("No probe saved-settings review is required.");
   if(state!="save_review"&&state!="unknown"&&state!="saved")return reject("Probe saved-settings review unavailable: state="+rejection_value(state)+".");
   observe(data);
-  if(pending_&&session_==session)return reject("Previous probe save-review command is awaiting its receipt.");
+  if(pending_&&session_==session)return reject("Wait for the previous probe step to finish.");
   if(action=="REVIEW"){if(!token.empty())return reject("Probe REVIEW does not accept a confirmation token.");}
   else if(action=="ACK"||action=="RETAIN"){
    const auto r=op.value("save_review",Json::object());
@@ -146,7 +152,7 @@ public:
    if(request_!=request)return reject("Probe save review request changed.");
    if(!op.value("save_review_confirmable",false))return reject("Probe save_review_confirmable=false.");
    if(!(action=="RETAIN"?r.value("retainable",false):r.value("configuration_matches",false)))return reject(action=="RETAIN"?"Probe saved settings are not retainable.":"Probe saved configuration does not match the reviewed values.");
-   if(token.size()!=64||!hex(token.substr(0,32))||!hex(token.substr(32)))return reject("Probe save-review token is malformed.");
+   if(token.size()!=64||!hex(token.substr(0,32))||!hex(token.substr(32)))return reject("The probe result is not ready. Try again in a moment.");
    if(r.value("token","")!=token)return reject("Probe save-review token changed.");
   }else return reject("Unsupported probe review action="+rejection_value(action)+".");
   const auto seq=op.value("save_review_sequence",-1LL);if(seq<0||seq>=999999999)return reject("Probe save-review sequence outside range: current="+std::to_string(seq)+", allowed=0..999999998.");
@@ -155,9 +161,12 @@ public:
   return "_WMP_PROBE_SAVE_REVIEW SESSION="+session+" REQUEST="+request+" SEQ="+std::to_string(review_sequence_)+" ACTION="+action+(token.empty()?"":" REVIEW="+token);
  }
  std::string stop_reason(const Json&data)const{
+  if(supported_owner(data)&&mode_of(data).openace())
+   return pending_&&action_=="BEGIN"&&preparation_observed_?
+    std::string():"No probe preparation is running.";
   const auto op=data.value("probe_editor",Json::object());
   if(!data.value("fresh",false))return "Probe STOP requires fresh status.";
-  if(data.value("owner","")!="standalone")return "Probe STOP requires standalone ownership; current="+rejection_value(data.value("owner",""))+".";
+  if(!mode_of(data).standalone())return "Probe STOP requires standalone ownership; current="+rejection_value(data.value("owner",""))+".";
   if(invalidated_)return "Probe STOP context was invalidated.";
   if(!pending_)return "No probe command is pending.";
   if(action_!="BEGIN")return "Probe STOP requires pending BEGIN; action="+rejection_value(action_)+".";
@@ -171,12 +180,7 @@ public:
   return {};
  }
  Json stop_request(const Json&data)const{
-  const auto op=data.value("probe_editor",Json::object());
-  if(!current(data)||invalidated_||!pending_||action_!="BEGIN"
-    ||data.value("calibration_session","")!=session_||!matches(op)
-    ||op.value("sequence",-1LL)!=sequence_||op.value("state","")!="preparing"
-    ||!op.value("binding_valid",false)||op.value("stop_protocol",0)!=1
-    ||op.value("stop_requested",false))return Json();
+  if(!stop_reason(data).empty())return Json();
   return {{"session",session_},{"request",request_}};
  }
  void delivery_refused(){

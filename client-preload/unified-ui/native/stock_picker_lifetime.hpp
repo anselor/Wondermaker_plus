@@ -27,12 +27,7 @@ public:
  void* modal()const{return current_;}
  bool accepts(void*target)const{
   if(!stock_object_valid(current_))return false;
-  for(unsigned depth=0;target&&depth<16;++depth){
-   if(!stock_object_valid(target))return false;
-   if(target==current_)return true;
-   target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
-  }
-  return false;
+  return lv::inside(target,current_,16);
  }
 private:
  struct Binding{StockPickerLifetime*owner;void*modal;std::uint64_t generation;};

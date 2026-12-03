@@ -9,36 +9,22 @@ import configparser
 import glob
 import hashlib
 import json
-import math
 import os
 import re
 from pathlib import Path
-import stat
-import tempfile
 
 import preload_bundle as bundle
 import config_factory
+from config_publication import (  # noqa: F401  re-exported
+    FILENAME, MESH_FILE, DESTINATIONS, RollbackUnconfirmed, _atomic, publish, recover_interrupted, restore)
 
-FILENAME = 'wmp-screen-runtime.cfg'
 HEADER = '# WM+ managed screen runtime configuration (v1).\n'
 OWNERSHIP = '# WM+ generated option hashes: '
 BLOCK = ('\n# >>> WM+ screen runtime include\n[include ' + FILENAME + ']\n'
          '# <<< WM+ screen runtime include\n')
 SAVE_MARKER = b'#*# <---------------------- SAVE_CONFIG ---------------------->'
-MESH_FILE = 'wmp-plr-mesh-v1.cfg'
 MESH_HEADER = b'# WM+ transient power-loss recovery mesh v1\n'
 MESH_INCLUDE = '[include wmp-plr-mesh-v?.cfg]\n'
-DESTINATIONS = {MESH_FILE, 'printer.cfg', FILENAME, 'wm_material.cfg',
-                'macros.cfg', 'change_macros.cfg', 'offset_calibrate.cfg',
-                'fz-wipe-nozzle.cfg', 'case_light.cfg', 'change_extruder.cfg',
-                'extruder0.cfg', 'extruder1.cfg', 'extruder2.cfg', 'extruder3.cfg',
-                'hub.cfg', 'load_cell.cfg', 'test_macro.cfg', 'fluidd.cfg',
-                'timelapse.cfg', 'zru-s.cfg'}
-DESTINATIONS.update(('crowsnest.conf','moonraker.conf'))
-
-
-class RollbackUnconfirmed(RuntimeError):
-    pass
 
 
 def owned_options(section):
@@ -112,21 +98,16 @@ def plan(root, directory):
     main_text = read(main)
     if managed.exists():
         if not read(managed).startswith(HEADER):
-            raise ValueError('Refuse to replace an unowned ' + FILENAME)
+            raise ValueError(FILENAME + ' exists but was not written by WM+; rename it, then install again')
     elif managed.is_symlink():
         raise ValueError('Refuse linked ' + FILENAME)
     if main_text.count(BLOCK) > 1:
-        raise ValueError('Duplicate WM+ include block')
+        raise ValueError('printer.cfg contains the WM+ screen runtime include block twice; delete one copy, then install again')
     without = main_text.replace(BLOCK, '')
     if '# >>> WM+ screen runtime include' in without or '# <<< WM+ screen runtime include' in without:
-        raise ValueError('Edited or incomplete WM+ include block; review it before updating')
+        raise ValueError('The WM+ screen runtime include block in printer.cfg is edited or incomplete; delete both of its marker lines and the include between them, then install again')
 
     actual = bundle.read_active_config(main, read_file=read)
-    owners = sorted(set(actual.sections()) & {'openace', 'AFC'})
-    if owners:
-        raise ValueError('This screen release supports standalone WM+ only; active '
-                         + ', '.join(owners)
-                         + ' configuration is unsupported. No configuration was changed.')
 
     def underlying(path):
         text = read(path)
@@ -180,32 +161,6 @@ def plan(root, directory):
     if managed in reads:
         previous_text = reads[managed].decode('utf-8')
         provenance = generated_ownership(previous_text)
-        if provenance is None:
-            # Older releases kept a hashed publication artifact but no inline
-            # ownership map. A completed, verified artifact is package evidence.
-            for backup in sorted((path for path in directory.glob('.wmp-config-backup-*') if path.is_dir() and not path.is_symlink()), key=lambda path: path.stat().st_mtime_ns, reverse=True):
-                try:
-                    if (backup/'journal.json').is_symlink() or (backup/(FILENAME+'.after')).is_symlink():
-                        continue
-                    provenance_files.add(str((backup/'journal.json').relative_to(directory)))
-                    journal = json.loads(read(backup/'journal.json'))
-                    if journal.get('state') != 'published':
-                        continue
-                    entry = next(item for item in journal['files'] if item['file'] == FILENAME)
-                    provenance_files.add(str((backup/(FILENAME+'.after')).relative_to(directory)))
-                    artifact = read(backup/(FILENAME+'.after'))
-                    if not artifact.startswith(HEADER) or hashlib.sha256(artifact.encode('utf-8')).hexdigest() != entry['after']:
-                        continue
-                    provenance = generated_ownership(artifact)
-                    if provenance is None:
-                        known = configparser.RawConfigParser(strict=False)
-                        known.read_string(artifact)
-                        provenance = {section: {option: option_hash(value) for option, value in known.items(section)
-                                               if option in owned_options(section)}
-                                      for section in known.sections() if not section.startswith('include ')}
-                    break
-                except (OSError, ValueError, KeyError, TypeError, StopIteration, configparser.Error):
-                    continue
         provenance = provenance or {}
         previous = configparser.RawConfigParser(strict=False)
         previous.read_string(previous_text)
@@ -230,54 +185,6 @@ def plan(root, directory):
                 ownership.get(section, {}).pop(option, None)
                 warnings.append('Preserved user or unproven managed setting: ' + section + ' / ' + option)
 
-    # Replace the fixed finish drop with a target Z and minimum clearance.
-    # New explicit settings take precedence. Known package defaults migrate;
-    # other legacy distances retain their old fixed-drop/disabled semantics.
-    section, legacy = 'gcode_macro PRINT_END', 'variable_bed_drop'
-    minimum, target = 'variable_bed_drop_minimum', 'variable_bed_drop_target_z'
-    if not any(actual.has_option(section, name) for name in (minimum, target)) and actual.has_option(section, legacy):
-        try:
-            distance = float(actual.get(section, legacy))
-            if not math.isfinite(distance):
-                raise ValueError('not finite')
-        except ValueError as error:
-            raise ValueError('Cannot migrate PRINT_END variable_bed_drop; review its nonnumeric or nonfinite value') from error
-        values = ((expected.get(section, minimum), expected.get(section, target))
-                  if distance in (50.0, 150.0) else (str(max(0.0, distance)), '0.0'))
-        if not output.has_section(section):
-            output.add_section(section)
-        for name, value in zip((minimum, target), values):
-            output.set(section, name, value)
-            if value == expected.get(section, name):
-                ownership.setdefault(section, {})[name] = option_hash(value)
-            else:
-                ownership.get(section, {}).pop(name, None)
-        warnings.append('Migrated PRINT_END bed_drop to bed_drop_minimum / bed_drop_target_z; custom fixed distances remain fixed')
-    # Retire the generated legacy variable. Underlying user files stay intact.
-    if output.has_option(section, legacy):
-        output.remove_option(section, legacy)
-        ownership.get(section, {}).pop(legacy, None)
-
-    # A shared hot-path rate replaces the former per-return variable. An
-    # explicitly configured shared value wins; otherwise carry a non-default
-    # legacy return speed forward. The old 200 mm/s default upgrades to 500.
-    section, option = 'gcode_macro _WMP_XY_TRAVEL', 'variable_hot_travel_speed'
-    legacy, old_option = 'gcode_macro _WMP_TOOL_RETURN_BEGIN', 'variable_return_speed'
-    if not actual.has_option(section, option) and actual.has_option(legacy, old_option):
-        value = actual.get(legacy, old_option)
-        try:
-            if float(value) in (200., 500.):
-                value = expected.get(section, option)
-        except ValueError:
-            pass  # Preserve invalid custom values for explicit operator review.
-        if not output.has_section(section):
-            output.add_section(section)
-        output.set(section, option, value)
-        if value == expected.get(section, option):
-            ownership.setdefault(section, {})[option] = option_hash(value)
-        else:
-            ownership.get(section, {}).pop(option, None)
-
     import io
     stream = io.StringIO()
     output.write(stream)
@@ -286,7 +193,15 @@ def plan(root, directory):
                  + '# Generated behavior only; machine settings remain in their original files.\n'
                  + ''.join('# ' + warning + '\n' for warning in warnings) + '\n' + material_include + MESH_INCLUDE + '\n' + stream.getvalue()).encode()
     original_body, marker, calibration = without.encode().partition(SAVE_MARKER)
-    updated_main = original_body + BLOCK.encode() + marker + calibration
+    # Put the block before any trailing blank lines: SAVE_CONFIG writes one
+    # blank line before its marker, and uninstall leaves it in place, so
+    # appending after it would add a blank line on every install cycle.
+    kept = original_body.rstrip(b'\r\n')
+    tail = original_body[len(kept):]
+    line_end = b'\r\n' if tail.startswith(b'\r\n') else b'\n'
+    if kept and tail.startswith(line_end):
+        kept, tail = kept + line_end, tail[len(line_end):]
+    updated_main = kept + BLOCK.encode() + tail + marker + calibration
     # SAVE_CONFIG may insert blank lines after our already-final include. Keep
     # those bytes when no executable configuration follows the owned block.
     # New sections/includes after it still require moving it to the end.
@@ -421,7 +336,8 @@ def removal_plan(root, directory, material_only=False):
         canonical=bundle.config_contract_value(section,key,value)
         return ((expected.has_option(section,key)
                  and canonical==bundle.config_contract_value(section,key,expected.get(section,key)))
-                or option_hash(canonical) in legacy.get(section,{}).get(key,[])
+                or any(option_hash(form) in legacy.get(section,{}).get(key,[])
+                       for form in bundle.legacy_contract_values(section,key,value))
                 or provenance.get(section,{}).get(key)==option_hash(value))
     def transform(path, remove_helpers=False):
         text = (reads[path] if path == managed else candidate.get(path, reads[path])).decode('utf-8')
@@ -436,9 +352,13 @@ def removal_plan(root, directory, material_only=False):
             elif section and not material_only and path == managed and (expected.has_section(section) or section in legacy or section in provenance):
                 previous = config_factory.parser(chunk)
                 options = dict(previous.items(section))
-                remove = bool(owned_options(section)) and all(
-                    known_body(section,key,value)
-                    for key, value in options.items() if key in owned_options(section))
+                # Private _WMP_ macros exist only for WM+; an unproven body is an
+                # older WM+ version, never operator content. Disabling keeps it
+                # in the file as comments.
+                remove = bool(owned_options(section)) and (
+                    section.startswith(('gcode_macro _WMP_', 'delayed_gcode _wmp_', 'delayed_gcode _WMP_'))
+                    or all(known_body(section,key,value)
+                           for key, value in options.items() if key in owned_options(section)))
                 if remove and section.startswith(('gcode_macro ', 'delayed_gcode ')):
                     removable_definitions[section] = section.split(' ', 1)[1]
                 if section in kept_definitions:
@@ -489,9 +409,13 @@ def removal_plan(root, directory, material_only=False):
                     if key == 'gcode' or key.endswith('_gcode')) if stock.has_section(section) else None
                 if text == stock_text or option_hash(bundle.config_contract_value(section,'gcode',text)) in factory_variants.get(section,{}).get('gcode',[]):
                     continue
+                # A dynamic call the vendor macro already makes worked without WM+.
+                stock_lines = {line.strip() for line in (stock_text or '').splitlines()}
                 for line in commands.splitlines():
                     command = line.strip()
                     if not command or command.startswith(('#', ';', '{%', '{ action_', '{action_')):
+                        continue
+                    if command in stock_lines:
                         continue
                     first = command.split(None, 1)[0]
                     if ('{' in first or (first.upper() in ('UPDATE_DELAYED_GCODE', 'SET_GCODE_VARIABLE')
@@ -578,261 +502,6 @@ def removal_plan(root, directory, material_only=False):
             'retained_dependencies': sorted(set(dependencies))}
 
 
-def _atomic(path, data):
-    metadata = path.stat() if path.exists() else None
-    fd, temporary = tempfile.mkstemp(prefix='.wmp-config-', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode) if metadata else 0o644)
-            if metadata:
-                os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
-        os.replace(temporary, path)
-        parent = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
-
-
-def publish(directory, planned, backup=None):
-    """Publish only the reviewed two-file plan; no helper installs or restart.
-
-    Retain a backup journal on success and failure. Never roll back over a
-    concurrent edit. An ambiguous successful rename is handled by byte readback.
-    """
-    directory = Path(directory).absolute()
-    if planned.get('legacy_conflicts'):
-        raise ValueError('Unresolved legacy command dependencies: '+', '.join(planned['legacy_conflicts']))
-
-    def current(path):
-        if path.is_symlink() or os.path.commonpath((str(path.resolve()), str(directory.resolve()))) != str(directory.resolve()):
-            raise ValueError('Refuse linked configuration destination: ' + str(path))
-        return path.read_bytes() if path.exists() else None
-
-    for pattern, matches in planned['include_matches'].items():
-        if sorted(glob.glob(pattern)) != matches:
-            raise ValueError('Configuration include membership changed since review: ' + pattern)
-
-    for name, digest in planned['read_hashes'].items():
-        path = directory/name
-        if Path(name).is_absolute() or '..' in Path(name).parts:
-            raise ValueError('Unsafe configuration dependency path')
-        if str(path.resolve()) != planned['read_targets'][name]:
-            raise ValueError('Configuration include target changed since review: ' + name)
-        data = path.read_bytes() if path.exists() else None
-        if data is None or hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError('Configuration changed since review: ' + name)
-    seen=set()
-    for change in planned['changes']:
-        if change['file'] not in DESTINATIONS:
-            raise ValueError('Unexpected configuration destination')
-        if change['file'] in seen:
-            raise ValueError('Duplicate configuration destination')
-        seen.add(change['file'])
-        if current(directory/change['file']) != change['before']:
-            raise ValueError('Configuration destination changed since review: ' + change['file'])
-    if not planned['changes']:
-        return None
-    if backup is None:
-        backup = Path(tempfile.mkdtemp(prefix='.wmp-config-backup-', dir=directory))
-    else:
-        backup = Path(backup).absolute()
-        if backup.parent != directory or not backup.name.startswith('.wmp-config-backup-'):
-            raise ValueError('Unsafe configuration backup destination')
-        backup.mkdir(mode=0o700, exist_ok=False)
-    journal = {'state': 'prepared', 'files': []}
-    for change in planned['changes']:
-        if change['before'] is not None:
-            _atomic(backup/(change['file']+'.before'), change['before'])
-        # Retain the reviewed candidate too: a restarted process must not need
-        # to reconstruct an interrupted transaction from newer source files.
-        if change['after'] is not None:
-            _atomic(backup/(change['file']+'.after'), change['after'])
-        journal['files'].append({'file': change['file'], 'before': None if change['before'] is None else hashlib.sha256(change['before']).hexdigest(),
-                                 'after': None if change['after'] is None else hashlib.sha256(change['after']).hexdigest()})
-    _atomic(backup/'journal.json', json.dumps(journal, indent=2).encode())
-    attempted = []
-    try:
-        for change in planned['changes']:
-            path = directory/change['file']
-            if current(path) != change['before']:
-                raise ValueError('Configuration destination changed during publication: ' + change['file'])
-            attempted.append(change)
-            if change['after'] is None:
-                path.unlink()
-                parent=os.open(directory,os.O_RDONLY)
-                try:os.fsync(parent)
-                finally:os.close(parent)
-            else:
-                _atomic(path, change['after'])
-            if current(path) != change['after']:
-                raise ValueError('Configuration publication readback failed: ' + change['file'])
-        journal['state'] = 'published'
-        _atomic(backup/'journal.json', json.dumps(journal, indent=2).encode())
-        return backup
-    except Exception as failure:
-        errors = []
-        for change in reversed(attempted):
-            path = directory/change['file']
-            try:
-                data = current(path)
-                if data == change['before']:
-                    continue
-                if data != change['after']:
-                    raise ValueError('Concurrent edit; refusing rollback over ' + change['file'])
-                if change['before'] is None:
-                    path.unlink()
-                else:
-                    _atomic(path, change['before'])
-            except Exception as error:
-                errors.append(str(error))
-        journal.update(state='rollback-unconfirmed' if errors else 'rolled-back', error=str(failure), rollback_errors=errors)
-        try:
-            _atomic(backup/'journal.json', json.dumps(journal, indent=2).encode())
-        except Exception as journal_error:
-            if errors:
-                raise RollbackUnconfirmed('Configuration rollback and journal need inspection: ' + str(backup)) from journal_error
-            raise
-        if errors:
-            raise RollbackUnconfirmed('Configuration rollback needs inspection: ' + str(backup) + ': ' + '; '.join(errors)) from failure
-        raise
-
-
-def recover_interrupted(directory, backup):
-    """Restore an interrupted publication from its durable reviewed bytes.
-
-    Explicit caller action only; this does not admit operations or restart the
-    printer. Old journals without candidates require their original plan.
-    Successful publications must use ordinary reviewed restore, not this route.
-    """
-    directory = Path(directory).absolute()
-    backup = Path(backup).absolute()
-    if (backup.parent != directory or backup.is_symlink()
-            or not backup.name.startswith('.wmp-config-backup-')):
-        raise ValueError('Invalid configuration backup location')
-    journal_path = backup/'journal.json'
-    if journal_path.is_symlink():
-        raise ValueError('Linked configuration journal')
-    journal = json.loads(journal_path.read_text(encoding='utf-8'))
-    if journal.get('state') not in ('prepared', 'restoring', 'rollback-unconfirmed'):
-        raise ValueError('Configuration transaction is not interrupted')
-    entries = journal.get('files')
-    if not isinstance(entries, list) or not entries or len(entries) > len(DESTINATIONS):
-        raise ValueError('Invalid configuration transaction entries')
-    changes = []
-    names = set()
-    for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != {'file', 'before', 'after'}:
-            raise ValueError('Invalid configuration transaction entry')
-        name = entry['file']
-        if name not in DESTINATIONS or name in names:
-            raise ValueError('Unexpected configuration destination')
-        names.add(name)
-        change = {'file': name}
-        for stage in ('before', 'after'):
-            digest = entry[stage]
-            if digest is None:
-                change[stage] = None
-                continue
-            saved = backup/(name+'.'+stage)
-            if saved.is_symlink():
-                raise ValueError('Linked configuration transaction evidence')
-            content = saved.read_bytes()
-            if hashlib.sha256(content).hexdigest() != digest:
-                raise ValueError('Configuration transaction evidence differs: ' + name)
-            change[stage] = content
-        changes.append(change)
-    # restore preflights all current destinations before the first mutation,
-    # checks again at each write, and journals uncertain rollback outcomes.
-    restore(directory, {'changes': changes}, backup)
-    return backup
-
-
-def restore(directory, planned, backup):
-    """Undo a successful publication using its reviewed plan and backup.
-
-    This does not restart services. The caller must coordinate service recovery
-    with the other installed components before admitting printer operations.
-    """
-    directory = Path(directory).absolute()
-    if not planned['changes']:
-        return
-    backup = Path(backup).absolute()
-    if (backup.parent != directory or backup.is_symlink()
-            or not backup.name.startswith('.wmp-config-backup-')):
-        raise ValueError('Invalid configuration backup location')
-    journal_path = backup/'journal.json'
-    if journal_path.is_symlink():
-        raise ValueError('Linked configuration journal')
-    journal = json.loads(journal_path.read_text(encoding='utf-8'))
-    expected = []
-    names = set()
-    for change in planned['changes']:
-        name = change['file']
-        if name not in DESTINATIONS or name in names:
-            raise ValueError('Unexpected configuration destination')
-        names.add(name)
-        expected.append({'file': name,
-                         'before': None if change['before'] is None else hashlib.sha256(change['before']).hexdigest(),
-                         'after': None if change['after'] is None else hashlib.sha256(change['after']).hexdigest()})
-        if change['before'] is not None:
-            saved = backup/(name+'.before')
-            if saved.is_symlink() or saved.read_bytes() != change['before']:
-                raise ValueError('Configuration backup differs from reviewed plan: ' + name)
-    if (journal.get('files') != expected or journal.get('state') not in
-            ('prepared', 'published', 'restoring', 'rollback-unconfirmed', 'rolled-back')):
-        raise ValueError('Configuration journal differs from reviewed publication')
-
-    def current(name):
-        path = directory/name
-        if path.is_symlink() or path.resolve().parent != directory.resolve():
-            raise ValueError('Refuse linked configuration destination: ' + name)
-        return path.read_bytes() if path.exists() else None
-
-    # Refuse an already-visible conflict before making even a partial restore.
-    for change in planned['changes']:
-        if current(change['file']) not in (change['before'], change['after']):
-            raise RollbackUnconfirmed('Concurrent edit; refusing rollback over ' + change['file'])
-    journal['state'] = 'restoring'
-    _atomic(journal_path, json.dumps(journal, indent=2).encode())
-    try:
-        for change in reversed(planned['changes']):
-            name = change['file']
-            data = current(name)
-            if data == change['before']:
-                continue
-            if data != change['after']:
-                raise ValueError('Concurrent edit; refusing rollback over ' + name)
-            if change['before'] is None:
-                (directory/name).unlink()
-                parent = os.open(directory, os.O_RDONLY)
-                try:
-                    os.fsync(parent)
-                finally:
-                    os.close(parent)
-            else:
-                _atomic(directory/name, change['before'])
-            if current(name) != change['before']:
-                raise ValueError('Configuration restoration readback failed: ' + name)
-        for change in planned['changes']:
-            if current(change['file']) != change['before']:
-                raise ValueError('Configuration changed during restoration: ' + change['file'])
-        journal['state'] = 'rolled-back'
-        _atomic(journal_path, json.dumps(journal, indent=2).encode())
-    except Exception as failure:
-        journal.update(state='rollback-unconfirmed', error=str(failure))
-        try:
-            _atomic(journal_path, json.dumps(journal, indent=2).encode())
-        finally:
-            raise RollbackUnconfirmed('Configuration restoration needs inspection: ' + str(backup)) from failure
-
-
 def remote_script(root, directory, reviewed=None, *, action='publish', backup=None):
     """Ship source via stdin; planning uses only a disposable baseline directory."""
     root = Path(root)
@@ -841,7 +510,7 @@ def remote_script(root, directory, reviewed=None, *, action='publish', backup=No
             or (action == 'recover' and (reviewed is not None or backup is None))):
         raise ValueError('Invalid configuration transaction action')
     sources = {name: (root / 'tools' / (name + '.py')).read_text(encoding='utf-8')
-               for name in ('preload_bundle', 'config_factory', 'reconcile_screen_config')}
+               for name in ('preload_bundle', 'config_factory', 'config_publication', 'reconcile_screen_config')}
     script = '''import json, pathlib, sys, tempfile, types
 for name, source in %r.items():
     module = types.ModuleType(name)

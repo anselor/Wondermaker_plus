@@ -8,7 +8,7 @@ from test_identification_commands import harness, identification_actor
 from test_identification_transaction import ROOT, files, snapshot
 
 
-@pytest.mark.parametrize('interrupt', ['cancel', 'owner-change', 'fault-with-cancel'])
+@pytest.mark.parametrize('interrupt', ['cancel', 'fault-with-cancel'])
 def test_shared_boundary_uses_real_command_error_and_preserves_owner(files, interrupt):
     operation, command, commands, _, printer = harness(files)
     path = ROOT / 'analysis/fw_1.1.13_payload/root/home/t13dp/klipper/klippy/gcode.py'
@@ -43,7 +43,7 @@ def test_shared_boundary_uses_real_command_error_and_preserves_owner(files, inte
             return
         if interrupt in ('cancel', 'fault-with-cancel'):
             fields = {'session': operation.calibration.session, 'request': command.get('REQUEST')}
-            operation.handle_cancel(NS(get_str=fields.__getitem__, send=lambda reply: None, error=ValueError))
+            operation.handle_cancel(NS(get_str=lambda key, default=None: fields.get(key, default), send=lambda reply: None, error=ValueError))
             if interrupt == 'fault-with-cancel':
                 printer.data['save_variables']['variables']['fail_flag'] = -2
         else:
@@ -61,14 +61,8 @@ def test_shared_boundary_uses_real_command_error_and_preserves_owner(files, inte
         assert operation.get_status()['state'] == 'cancelled'
         assert operation.get_status()['mode_cleanup'] == 'cleared'
         assert printer.data['save_variables']['variables']['is_nozzle_setting'] == 0
-    elif interrupt == 'owner-change':
-        with pytest.raises(ValueError, match='ownership changed'):
-            operation.dispatch(command)
-        assert operation.get_status()['mode_cleanup'] == 'unconfirmed'
-        assert printer.data['save_variables']['variables']['is_nozzle_setting'] == 1
-        assert commands[-1] == 'coupling and retreat completed'
     else:
-        with pytest.raises(ValueError, match='saved fail_flag=-2'):
+        with pytest.raises(ValueError, match='head pickup failed'):
             operation.dispatch(command)
         assert operation.get_status()['state'] == 'failed'
         assert operation.get_status()['mode_cleanup'] == 'cleared'

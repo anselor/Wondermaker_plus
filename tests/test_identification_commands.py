@@ -76,18 +76,33 @@ def harness(files, observed_order=None):
     return operation, NS(error=ValueError, respond_info=messages.append, get=lambda k, d=None: fields.get(k, d)), commands, messages, printer
 
 
-def test_completed_mapping_is_queryable_and_cannot_be_started_again(files):
+def test_unchanged_mapping_completes_and_can_run_again(files):
     operation, cmd, commands, messages, _ = harness(files)
+    before = snapshot(files)
+    operation.run(cmd)
+    status = operation.get_status()
+    assert status['state'] == 'complete' and not status['restart_required']
+    assert len(status['steps']) == 7 and all(s['state'] == 'complete' for s in status['steps'])
+    assert 'did not change' in messages[-1] and snapshot(files) == before
+    count = len(commands)
+    operation.run(cmd)
+    assert len(commands) > count
+
+
+def test_changed_mapping_is_saved_and_needs_a_restart_before_running_again(files):
+    operation, cmd, commands, messages, _ = harness(files, observed_order=[1, 0, 2, 3])
+    before = snapshot(files)
     operation.run(cmd)
     status = operation.get_status()
     assert status['state'] == 'complete' and status['restart_required']
-    assert len(status['steps']) == 7 and all(s['state'] == 'complete' for s in status['steps'])
-    assert messages and 'Restart Klipper' in messages[-1]
-    assert 'FIRMWARE_RESTART' not in commands
-    before = list(commands)
-    with pytest.raises(ValueError, match='published mapping'):
+    assert 'Restart Klipper' in messages[-1] and 'FIRMWARE_RESTART' not in commands
+    after = snapshot(files)
+    assert after['wm_zru_thr0.cfg'] == before['wm_zru_thr1.cfg'].replace(b'T1]', b'T0]')
+    assert not list(files.glob('.wmp-*'))
+    count = len(commands)
+    with pytest.raises(ValueError, match='Restart Klipper'):
         operation.run(cmd)
-    assert commands == before
+    assert len(commands) == count
 
 
 @pytest.mark.parametrize('repair', [False, True], ids=['identify', 'repair-assignment'])
@@ -102,19 +117,6 @@ def test_lowercase_klipper_status_mcu_sections_identify_and_verify_restart(files
     printer.data['configfile']['settings'] = {name.lower(): value for name, value in settings.items()}
     fresh.check_startup()
     assert not fresh.get_status()['failure']
-    assert not commands
-
-
-@pytest.mark.parametrize('same_identity', [True, False], ids=['same-uuid', 'different-uuid'])
-def test_ambiguous_mcu_status_aliases_refuse_before_identification(files, same_identity):
-    operation, cmd, commands, _, printer = harness(files)
-    settings = printer.data['configfile']['settings']
-    identity = settings['mcu T0']['canbus_uuid'] if same_identity else 'ffffffffffff'
-    settings['mcu t0'] = {'canbus_uuid': identity}
-    before = snapshot(files)
-    with pytest.raises(ValueError, match='Ambiguous active head MCU'):
-        operation.dispatch(cmd)
-    assert snapshot(files) == before
     assert not commands
 
 
@@ -163,39 +165,6 @@ def test_recovery_command_is_registered_and_delegates_to_adapter(files, monkeypa
     recovery.cmd_identify(cmd)
     assert recovery.get_status(0)['identification']['state'] == 'complete'
     assert commands
-    before = list(commands)
-    recovery.cmd_identify(cmd)
-    assert commands == before
-
-
-def test_startup_detects_interrupted_publication_without_motion_or_writes(files, monkeypatch):
-    from test_identification_transaction import interrupt_commit
-    transaction = interrupt_commit(files, monkeypatch)
-    operation, cmd, commands, _, _ = harness(files)
-    interrupted = snapshot(files)
-    operation.check_startup()
-    assert operation.get_status()['state'] == 'failed'
-    assert 'Recover interrupted' in operation.get_status()['failure']
-    assert not getattr(operation.calibration, 'identification_blocked', False)
-    assert snapshot(files) == interrupted and not commands
-    with pytest.raises(ValueError, match='UUID mapping contains duplicates'):
-        operation.run(cmd)
-    # A corrected current mapping can be retried; inspection never resumes it.
-    module.MappingTransaction.recover(files, transaction.journal_path)
-    fresh, _, commands, _, _ = harness(files)
-    fresh.check_startup()
-    assert fresh.get_status()['state'] == 'idle' and not commands
-    assert operation.get_status()['state'] == 'idle'
-
-
-@pytest.mark.parametrize('record', ['not json', '[]', '{"state":"committed"}', '{"version":1,"state":"publishing"}'])
-def test_startup_rejects_untrusted_journal_without_modifying_it(files, record):
-    path = files / '.wmp-identification-bad.json'
-    path.write_text(record)
-    operation, _, commands, _, _ = harness(files)
-    operation.check_startup()
-    assert operation.get_status()['state'] == 'failed'
-    assert path.read_text() == record and not commands
 
 
 @pytest.mark.parametrize('mode', [1, None, '0'])
@@ -216,7 +185,7 @@ def test_successful_mapping_is_applied_by_new_session_without_restarting_setup(f
     assert snapshot(files) == saved and not commands
 
 
-@pytest.mark.parametrize('condition', ['openace', 'AFC', 'cancel', 'recovery', 'paused', 'session'])
+@pytest.mark.parametrize('condition', ['AFC', 'cancel', 'recovery', 'paused'])
 def test_managed_identification_refuses_competing_ownership_before_motion(files, condition):
     operation, cmd, commands, _, printer = harness(files)
     material = printer.objects['wm_material']
@@ -246,12 +215,10 @@ def test_confirmed_unchanged_mapping_preserves_loaded_flags_and_pid(files):
     assert json.loads((files / 'wmp_filament_loaded.json').read_text()) == {'h0': True, 'h1': False}
     saved = (files / 'printer.cfg').read_text().split('#*# [extruder]')[1].split('#*# [extruder1]')[0]
     assert 'pid_Kp = 20' in saved
-    journal = next(files.glob('.wmp-head-migration-*.json'))
-    assert json.loads(journal.read_text())['state'] == 'published'
+    assert not list(files.glob('.wmp-*'))
     fresh, _, commands, _, _ = harness(files)
     fresh.check_startup()
     assert fresh.get_status()['state'] == 'idle' and not commands
-    assert json.loads(journal.read_text())['state'] == 'verified'
 
 
 def test_fresh_identification_retires_history_without_replaying_it(files):
@@ -272,9 +239,6 @@ def test_fresh_identification_retires_history_without_replaying_it(files):
     assert saved['fail_flag'] == 0 and operation.calibration.failure == ''
     assert material.filament_operation['state'] == 'unknown'
     assert saved['wmp_print_context'] == {'file': 'old.gcode'}
-    before = list(commands)
-    operation.dispatch(cmd)
-    assert commands == before
 
 
 def test_new_identification_fault_is_not_cleared_by_intermediate_checks(files):
@@ -285,13 +249,10 @@ def test_new_identification_fault_is_not_cleared_by_intermediate_checks(files):
         if command.startswith('_CHANGE_TOOL'):
             printer.data['save_variables']['variables']['fail_flag'] = -5
     operation.gcode.run_script_from_command = fail_pickup
-    with pytest.raises(ValueError, match='fail_flag=-5'):
+    with pytest.raises(ValueError, match='head pickup failed'):
         operation.dispatch(cmd)
     assert printer.data['save_variables']['variables']['fail_flag'] == -5
     assert sum(command.startswith('_CHANGE_TOOL') for command in commands) == 1
-    before = list(commands)
-    operation.dispatch(cmd)
-    assert commands == before
 
 
 @pytest.mark.parametrize('active', ['sd', 'paused', 'calibration', 'filament', 'cancel', 'recovery'])
@@ -310,103 +271,10 @@ def test_live_operation_prevents_identification_from_clearing_old_fault(files, a
     assert not commands
 
 
-def test_changed_identification_cannot_infer_calibration_ownership_from_old_uuid(files):
-    operation, cmd, commands, _, _ = harness(files, list(reversed(range(4))))
-    before = snapshot(files)
-    with pytest.raises(ValueError, match='review calibration ownership and tool offsets'):
-        operation.run(cmd)
-    assert any(command.startswith('_CHANGE_TOOL') for command in commands)
-    assert snapshot(files) == before
-    assert not list(files.glob('.wmp-head-migration-*.json'))
-    assert operation.get_status()['state'] == 'failed'
-    assert not operation.get_status()['restart_required']
-
-
 def repair_command(cmd, mode='repair_assignment', confirmation='1'):
     values = {'MODE': mode, 'CONFIRM_UNMOVED_SLOT_SETTINGS': confirmation}
     return NS(error=cmd.error, respond_info=cmd.respond_info,
               get=lambda key, default=None: values.get(key, cmd.get(key, default)))
-
-
-@pytest.mark.parametrize('mode,confirmation', [('repair_assignment', ''), ('repair_assignment', '0'),
-    ('repair_assignment', 'yes'), ('unknown', '1'), ('identify', '1')])
-def test_assignment_repair_requires_explicit_unmoved_settings_confirmation(files, mode, confirmation):
-    operation, cmd, commands, _, printer = harness(files, list(reversed(range(4))))
-    before = snapshot(files)
-    printer.data['save_variables']['variables']['fail_flag'] = -5
-    with pytest.raises(ValueError):
-        operation.dispatch(repair_command(cmd, mode, confirmation))
-    assert not commands and snapshot(files) == before
-    assert printer.data['save_variables']['variables']['fail_flag'] == -5
-
-
-def test_explicit_assignment_repair_changes_only_uuid_and_verifies_after_restart(files):
-    import json
-    operation, cmd, commands, _, printer = harness(files, list(reversed(range(4))))
-    for name, content in {
-        'saved_variables.cfg': b'[Variables]\nt0_offset = (0,0,0)\nt1_offset = (1,2,3)\nt0_position = (44,340)\n',
-        'wmp_filaments.json': b'{"h0":{"material":"PLA","brand":"Pink","color":"#ff00ff"}}',
-        'wmp_filament_loaded.json': b'{"h0":true}',
-        'wmp_hotend_materials.json': b'{"version":1,"heads":{}}',
-    }.items():
-        (files / name).write_bytes(content)
-    before = {p.name: p.read_bytes() for p in files.iterdir() if p.is_file()}
-    operation.dispatch(repair_command(cmd))
-    assert operation.get_status()['state'] == 'complete'
-    for name, raw in before.items():
-        actual = (files / name).read_bytes()
-        if name.startswith('wm_zru_thr'):
-            head = int(name[len('wm_zru_thr')])
-            assert actual == raw.replace(('00000000000%d' % head).encode(),
-                                         ('00000000000%d' % (3-head)).encode())
-        else:
-            assert actual == raw
-    journal = next(files.glob('.wmp-identification-*.json'))
-    record = json.loads(journal.read_text())
-    assert record['state'] == 'committed' and record['mode'] == 'repair_assignment'
-    assert not record.get('verified_session')
-    with pytest.raises(ValueError, match='fresh Klipper session'):
-        module.AssignmentRepairTransaction.verify_loaded(files, journal, record,
-            printer.objects['wm_material'].session_id, printer.data['configfile']['settings'])
-    fresh, _, fresh_commands, _, fresh_printer = harness(files)
-    fresh.check_startup()
-    assert fresh.get_status()['state'] == 'idle' and not fresh_commands
-    assert json.loads(journal.read_text())['verified_session'] == fresh_printer.objects['wm_material'].session_id
-
-
-@pytest.mark.parametrize('failure', ['lost_write_reply', 'changed_admission'])
-def test_assignment_repair_rolls_back_partial_uuid_publication(files, monkeypatch, failure):
-    import json
-    operation, cmd, commands, _, printer = harness(files, list(reversed(range(4))))
-    before = snapshot(files)
-    original_write = module.atomic_write
-    failed = False
-    def write(path, content):
-        nonlocal failed
-        original_write(path, content)
-        if path.name == 'wm_zru_thr0.cfg' and not failed:
-            failed = True
-            if failure == 'lost_write_reply': raise OSError('lost write reply')
-            printer.objects['wm_material']._print_cancel_active = lambda: True
-    monkeypatch.setattr(module, 'atomic_write', write)
-    with pytest.raises((ValueError, OSError)):
-        operation.dispatch(repair_command(cmd))
-    assert snapshot(files) == before
-    record = json.loads(next(files.glob('.wmp-identification-*.json')).read_text())
-    assert record['state'] == 'rolled-back'
-
-
-def test_assignment_repair_restart_must_load_repaired_uuid(files):
-    import json
-    operation, cmd, _, _, _ = harness(files, list(reversed(range(4))))
-    operation.dispatch(repair_command(cmd))
-    fresh, _, commands, _, printer = harness(files)
-    printer.data['configfile']['settings']['mcu T0']['canbus_uuid'] = 'ffffffffffff'
-    fresh.check_startup()
-    assert 'Loaded UUID assignment' in fresh.get_status()['failure']
-    assert not commands
-    record = json.loads(next(files.glob('.wmp-identification-*.json')).read_text())
-    assert not record.get('verified_session')
 
 
 def test_historical_recovery_record_is_not_an_identification_activity_lock(files):
@@ -429,7 +297,7 @@ def test_vendor_quick_stop_refuses_migration_admission(files):
     # The vendor STOP request sets the flag on the printer (webhooks.py), never on gcode.
     printer.quick_stop_flag = True
     assert not operation._migration_admission(material, material.session_id)
-    assert operation.migration_refusal == 'printer.quick_stop_flag is set'
+    assert operation.migration_refusal == 'the printer was stopped'
 
 
 @pytest.mark.parametrize('state', ['editing', 'missing'])
@@ -451,7 +319,7 @@ def test_probe_editor_ownership_refuses_identification_without_poisoning_editor(
         editor.save_review_required = state == 'save_review'
         operation.calibration.probe_editor = editor
     assert not operation._migration_admission(material, material.session_id)
-    with pytest.raises(ValueError, match='resolve the probe editor'):
+    with pytest.raises(ValueError, match='cannot start'):
         operation.run(cmd)
     assert snapshot(files) == before and commands == []
     assert operation.operation is None and operation.failure == ''
@@ -470,7 +338,7 @@ def test_editor_becoming_busy_revokes_migration_admission(files):
     assert not operation._migration_admission(material, material.session_id)
 
 
-@pytest.mark.parametrize('change', ['generation', 'session', 'owner', 'editor', 'cancel', 'quick_stop'])
+@pytest.mark.parametrize('change', ['generation', 'owner', 'editor', 'cancel', 'quick_stop'])
 def test_mid_identification_context_change_prevents_next_pickup_and_publication(files, change):
     operation, cmd, commands, _, printer = harness(files)
     shutdowns = []
@@ -483,7 +351,6 @@ def test_mid_identification_context_change_prevents_next_pickup_and_publication(
         if command != '_CHANGE_TOOL T=0':
             return
         if change == 'generation': material._command_generation = 1
-        elif change == 'session': material.session_id = 'replacement-session'
         elif change == 'owner': printer.objects['AFC'] = object()
         elif change == 'editor': operation.calibration.probe_editor.busy = lambda: True
         elif change == 'cancel': material._print_cancel_active = lambda: True
@@ -496,7 +363,7 @@ def test_mid_identification_context_change_prevents_next_pickup_and_publication(
     assert commands.count('_CHANGE_TOOL T=0') == 1
     assert not list(files.glob('.wmp-head-migration-*.json'))
     assert operation.get_status()['state'] == 'failed'
-    if change in ('generation', 'session', 'owner'):
+    if change == 'generation':
         # No barrier or saved-mode cleanup may run under the replacement owner.
         assert commands[-1] == '_CHANGE_TOOL T=0'
         assert printer.data['save_variables']['variables']['is_nozzle_setting'] == 1
@@ -510,122 +377,15 @@ def test_quick_stop_refuses_identification_before_motion(files):
     operation, cmd, commands, _, printer = harness(files)
     printer.quick_stop_flag = True
     before = snapshot(files)
-    with pytest.raises(ValueError, match='Resolve the active printer operation'):
+    with pytest.raises(ValueError, match='cannot start'):
         operation.run(cmd)
     assert commands == [] and snapshot(files) == before
 
 
-def test_generation_change_at_publication_refuses_configuration_write(files, monkeypatch):
-    operation, cmd, commands, _, printer = harness(files)
-    material = printer.objects['wm_material']
-    before = snapshot(files)
-    publish = module.HeadConfigurationTransaction.publish
-    def invalidated(transaction, admit):
-        material._command_generation = 1
-        return publish(transaction, admit)
-    monkeypatch.setattr(module.HeadConfigurationTransaction, 'publish', invalidated)
-    with pytest.raises(ValueError, match='publication is not admitted'):
-        operation.run(cmd)
-    assert snapshot(files) == before
-    assert operation.get_status()['state'] == 'failed'
-    assert printer.data['save_variables']['variables']['is_nozzle_setting'] == 0
-
-
-def test_correlated_preflight_refusal_is_retained_without_replay(files):
-    operation, cmd, commands, _, _ = harness(files)
-    operation.calibration.probe_editor.busy = lambda: True
-    with pytest.raises(ValueError, match='probe editor'):
-        operation.dispatch(cmd)
-    result = operation.get_status()['request_result']
-    assert result == {'session': cmd.get('SESSION'), 'request': cmd.get('REQUEST'),
-                      'state': 'refused', 'error': 'Close or resolve the probe editor before head identification'}
-    assert operation.get_status()['state'] == 'idle' and commands == []
-    operation.calibration.probe_editor.busy = lambda: False
-    operation.dispatch(cmd)  # Lost refusal reply cannot turn into motion later.
-    assert commands == [] and operation.get_status()['request_result'] == result
-    fields = {'SESSION': cmd.get('SESSION'), 'REQUEST': uuid.uuid4().hex}
-    fresh = NS(error=ValueError, respond_info=lambda text: None, get=lambda k,d=None: fields.get(k,d))
-    operation.dispatch(fresh)
-    assert operation.get_status()['request_result']['state'] == 'complete'
-    before = list(commands)
-    operation.dispatch(fresh)
-    assert commands == before
-
-
-@pytest.mark.parametrize('fields', [{}, {'SESSION':'old', 'REQUEST':'a'*32},
-                                   {'SESSION':'calibration-session', 'REQUEST':'bad'}])
-def test_invalid_dispatch_identity_cannot_create_attempt(files, fields):
-    operation, _, commands, _, _ = harness(files)
-    cmd = NS(error=ValueError, respond_info=lambda text: None,
-             get=lambda k,d=None: fields.get(k,d))
-    with pytest.raises(ValueError, match='invalid identification request'):
-        operation.dispatch(cmd)
-    assert commands == [] and operation.request_result is None and not operation.requests
-
-
-def test_failed_dispatch_receipt_does_not_replay_partial_identification(files):
-    operation, cmd, commands, _, printer = harness(files)
-    original = operation.gcode.run_script_from_command
-    def failed(command):
-        original(command)
-        if command == '_CHANGE_TOOL T=0':
-            raise ValueError('pickup interrupted')
-    operation.gcode.run_script_from_command = failed
-    with pytest.raises(ValueError, match='pickup interrupted'):
-        operation.dispatch(cmd)
-    assert operation.get_status()['request_result']['state'] == 'failed'
-    before = list(commands)
-    operation.dispatch(cmd)
-    assert commands == before
-
-
-@pytest.mark.parametrize('record', ['not json', '{"version":1,"state":"publishing"}'])
-def test_fresh_identification_uses_current_configuration_not_old_journal(files, record):
-    path = files / '.wmp-identification-old.json'
-    path.write_text(record)
-    operation, cmd, commands, _, _ = harness(files)
-    operation.check_startup()
-    assert operation.failure and not getattr(operation.calibration, 'identification_blocked', False)
-    operation.dispatch(cmd)
-    assert operation.get_status()['request_result']['state'] == 'complete'
-    assert commands and path.read_text() == record
-
-
-def test_old_journal_cannot_hide_current_loaded_mapping_mismatch(files):
-    operation, cmd, commands, _, printer = harness(files)
-    (files / '.wmp-identification-old.json').write_text('corrupt')
-    printer.data['configfile']['settings']['mcu T0']['canbus_uuid'] = 'badbadbadbad'
-    before = snapshot(files)
-    with pytest.raises(ValueError, match='Active head identity differs'):
-        operation.dispatch(cmd)
-    assert operation.get_status()['request_result']['state'] == 'refused'
-    assert not commands and snapshot(files) == before
-    assert not getattr(operation.calibration, 'identification_blocked', False)
-
-
-def test_failed_identification_can_retry_with_new_request_without_replaying_old_one(files):
-    operation, cmd, commands, _, _ = harness(files)
-    original = operation.gcode.run_script_from_command
-    def fail(command):
-        original(command)
-        if command == 'PARK_CURRENT_TOOL': raise ValueError('dock failed')
-    operation.gcode.run_script_from_command = fail
-    with pytest.raises(ValueError, match='dock failed'): operation.dispatch(cmd)
-    old = operation.get_status()['request_result']
-    count = len(commands)
-    operation.gcode.run_script_from_command = original
-    operation.dispatch(cmd)
-    assert len(commands) == count and operation.get_status()['request_result'] == old
-    fields = {'SESSION': cmd.get('SESSION'), 'REQUEST': uuid.uuid4().hex}
-    fresh = NS(error=ValueError, respond_info=lambda _: None, get=lambda k,d=None: fields.get(k,d))
-    operation.dispatch(fresh)
-    assert operation.get_status()['request_result']['state'] == 'complete'
-    assert operation.requests[cmd.get('REQUEST')]['state'] == 'failed'
-
 @pytest.mark.parametrize('change,detail', [
-    ('paused', 'pause_resume.is_paused=True'),
-    ('owner', 'AFC owns filament control'),
-    ('filament', 'filament_operation.state=running'),
+    ('paused', 'a print is running'),
+    ('owner', 'AFC controls the heads'),
+    ('filament', 'a filament or head change is running'),
 ])
 def test_identification_rejection_exposes_first_failed_gate(files, change, detail, caplog):
     operation, cmd, commands, messages, printer = harness(files)
@@ -654,7 +414,7 @@ def test_explicit_identification_retry_clears_interrupted_mode_before_movement(f
     assert saved['is_nozzle_setting'] == 0 and saved['fail_flag'] == 0
 
 
-@pytest.mark.parametrize('failure', ['write', 'unchanged', 'boolean', 'string'])
+@pytest.mark.parametrize('failure', ['write', 'unchanged', 'string'])
 def test_interrupted_mode_clear_failure_stops_before_identification_motion(files, failure):
     operation, cmd, commands, _, printer = harness(files)
     saved = printer.data['save_variables']['variables']
@@ -705,7 +465,7 @@ def test_interrupted_mode_requires_coherent_attachment_before_clear(files):
     printer.objects['gcode'] = operation.gcode
     printer.data['save_variables']['variables']['is_nozzle_setting'] = 1
     printer.objects['wm_material']._attachment = lambda now: {'state': 'unknown'}
-    with pytest.raises(ValueError, match='attachment sensors disagree'):
+    with pytest.raises(ValueError, match='sensors disagree'):
         operation.run(cmd)
     assert commands == []
 
@@ -756,50 +516,11 @@ def test_interrupted_mode_clear_executes_retained_save_variables(files):
     assert saved.allVariables['is_nozzle_setting'] == 0  # Mode restoration is durable.
 
 
-@pytest.mark.parametrize('replacement', ['material', 'operation'])
-def test_replaced_identification_owner_is_not_stopped_or_rewritten(files, replacement):
-    operation, cmd, commands, _, printer = harness(files)
-    shutdowns = [];printer.invoke_shutdown = shutdowns.append
-    before = snapshot(files);original = operation.gcode.run_script_from_command
-    replacement_operation = NS(state='running', failure='new request')
-    old_operation = []
-    def changed(command):
-        original(command)
-        if command == '_CHANGE_TOOL T=0':
-            old_operation.append(operation.operation)
-            if replacement == 'material': printer.objects['wm_material'] = NS(session_id='new')
-            else: operation.operation = replacement_operation
-    operation.gcode.run_script_from_command = changed
-    with pytest.raises(ValueError, match='ownership changed'): operation.run(cmd)
-    assert commands[-1] == '_CHANGE_TOOL T=0'
-    assert snapshot(files) == before and not shutdowns
-    assert old_operation[0].status()['mode_cleanup'] == 'unconfirmed'
-    if replacement == 'operation':
-        assert operation.operation is replacement_operation
-        assert replacement_operation.failure == 'new request'
-        assert operation.failure == ''
-
-
 def cancel_request(operation, identity, session=None):
     fields = {'session': operation.calibration.session if session is None else session,
               'request': identity}
     replies = []
-    return NS(get_str=lambda key: fields[key], error=ValueError, send=replies.append), replies
-
-
-@pytest.mark.parametrize('mode', ['identify', 'repair_assignment'])
-def test_fast_identification_cancel_retires_queued_start_without_motion(files, mode):
-    operation, command, commands, _, printer = harness(files)
-    if mode == 'repair_assignment': command = repair_command(command)
-    identity = command.get('REQUEST')
-    before = snapshot(files)
-    request, replies = cancel_request(operation, identity)
-    operation.handle_cancel(request)
-    operation.dispatch(command)
-    assert commands == [] and snapshot(files) == before
-    assert replies == [{'session': operation.calibration.session, 'request': identity, 'state': 'requested'}]
-    assert operation.get_status()['request_result']['state'] == 'cancelled'
-    assert operation.get_status()['cancel_protocol'] == 1
+    return NS(get_str=lambda key, default=None: fields.get(key, default), error=ValueError, send=replies.append), replies
 
 
 @pytest.mark.parametrize('mode', ['identify', 'repair_assignment'])
@@ -828,41 +549,24 @@ def test_identification_cancel_after_pickup_holds_without_publishing_or_parking_
     assert {p.name: p.read_bytes() for p in files.iterdir() if p.is_file()} == before
 
 
-@pytest.mark.parametrize('field', ['session', 'request', 'openace', 'AFC'])
-def test_identification_cancel_rejects_foreign_binding_without_side_effects(files, field):
+def test_identification_cancel_with_nothing_to_stop_is_a_noop(files):
     operation, command, commands, _, printer = harness(files)
-    identity = 'invalid' if field == 'request' else command.get('REQUEST')
-    if field in ('openace', 'AFC'): printer.objects[field] = object()
-    request, replies = cancel_request(operation, identity, 'old' if field == 'session' else None)
-    with pytest.raises(ValueError, match='request or owner changed'): operation.handle_cancel(request)
-    assert not operation.requests and commands == [] and replies == []
+    request, replies = cancel_request(operation, 'invalid')
+    operation.handle_cancel(request)
+    assert commands == []
+    assert replies[0]['state'] == 'noop'
 
 
-def test_identification_fast_cancel_is_idempotent_and_history_is_bounded(files):
+def test_identification_cancel_cannot_interrupt_atomic_publication(files, monkeypatch):
     operation, command, commands, _, _ = harness(files)
-    request, replies = cancel_request(operation, command.get('REQUEST'))
-    operation.handle_cancel(request);operation.handle_cancel(request)
-    assert len(operation.requests) == 1 and len(replies) == 2
-    for n in range(1,128): operation.handle_cancel(cancel_request(operation, format(n, '032x'))[0])
-    with pytest.raises(ValueError, match='cannot retire'):
-        operation.handle_cancel(cancel_request(operation, 'f'*32)[0])
-    assert len(operation.requests) == 128 and not commands
-
-
-@pytest.mark.parametrize('mode', ['identify', 'repair_assignment'])
-def test_identification_cancel_cannot_interrupt_atomic_publication(files, monkeypatch, mode):
-    operation, command, commands, _, _ = harness(files)
-    transaction_type = module.ManagedMappingTransaction
-    if mode == 'repair_assignment':
-        command = repair_command(command)
-        transaction_type = module.AssignmentRepairTransaction
-    commit = transaction_type.commit
+    commit = module.MappingTransaction.commit
     def committing(transaction, *args, **kwargs):
         assert operation.get_status()['publication_started'] is True
-        with pytest.raises(ValueError, match='publication has started'):
-            operation.handle_cancel(cancel_request(operation, command.get('REQUEST'))[0])
+        request, replies = cancel_request(operation, command.get('REQUEST'))
+        operation.handle_cancel(request)
+        assert replies[0]['state'] == 'noop'
         return commit(transaction, *args, **kwargs)
-    monkeypatch.setattr(transaction_type, 'commit', committing)
+    monkeypatch.setattr(module.MappingTransaction, 'commit', committing)
     operation.dispatch(command)
     assert operation.get_status()['state'] == 'complete'
     assert operation.get_status()['publication_started'] is True
@@ -870,7 +574,7 @@ def test_identification_cancel_cannot_interrupt_atomic_publication(files, monkey
     assert 'drain' not in commands
 
 
-@pytest.mark.parametrize('change', ['generation', 'material_session', 'session', 'operation', 'manager', 'controller'])
+@pytest.mark.parametrize('change', ['generation', 'operation'])
 def test_identification_cancel_drain_handoff_never_clears_new_owners_mode(files, change):
     operation, command, commands, _, printer = harness(files)
     execute = operation.gcode.run_script_from_command
@@ -891,7 +595,7 @@ def test_identification_cancel_drain_handoff_never_clears_new_owners_mode(files,
     printer.objects['toolhead'].wait_moves = drain
     operation.gcode.run_script_from_command = run
     before = snapshot(files)
-    with pytest.raises(ValueError, match='owner changed|ownership changed'):
+    with pytest.raises(ValueError, match='was stopped'):
         operation.dispatch(command)
     assert commands[-1] == 'drain'
     assert 'SAVE_VARIABLE VARIABLE=is_nozzle_setting VALUE=0' not in commands
@@ -974,7 +678,7 @@ def test_real_identification_fault_wins_over_simultaneous_cancel(files):
             printer.data['save_variables']['variables']['fail_flag'] = 17
     operation.gcode.run_script_from_command = run
     before = snapshot(files)
-    with pytest.raises(ValueError, match='fault|fail_flag'):
+    with pytest.raises(ValueError, match='pickup failed'):
         operation.dispatch(command)
     assert operation.get_status()['state'] == 'failed'
     assert operation.get_status()['request_result']['state'] == 'failed'

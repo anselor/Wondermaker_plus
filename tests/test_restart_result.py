@@ -1,5 +1,6 @@
 """Use the real restart function, not a fixture that raises in its place."""
 import pytest
+from conftest import fake_client, published_environment
 from test_deploy import deploy  # establish tools import path for isolated runs
 from components import preload
 class Context:
@@ -33,7 +34,7 @@ def published_for_removal(tmp_path, monkeypatch):
         (stage/filename).write_bytes(b'installed library')
         outputs[filename] = {'file':filename, 'sha256':pb.digest(stage/filename)}
     (stage/'outputs.json').write_text(json.dumps(outputs))
-    pb.publish_stage(stage, home/'lib', drop)
+    pb.publish_stage(stage, home/'lib', drop, client=fake_client(stage.parent))
     monkeypatch.setattr(preload, 'DEFAULTS_DROPIN', str(home/'defaults.conf'))
     return result
 

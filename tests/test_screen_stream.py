@@ -140,3 +140,48 @@ assert.equal(drawn.length,2);
     js = tmp_path / 'render.js'
     js.write_text(script)
     subprocess.run(['node', str(js), *map(str, paths)], check=True)
+
+
+def test_viewer_state_stream_shares_backlight_and_pushes_arm_changes(monkeypatch):
+    import http.client
+    import json
+    from types import SimpleNamespace
+    reads = []
+    monkeypatch.setattr(SCREEN.Touch, 'backlight', staticmethod(lambda: reads.append(1) or 12))
+    monkeypatch.setattr(SCREEN.Handler, 'armed', True)
+    monkeypatch.setattr(SCREEN.Handler, 'next_backlight_sample', 0.)
+    monkeypatch.setattr(SCREEN.Handler, 'screen', SimpleNamespace(seq=0, viewers=0, frames=0, last_change=0))
+    server = SCREEN.ThreadingHTTPServer(('127.0.0.1', 0), SCREEN.Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connections = []
+    def connection():
+        conn = http.client.HTTPConnection(*server.server_address, timeout=2)
+        connections.append(conn)
+        return conn
+    def event(response):
+        line = response.readline()
+        assert line.startswith(b'data: ') and response.readline() == b'\n'
+        return json.loads(line[6:])
+    try:
+        viewers = []
+        for _ in range(2):
+            viewer = connection()
+            viewer.request('GET', '/api/state/events')
+            response = viewer.getresponse()
+            assert response.getheader('Content-Type') == 'text/event-stream'
+            assert event(response) == {'armed': True, 'backlight': 12}
+            viewers.append(response)
+        assert len(reads) == 1
+        command = connection()
+        command.request('POST', '/api/arm', json.dumps({'armed': False}))
+        assert json.loads(command.getresponse().read())['armed'] is False
+        for viewer in viewers:
+            assert event(viewer) == {'armed': False, 'backlight': 12}
+            viewer.close()
+    finally:
+        for conn in connections:
+            conn.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()

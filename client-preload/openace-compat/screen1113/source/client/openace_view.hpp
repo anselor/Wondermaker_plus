@@ -97,6 +97,11 @@ public:
             assign(next);last_update_=now_ms;return true;
         } catch (...) { return unavailable("Invalid printer status"); }
     }
+    bool renew_delivery(std::int64_t now_ms) {
+        if (!current_.connected || !current_.data_current || now_ms<last_update_) return false;
+        last_update_=now_ms;
+        return true;
+    }
     void disconnected() { unavailable("Printer disconnected; displayed change is not current"); }
     bool click_confirm(std::uint64_t displayed_serial, std::int64_t now_ms, const Enqueue& enqueue) {
         if (displayed_serial!=current_.serial || !current_.confirm_enabled || !current_.connected

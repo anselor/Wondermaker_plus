@@ -1,0 +1,128 @@
+{
+  "attention": null,
+  "busy": null,
+  "config_revision": 3,
+  "editor_revision": 4,
+  "features": [
+    "jog",
+    "unit_remove_unmap",
+    "feed_unit",
+    "job_resuming",
+    "labels",
+    "adopt_unit",
+    "slot_position"
+  ],
+  "heads": [
+    {
+      "can": [],
+      "color": "",
+      "feed": "direct",
+      "id": "h0",
+      "material": "",
+      "name": "",
+      "sensor": true,
+      "source": null,
+      "source_label": null,
+      "state": "unknown",
+      "temp": 0,
+      "vendor": ""
+    },
+    {
+      "can": [
+        "unload"
+      ],
+      "color": "#00CCCC",
+      "feed": "unit",
+      "id": "h1",
+      "material": "PLA",
+      "name": "ELEGOO PLA Teal",
+      "sensor": true,
+      "source": "ace0:1",
+      "source_label": "A2",
+      "state": "loaded",
+      "temp": 220,
+      "vendor": "ELEGOO"
+    }
+  ],
+  "job": {
+    "active": false,
+    "paused_tool": null,
+    "resuming": null
+  },
+  "revision": 17,
+  "schema": 1,
+  "session": "268000",
+  "tools": {
+    "0": {
+      "head": "h0",
+      "source": "external:h0"
+    },
+    "1": {
+      "head": "h1",
+      "source": "ace0:0"
+    },
+    "2": {
+      "head": "h1",
+      "source": "ace0:1"
+    }
+  },
+  "units": [
+    {
+      "connected": true,
+      "dryer": true,
+      "id": "ace0",
+      "label": "A",
+      "name": "ACE 2",
+      "slots": [
+        {
+          "color": "#008060",
+          "head": "h1",
+          "index": 0,
+          "label": "A1",
+          "material": "PLA",
+          "name": "eSUN PLA Green",
+          "position": "hub",
+          "present": true,
+          "temp": 220,
+          "vendor": "eSUN"
+        },
+        {
+          "color": "#00CCCC",
+          "head": "h1",
+          "index": 1,
+          "label": "A2",
+          "material": "PLA",
+          "name": "ELEGOO PLA Teal",
+          "position": "rest",
+          "present": true,
+          "temp": 220,
+          "vendor": "ELEGOO"
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 2,
+          "label": "A3",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": false,
+          "temp": 0,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 3,
+          "label": "A4",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "vendor": ""
+        }
+      ]
+    }
+  ]
+}

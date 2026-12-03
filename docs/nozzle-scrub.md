@@ -572,8 +572,7 @@ Limits on holding the worker:
   offset stage and no fresh status has carried scrub status for this run's
   request, the run is handled as CANCEL. This covers refusals the backend
   does not publish as this run's attempt, for example a command refused
-  because another calibration command is running or because its ticket is
-  not valid.
+  because another calibration command is running.
 - A cancel that the backend has not reported as ended stops the run with a
   failure sentence after 60 s without the backend executing a calibration
   command, or after 300 s in total (see [Cancel](#cancel)). The worker is
@@ -624,18 +623,18 @@ byte and the vendor worker sends its `SAVE_CONFIG`.
 Admission of the write and of its restart:
 
 - Without an ACE or AFC, `SAVE_CONFIG` and every restart request pass the
-  restart gate of `klipper_extras/wmp_config_save.py`. While a calibration
-  command is running the gate admits only the save that
+  restart admission of `klipper_extras/wmp_config_save.py`. While a calibration
+  command is running it admits only the save that
   `CalibrationCommands.save_admitted()` reports: the ordinary save (no
   failure set) or the early save admitted for the current failed attempt.
   A `SAVE_CONFIG` or restart request from any other source is refused while
   another calibration command is running. While the admitted save itself
-  runs the gate cannot tell a second request apart from it. The gate's other conditions apply to
+  runs it cannot tell a second request apart from it. Its other conditions apply to
   the early save as to the ordinary save: no print running or paused, no
   managed print cancellation or recovery in progress, no filament or tool
   operation pending or running, no print submission pending and no profile
   import being saved.
-- With an ACE or AFC the gate is not applied, as for the ordinary save.
+- With an ACE or AFC this admission is not applied, as for the ordinary save.
 
 The same conditions decide the early save with and without an ACE.
 
@@ -654,9 +653,9 @@ Limits:
   runs. After a probing failure the park command waits up to 5 s for that
   status.
 - The early save is admitted once. When it is refused after admission (by the
-  gate's other conditions, or by a busy probe editor) or the configuration
+  admission's other conditions, or by a busy probe editor) or the configuration
   writer fails, nothing more is saved for the attempt and the save is not
-  repeated. A refusal by the gate happens before the configuration file is
+  repeated. A refusal by the admission happens before the configuration file is
   written.
 - Offsets are stored per head by the probing macros as each head is measured.
   A probing failure on a later head leaves the offsets of earlier heads
@@ -928,10 +927,10 @@ Timing limits:
 
 Earlier results:
 
-- The early save through the standalone restart gate on the printer. It is
-  covered by unit tests that run the gate with the calibration commands
+- The early save through the standalone restart admission on the printer. It is
+  covered by unit tests that run the admission with the calibration commands
   (`tests/test_calibration_early_save_gate.py`); the other managed-operation
-  conditions of the gate were not exercised with real state.
+  conditions of the admission were not exercised with real state.
 - The save on the real client. The `knife_pairing_failed` clear is verified
   in emulation only, and the wait helpers' path with `idle_timeout_state` =
   `Printing` is not covered.

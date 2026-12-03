@@ -2,23 +2,44 @@
 from pathlib import Path
 import json
 import subprocess
-import shutil
 import pytest
 ROOT = Path(__file__).resolve().parents[1]
 UI = ROOT/'client-preload/unified-ui'
 VENDOR = ROOT/'client-preload/openace-compat/screen1113/source/vendor'
 
 
-def test_browser_preview_retains_controls_on_data_sync():
-    node = shutil.which('node')
-    if not node:
-        pytest.skip('Node.js is required for the browser preview DOM model')
-    subprocess.run([node, str(ROOT/'tests/unified_ui/preview_dom.cjs'),
-                    str(UI/'preview.html')], check=True, timeout=15)
-
-
 def compile_cpp(source, destination, includes=()):
     subprocess.run(['g++', '-std=c++11', '-Wall', '-Wextra', '-Werror', '-pthread', '-I'+str(UI), '-I'+str(VENDOR), *('-I'+str(path) for path in includes), str(source), '-o', str(destination)], check=True)
+
+
+def test_helper_worker_runs_one_job_at_a_time(tmp_path):
+    executable = tmp_path/'helper-worker'
+    compile_cpp(ROOT/'tests/unified_ui/helper_worker.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
+
+
+def test_manual_command_worker_keeps_status_and_stop_available(tmp_path):
+    executable = tmp_path/'manual-command-worker'
+    compile_cpp(ROOT/'tests/unified_ui/manual_command_worker.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
+
+
+def test_unit_removal_review_preserves_unrelated_tools(tmp_path):
+    executable = tmp_path/'unit-removal'
+    compile_cpp(ROOT/'tests/unified_ui/unit_removal.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
+
+
+def test_unit_replacement_requires_bound_identity_and_persistence(tmp_path):
+    executable = tmp_path/'unit-replacement'
+    compile_cpp(ROOT/'tests/unified_ui/unit_replacement.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
+
+
+def test_unit_mapping_preserves_tools_and_aliases(tmp_path):
+    executable = tmp_path/'tool-map-edit'
+    compile_cpp(ROOT/'tests/unified_ui/tool_map_edit.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
 
 
 def test_setup_completion_durability(tmp_path):
@@ -60,99 +81,10 @@ def test_usb_copy_worker_does_not_block_ui_or_reuse_origin(tmp_path):
     subprocess.run([str(executable)], check=True, timeout=15)
 
 
-@pytest.fixture(scope='module')
-def host(tmp_path_factory):
-    executable=tmp_path_factory.mktemp('unified-ui')/'host'
-    compile_cpp(UI/'host.cpp', executable)
-    return executable
-
-
-def run_flow(host, events, fixture=None):
-    requests=[{'snapshot':fixture or json.loads((UI/'fixture.json').read_text())}]
-    requests += [{'event':e} for e in events]
-    result=subprocess.run([str(host)], input=''.join(json.dumps(r)+'\n' for r in requests), text=True, capture_output=True, check=True)
-    frames=[json.loads(line) for line in result.stdout.splitlines()]
-    assert all('error' not in frame for frame in frames), frames
-    return frames
-
-
-def test_standalone_filaments_are_four_equal_external_cards(host):
-    fixture=json.loads((UI/'fixture.json').read_text())
-    fixture['owner']='standalone'
-    # Keep stale ACE records to ensure presentation is gated by ownership, not
-    # merely by whether a cached unit/discovery array happens to be empty.
-    frames=run_flow(host,['nav:filaments','edit:external:h2','back','nav:tools'],fixture)
-    view=frames[1]
-    widgets={w['id']:w for w in view['widgets']}
-    assert widgets['title']['text']=='Filaments'
-    assert 'nav:adopt' not in widgets
-    assert not any(key.startswith(('head:', 'unit:', 'edit:ace-')) for key in widgets)
-    cards=[widgets[f'edit:external:h{i}'] for i in range(4)]
-    assert [w['x'] for w in cards]==[100,269,438,607]
-    assert all(w['y']==166 and w['h']==236 and not w['faded'] and w['enabled'] for w in cards)
-    assert frames[2]['page']=='identity'
-    assert frames[3]['page']=='filaments'
-    assert next(w for w in frames[4]['widgets'] if w['id']=='nav:filaments' and w['y']==431)['text']=='Filaments'
-
-
-@pytest.mark.parametrize('events,page,modal', [
-    (['home-head:h1'],'tools',''),
-    (['nav:filaments','unit:ace-1','assign:ace-1:0'],'unit','assign'),
-    (['nav:filaments','unit:ace-1','unit-name'],'unit','keyboard'),
-    (['nav:filaments','edit:ace-1:0'],'identity',''),
-    (['nav:filaments','nav:adopt','adopt:usb-new-3'],'adopt','adopt'),
-    (['nav:filaments','unit:ace-1','remove'],'unit','remove'),
-    (['nav:filaments','nav:import','import-usb'],'import','import-file'),
-    (['nav:tools','head:h1','load'],'tools','load-source'),
-    (['nav:tools','head:h1','load','load-source:external:h1'],'tools','external-load'),
-    (['nav:tools','unload'],'tools','procedure'),
-    (['nav:tools','temperature'],'tools','keypad'),
-    (['nav:files','file:demo-file','map:0'],'preview','sources'),
-    (['nav:files','file:demo-file','thumbnail'],'preview','thumbnail'),
-    (['nav:filaments','settings:XYZ'],'retained',''),
-])
-def test_all_screen_entry_paths(host,events,page,modal):
-    frame=run_flow(host,events)[-1]
-    assert (frame['page'],frame['modal'])==(page,modal)
-    for w in frame['widgets']:
-        assert 0 <= w['x'] < w['x']+w['w'] <= 800
-        assert 0 <= w['y'] < w['y']+w['h']
-        if not w.get('parent'): assert w['y']+w['h'] <= 480
-
-
-def test_disabled_actions_cannot_be_dispatched(host):
-    frames=run_flow(host,['nav:tools','extrude','retract','off'])
-    for frame in frames[1:]:
-        assert frame['page']=='tools' and frame['modal']==''
-        assert not any(w['busy'] for w in frame['widgets'])
-
-
-def test_paused_recovery_origin_and_stub(host):
-    fixture=json.loads((UI/'fixture.json').read_text());fixture['job']['state']='paused'
-    frame=run_flow(host,['nav:job','recovery','prepare'],fixture)[-1]
-    assert frame['page']=='recovery'
-    assert next(w for w in frame['widgets'] if w['id']=='prepare')['enabled'] is False
-
-
-def test_modal_prevents_background_navigation(host):
-    frame=run_flow(host,['nav:filaments','unit:ace-1','quick-all','nav:home','nav:files'])[-1]
-    assert (frame['page'],frame['modal'])==('unit','discard')
-
-
 def test_openace_typed_adapter(tmp_path):
     executable=tmp_path/'backend'
     compile_cpp(ROOT/'tests/unified_ui/backend.cpp', executable)
     subprocess.run([str(executable), str(ROOT/'client-preload/openace-compat/screen1113/fixtures/management_structured1080.json')], check=True)
-
-
-def test_ace_list_is_native_scroll_container_not_pagination(host):
-    frame=run_flow(host,['nav:filaments'])[-1]
-    widgets=frame['widgets']
-    assert next(w for w in widgets if w['id']=='source-scroll')['kind']=='scroll'
-    assert not any(w['id'] in ('scroll-next','scroll-prev') for w in widgets)
-    for unit in ('ace-1','ace-2'):
-        assert next(w for w in widgets if w['id']=='unit:'+unit)['parent']=='source-scroll'
-        assert next(w for w in widgets if w['id']=='edit:'+unit+':3')['parent']=='source-scroll'
 
 
 def test_native_runtime_compiles(tmp_path):
@@ -176,7 +108,9 @@ def test_profile_matches_stock_binary_when_available():
 def test_real_status_projection(tmp_path):
     executable=tmp_path/'projection'
     compile_cpp(ROOT/'tests/unified_ui/projection.cpp', executable)
-    subprocess.run([str(executable), str(ROOT/'client-preload/openace-compat/screen1113/fixtures/management_structured1080.json')], check=True)
+    subprocess.run([str(executable), str(ROOT/'client-preload/openace-compat/screen1113/fixtures/management_structured1080.json'),
+                    str(ROOT/'tests/fixtures/openace/openace_ui.slot_at_hub.json'),
+                    str(ROOT/'tests/fixtures/openace/openace_ui.unload_stuck.json')], check=True)
 
 
 @pytest.fixture(scope='module')
@@ -221,6 +155,12 @@ def test_native_thumbnail_bounds_and_cache(tmp_path):
     subprocess.run([str(executable), str(root)], check=True)
 
 
+def test_running_now_registry_and_sources(tmp_path):
+    executable = tmp_path / 'running-now'
+    compile_cpp(ROOT / 'tests/unified_ui/running_now.cpp', executable)
+    subprocess.run([str(executable)], check=True)
+
+
 def test_native_filament_procedure_review(tmp_path):
     executable = tmp_path / 'filament-procedure-review'
     compile_cpp(ROOT / 'tests/unified_ui/filament_procedure_review.cpp', executable)
@@ -252,7 +192,7 @@ def test_real_loopback_transport_allows_only_explicit_cancel_route(tmp_path):
                 self.send_header('Content-Length', '0')
                 self.end_headers()
                 return
-            time.sleep(1.15 if self.path.endswith('?webhooks') else 2.1)
+            time.sleep(1.15 if self.path.startswith('/printer/objects/query?') else 2.1)
             payload = b'{"result":"ok"}'
             try:
                 self.send_response(200)
@@ -281,7 +221,7 @@ def test_real_loopback_transport_allows_only_explicit_cancel_route(tmp_path):
                 elif script == 'BAD_ERROR':
                     reply = {'jsonrpc': '2.0', 'id': 1, 'error': 'bad'}
             elif self.path == '/printer/wmp/bed_clearance/stop':
-                status, reply = 200, {'result': {**data, 'state': 'stopping'}}
+                status, reply = 200, {'result': {'state': 'stopping'}}
             elif data:
                 status, reply = 200, {'result': {**data, 'state': 'requested'}}
             else:
@@ -303,6 +243,12 @@ def test_real_loopback_transport_allows_only_explicit_cancel_route(tmp_path):
     assert received.count(identity_call) == 1
     received.remove(identity_call)
     assert received == [
+        (route, {'id': 'running-1', 'session': 'session-1', 'head': 'h2'})
+        for route in ('/printer/wmp/extruder/refresh', '/printer/wmp/extruder/cancel', '/printer/wmp/toolhead/cancel', '/printer/wmp/dryer/start', '/printer/wmp/dryer/stop')
+    ] + [
+        ('/printer/wmp/filament_service/' + endpoint, {'id': 'running-1', 'session': 'session-1', 'head': 'h2'})
+        for endpoint in ('review', 'submit', 'refresh', 'cancel', 'continue')
+    ] + [
         ('/printer/wmp/recovery/review', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/recovery/resolve_review', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/recovery/retire_review', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
@@ -311,7 +257,7 @@ def test_real_loopback_transport_allows_only_explicit_cancel_route(tmp_path):
         ('/printer/wmp/print/cancel_review', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/print/cancel', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/print/cancel_resolve_review', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
-        ('/printer/wmp/bed_clearance/stop', {'ticket': 'b' * 32, 'sequence': 1}),
+        ('/printer/wmp/bed_clearance/stop', {}),
         ('/printer/wmp/filament/cancel', {'id': 'running-1', 'session': 'session-1', 'head': 'h2'}),
         ('/printer/wmp/toolhead/cancel', {'id': 'running-1', 'session': 'session-1', 'head': 'h2', 'action': 'take'}),
         ('/printer/wmp/filament/cancel', {}),
@@ -319,7 +265,14 @@ def test_real_loopback_transport_allows_only_explicit_cancel_route(tmp_path):
         ('/printer/wmp/probe_editor/stop', {}),
     ] + [('/server/jsonrpc', {'jsonrpc': '2.0', 'method': 'printer.gcode.script',
                             'params': {'script': script}, 'id': 1})
-         for script in ['M105', 'ERROR', 'WMP_RECOVERY_CONTINUE REQUEST=' + 'a' * 2200, 'WMP_RETIRE_RECOVERY REQUEST=' + 'a' * 2200, 'WRONG_ID', 'BOTH', 'BAD_ERROR', 'DROP']]
+         for script in ['M105', 'ERROR', 'WMP_RECOVERY_CONTINUE REQUEST=' + 'a' * 2200,
+                        'WMP_RETIRE_RECOVERY REQUEST=' + 'a' * 2200,
+                        'WMP_START_PRINT REQUEST=' + 'a' * 8192,
+                        'WMP_TOOL_MAP_APPLY SESSION=s ID=r REQUEST=' + 'a' * 65536,
+                        'WRONG_ID', 'BOTH', 'BAD_ERROR', 'DROP']] + [
+        ('/printer/openace/abort', {'id': 'select-42', 'reason': 'Stopped from the printer screen', 'intent': 'stop'}),
+        ('/printer/openace/abort', {'id': 'select-42', 'reason': 'Stopped from the printer screen'}),
+    ]
 
 
 def test_recovery_request_retains_native_selection_and_execution_binding(tmp_path):
@@ -340,7 +293,7 @@ def test_recovery_resolution_requires_separate_review_and_confirmation(tmp_path)
     subprocess.run([str(executable)], check=True, timeout=15)
 
 
-def test_print_cancel_worker_uses_independent_reviewed_intent_and_authoritative_receipts(tmp_path):
+def test_print_cancel_worker_sends_cancel_print_from_live_state(tmp_path):
     executable = tmp_path/'print-cancel-worker'
     compile_cpp(ROOT/'tests/unified_ui/print_cancel_worker.cpp', executable)
     subprocess.run([str(executable)], check=True, timeout=15)
@@ -527,3 +480,123 @@ def test_screen_headers_with_factory_fonts(native_lifecycle_binary):
     assert len(expected) == len(set(expected))
     assert sorted(s['scene'] for s in scenes) == sorted(expected)
     assert not failures, failures
+def test_coordinated_filament_client_selects_reviews_and_runs(tmp_path):
+    executable = tmp_path/'filament-service-client'
+    compile_cpp(ROOT/'tests/unified_ui/filament_service_client.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
+
+
+def test_dryer_worker_keeps_stop_ordered_and_does_not_replay(tmp_path):
+    executable = tmp_path/'dryer-worker'
+    compile_cpp(ROOT/'tests/unified_ui/dryer_worker.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
+
+
+def test_material_poll_configuration_binding_and_live_evidence(tmp_path):
+    executable = tmp_path/'material-poll'
+    compile_cpp(ROOT/'tests/unified_ui/material_poll.cpp', executable)
+    subprocess.run([str(executable)], check=True, timeout=15)
+
+
+def test_openace_compact_screen_reader_public_fixtures(tmp_path):
+    executable = tmp_path/'openace-screen-poll'
+    compile_cpp(ROOT/'tests/unified_ui/wmp_openace_screen_poll.cpp', executable)
+    subprocess.run([str(executable),
+                    str(ROOT/'tests/fixtures/openace/material-screen-transition-draft.json'),
+                    str(ROOT/'tests/fixtures/openace/live-screen-unit-current-draft.json'),
+                    str(ROOT/'client-preload/openace-compat/screen1113/fixtures/management_structured1080.json'),
+                    str(ROOT/'tests/fixtures/openace/live-screen-manual-current-draft.json')], check=True)
+
+
+@pytest.mark.parametrize('mode',['standalone','preview','paired','producer','candidates','replacements','modern-adoption'])
+def test_visible_runtime_subscription_request_counts(native_lifecycle_binary,mode):
+    import time
+    from test_native_status_socket import server, frame
+    capture=ROOT/'tests/fixtures/openace/paired-producer-screen-replies.json'
+    frames=json.loads(capture.read_text()) if mode=='producer' else []
+    if mode in ('candidates','replacements'):
+        capture=capture.with_name('paired-management-revision-replies.json')
+        frames=json.loads(capture.read_text())[mode]
+    # Klipper's reactor clock can differ from the screen's monotonic clock.
+    def reactor_time():
+        return time.monotonic() - 2.882
+    def handler(connection,mask):
+        now=reactor_time()
+        wm=dict(protocol=1,session_id='a'*32,owner='standalone' if mode in ('standalone','preview') else 'openace',
+                afc_metadata={'owner':'standalone' if mode in ('standalone','preview') else 'openace'},
+                state_revision=1,healthy=True,observed_ms=int(now*1000),command_generation=0,
+                metadata_revisions={'core':0,'filament':0})
+        status={'wmp_screen':wm,'webhooks':{'state':'ready'},
+                'extruder':{'temperature':30,'target':0,'can_extrude':False}}
+        if mode=='paired':
+            status['openace_live']=dict(session_id='ace',config_revision=0,tag_revision=0,management_revision=0,
+                operation=None,fault_sequence=0,recovery_pending=False,material_change_prompt=None,
+                connected={},slot_presence={})
+            status['openace_material_state']=dict(session_id='ace',legacy_session_id=100,loaded={},
+                blocked_tools={},active_tool_map={},filament_repair=[],manual_flow=None,job=None)
+        if mode=='modern-adoption':
+            ace0=dict(id='ace0',name='ACE 1',connected=True,slots=[
+                dict(index=0,head='h0',present=True,material='PLA',color='#11aa55',temp=215)])
+            ace1=dict(id='ace1',name='ACE 2',connected=True,slots=[
+                dict(index=0,head='h0',present=True,material='PLA',color='#3388ff',temp=220)])
+            status['openace_ui']=dict(schema=1,session='100',revision=1,config_revision=1,
+                editor_revision=1,busy=None,features=['feed_unit'],job={'active':False},
+                units=[ace0],heads=[],tools={},attention=None,unclaimed_candidates=0)
+        if frames:status.update(frames[0]['status'])
+        def send(**message):
+            connection.sendall(frame(json.dumps(dict(jsonrpc='2.0',**message)).encode()))
+        send(id=1,result=dict(status=status,eventtime=now))
+        for temperature in range(31,41):
+            time.sleep(.05)
+            if mode=='preview' and temperature==38:
+                send(method='notify_filelist_changed',params=[])
+            actual=35.25 if mode=='preview' and temperature==36 else temperature
+            delta={'extruder':{'temperature':actual}}
+            if mode=='paired' and temperature in (34,38):delta['openace_live']={'management_revision':1 if temperature==34 else 2}
+            if mode=='modern-adoption' and temperature==34:
+                delta['openace_ui']=dict(revision=2,editor_revision=2,unclaimed_candidates=1)
+            if mode=='modern-adoption' and temperature==38:
+                delta['openace_ui']=dict(revision=3,editor_revision=3,config_revision=2,
+                                         unclaimed_candidates=0,units=[ace0,ace1])
+            changes=(33,36,39) if mode=='replacements' else (34,38)
+            if frames and temperature in changes:delta.update(frames[1+changes.index(temperature)]['status'])
+            send(method='notify_status_update',params=[delta,reactor_time()])
+    with server(handler) as port:
+        subprocess.run([str(native_lifecycle_binary),'--subscription',str(port),mode,*([str(capture)] if frames else [])],check=True,timeout=5)
+
+
+def test_browser_preview_renders_production_pages(tmp_path):
+    """The preview draws the widget trees the production views build."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('unified_ui_preview', UI/'preview.py')
+    preview = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(preview)
+    data = preview.write(tmp_path, preview.build(tmp_path/'build'))
+    pages = {page['id']: page for page in data['pages']}
+    def shown(page_id):
+        return [text for layer in pages[page_id]['layers'] for text in preview.visible_texts(layer)]
+    def production(node, hidden=False):
+        hidden = hidden or node['hidden']
+        own = 0 if hidden or node.get('standin') else 1
+        return own+sum(production(child, hidden) for child in node['children'])
+    for scenario in ('fixture', 'openace1080'):
+        for name in ('home', 'filament', 'tools', 'xyz'):
+            page = pages[name+'-'+scenario]
+            assert page['width'] == 800 and page['height'] == 480
+            assert production(page['layers'][0]) > 0, page['id']
+        assert 'Tools' in shown('xyz-'+scenario)               # StockNavigationTabs
+        assert 'Video' not in shown('tools-'+scenario)
+        for text in ('Head 1', 'Head 4', 'Distance (mm)', 'Nozzle temperature'):
+            assert text in shown('tools-'+scenario), text         # StockToolheadView
+    assert 'Generic PETG' in shown('filament-fixture') and 'ACE 1' in shown('filament-fixture')
+    assert 'Connect an ACE unit to begin setup.' in shown('filament-openace1080')
+    assert 'ACE 1 / Slot 1' in shown('tools-fixture') and 'Unload' in shown('tools-fixture')
+    assert 'Raise bed\n25 mm' in shown('xyz-fixture-bed-raise')
+    assert 'Raise bed\n25 mm' not in shown('xyz-fixture')       # bed_raise_available absent
+    assert {'HOME Z', 'RAISE MORE'} <= set(shown('homing-fixture'))
+    home = pages['home-fixture']['layers'][0]
+    assert production(home) >= 4                                  # HomeMini indicators
+    index = (tmp_path/'index.html').read_text()
+    for page_id in pages:
+        assert 'data-page="%s"' % page_id in index
+    assert 'Generic PETG' in index and 'Distance (mm)' in index

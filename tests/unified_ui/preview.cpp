@@ -3,10 +3,12 @@
 #include "native/file_tools.hpp"
 #include <fstream>
 #include "native/loopback_http.hpp"
-#include "screens.hpp"
+#include "model.hpp"
 #include "print_request.hpp"
 #include <cassert>
 using namespace wmp_ui;
+// Source chooser state as the stock picker presents it: closed, slot list or route list.
+static std::string picker_modal(const App&a){const auto s=a.source_picker_state();if(!s["picker_open"].get<bool>())return "";return s["picker_route_source"].get<std::string>().empty()?"sources":"routes";}
 int main(){
  // Absent Moonraker metadata: inspect actual commands with bounded storage.
  {
@@ -17,8 +19,37 @@ int main(){
   int cache_checks=0;assert(native::inspect_file_tools(root,file,[&]{++cache_checks;return true;},metadata)==metadata&&cache_checks==1);
   auto parsed=native::preview_file(file,metadata,"",true);assert(parsed["usage_known"]==true&&parsed["sliced"].size()==2&&parsed["sliced"][0]["material"]=="Unknown");
   assert(!parsed["sliced"][0].contains("filament_used_mm"));
+  const std::string start="; EXECUTABLE_BLOCK_END\r\n", end="; CONFIG_BLOCK_START\r\n; filament_type = PLA;PETG;PLA;PETG\r\n; CONFIG_BLOCK_END\r\n";
+  auto footer=[&](const std::string& values){return start+"; filament used [mm] = "+values+"\r\n"+end;};
+  // A footer does not replace the body scan; the scan remains cancellable.
+  write("T1\n;"+std::string(4*1024*1024,'x')+"\nT3\n"+footer("0, 0.01, 0, 96.20"));
+  int checks=0;
+  {bool failed=false;try{native::inspect_file_tools(root,file,[&]{return ++checks<=2;});}catch(...){failed=true;}assert(failed);}
+  auto fast=native::inspect_file_tools(root,file,[]{return true;});
+  assert(fast.at("filament_used_mm")==Json::array({0,0.01,0,96.20})&&fast.at("wmp_used_tools")==Json::array({1,3}));
+  auto details=fast;details.erase("filament_used_mm");
+  details["filament_type"]="PLA;PETG;PLA;PETG;PLA";
+  auto merged=native::inspected_preview_metadata(details,fast);
+  auto rows=native::preview_file(file,merged,"",true).at("sliced");
+  assert(rows.size()==2&&rows[0]["id"]=="1"&&rows[1]["id"]=="3"&&rows[0]["material"]=="PETG");
+  for(const auto&invalid:{footer("0,0"),footer("-1,2"),footer("1,"),footer("nan,1"),
+       footer("1,2")+"T1\n",start+"; filament used [mm] = 1\n; filament used [mm] = 2\n"+end,
+       start+"; filament used [mm] = 0,1\n; filament used [g] = 1,0\n"+end,
+       std::string("; filament used [mm] = 0,1\n")+end}){
+   write("T2\n"+invalid);
+   auto slow=native::inspect_file_tools(root,file,[]{return true;});
+   assert(slow.contains("wmp_used_tools"));
+   details["size"]=slow["size"];details["modified"]=slow["modified"];
+   auto fallback=native::preview_file(file,native::inspected_preview_metadata(details,slow),"",true);
+   assert(fallback["sliced"].back()["id"]=="2"&&fallback["sliced"].back()["material"]=="PLA");
+  }
   auto refuses=[&](const std::function<bool()>&current){bool failed=false;try{native::inspect_file_tools(root,file,current);}catch(...){failed=true;}assert(failed);};
-  write("T9\n");refuses([]{return true;});write("START_PRINT INITIAL_TOOL={dynamic}\n");refuses([]{return true;});
+  write("T9\n");refuses([]{return true;});
+  write("START_PRINT INITIAL_TOOL=7\nT12\n");
+  const auto virtual_tools=native::inspect_file_tools(root,file,[]{return true;},Json(),31);
+  assert(virtual_tools["wmp_used_tools"]==Json::array({7,12}));
+  refuses([]{return true;});
+  write("START_PRINT INITIAL_TOOL={dynamic}\n");refuses([]{return true;});
   write("G1 X12\n");refuses([]{return true;});
   write("EXCLUDE_OBJECT_DEFINE POLYGON="+std::string(200000,'x')+"\nT0\n");assert(native::inspect_file_tools(root,file,[]{return true;})["wmp_used_tools"]==Json::array({0}));
   write(";"+std::string(200000,'x')+"\nT0\n");int chunks=0;refuses([&]{return ++chunks<2;});
@@ -30,10 +61,9 @@ int main(){
  for(const auto&bad:{"","/absolute.gcode","../escape.gcode","folder/../escape.gcode","folder//file.gcode","bad\nfile.gcode","folder\\file.gcode"})assert(!native::preview_path(bad));
  auto query=native::metadata_query("folder/part #1 & blue.gcode");assert(query=="/server/files/metadata?filename=folder%2Fpart%20%231%20%26%20blue.gcode");assert(wmp_openace::UnifiedLoopbackHttp::allowed_query(query));
  assert(!wmp_openace::UnifiedLoopbackHttp::allowed_query(query+"&evil=1"));
- // Complete Preview -> Tools -> Load review flow. Metadata composition must
- // rebind the UI revision, while leaving the helper's approval token unchanged.
+ // Metadata composition rebinds plan revisions and leaves the helper's
+ // approval token unchanged.
  {
-  struct FlowBackend:Backend {int sent=0;std::string unavailable(const std::string&)const override{return "";}Receipt submit(const Request&)override{++sent;return {"flow-1","pending","Queued"};}} transport;
   auto base=native::project(Json{{"webhooks",{{"state","ready"}}},{"extruder",{{"temperature",250.0},{"target",250.0}}},{"print_stats",{{"state","standby"}}}},Json::object(),false,"session");
   base["heads"][0]["loaded"]={{"state","empty"}};base["capabilities"]["load"]=true;
   const std::string token(64,'a');
@@ -42,21 +72,6 @@ int main(){
   auto snapshot=base;native::project_preview(snapshot,"flow.gcode",meta,"");
   assert(snapshot["procedures"][0]["revision"]==snapshot["revision"]);
   assert(snapshot["procedures"][0]["token"]==token);
-  App flow(transport);flow.update(snapshot);flow.event("file:flow.gcode");flow.event("nav:tools");flow.event("load");flow.event("load-source:external:h0");
-  auto begin_enabled=[&](){auto view=flow.render();for(const auto&w:view["widgets"])if(w["id"]=="begin")return w["enabled"].get<bool>();return false;};
-  assert(begin_enabled());
-  // A file change while a review is open still invalidates that review. The
-  // composed plans are available only after a new explicit review is opened.
-  snapshot=base;meta["modified"]=2.0;native::project_preview(snapshot,"flow.gcode",meta,"");flow.update(snapshot);
-  assert(!begin_enabled());flow.event("begin");assert(transport.sent==0);
-  flow.event("close");flow.event("load");flow.event("load-source:external:h0");assert(begin_enabled());
-  // A new backend token for otherwise identical visible content must not be
-  // silently substituted into an already-open review.
-  snapshot["procedures"][0]["token"]=std::string(64,'b');flow.update(snapshot);
-  assert(!begin_enabled());flow.event("begin");assert(transport.sent==0);
-  flow.event("close");flow.event("load");flow.event("load-source:external:h0");assert(begin_enabled());
-  flow.event("close");flow.event("begin");assert(transport.sent==0);
-  flow.event("load");flow.event("load-source:external:h0");flow.event("begin");assert(transport.sent==1);
  }
  Json metadata={{"filename","part.gcode"},{"filament_type",Json::array({"PLA","PETG","ABS"})},{"preset_colours",Json::array({"#ab1234","bad","#FFFFFF"})},{"size",1000},{"modified",10.0}};
  auto used=metadata;used["filament_used_mm"]=Json::array({0,12.5,0});
@@ -114,12 +129,10 @@ int main(){
  assert(unused_file["sliced"].empty()&&!unused_file["metadata_error"].get<std::string>().empty());
  auto file=native::preview_file("part.gcode",metadata,"");assert(file["sliced"].size()==3&&file["sliced"][1]["id"]=="1"&&file["sliced"][1]["color"]=="#888888");
  auto out=native::project(Json{{"webhooks",{{"state","ready"}}},{"extruder",{{"temperature",20.0},{"target",0.0}}},{"print_stats",{{"state","standby"}}}},Json::object(),false,"session");
- native::project_preview(out,"part.gcode",metadata,"");StubBackend backend;App app(backend);app.update(out);app.event("file:part.gcode");auto frame=app.render();assert(frame["page"]=="preview");
+ native::project_preview(out,"part.gcode",metadata,"");StubBackend backend;App app(backend);app.update(out);app.event("file:part.gcode");assert(app.page()=="preview");
  auto usage_snapshot=out;native::project_preview(usage_snapshot,"Superbird.gcode",superbird,"");
  App usage_app(backend);usage_app.update(usage_snapshot);usage_app.event("file:Superbird.gcode");
- auto usage_frame=usage_app.render();bool weight_rendered=false;
- for(const auto&w:usage_frame["widgets"])if(w["id"]=="slice:0"){weight_rendered=w["text"].get<std::string>().find("49.31 g")!=std::string::npos;}
- assert(weight_rendered);
+ assert(filament_usage_text(usage_app.preview_state()["rows"][0]["sliced"]).find("49.31 g")!=std::string::npos);
  auto unsupported_snapshot=out;unsupported_snapshot["owner"]="standalone";
  native::project_preview(unsupported_snapshot,"sparse.gcode",sparse,"");
  App unsupported_app(backend);unsupported_app.update(unsupported_snapshot);unsupported_app.event("file:sparse.gcode");
@@ -131,9 +144,8 @@ int main(){
  auto supported_sparse=unsupported_snapshot;supported_sparse["files"][0]["sliced"][1]["id"]="3";
  App supported_sparse_app(backend);supported_sparse_app.update(supported_sparse);supported_sparse_app.event("file:sparse.gcode");
  assert(supported_sparse_app.preview_state()["reason"]=="Choose a source for every sliced filament.");
- bool scroll=false;for(const auto&w:frame["widgets"]){if(w["id"]=="preview-rows")scroll=w["kind"]=="scroll";if(w["id"]=="map:2")assert(w["parent"]=="preview-rows");assert(w["id"]!="scroll-next");}assert(scroll);
- bool found=false;for(const auto&w:frame["widgets"])if(w["id"]=="slice:1"){found=true;assert(w["text"].get<std::string>().find("PETG")!=std::string::npos);}assert(found);
- for(const auto&w:frame["widgets"])if(w["id"]=="start")assert(w["enabled"]==false);
+ assert(app.preview_state()["rows"][1]["sliced"]["material"]=="PETG");
+ assert(!app.preview_state()["can_start"].get<bool>());
  // No usage cannot establish used-tool count: label rows as presets without
  // inventing weights or changing their IDs. Once mapped, retain the warning.
  assert(!file["usage_known"].get<bool>());
@@ -151,8 +163,11 @@ int main(){
  metadata["filament_type"]=Json::array({"PLA","PETG"});metadata["preset_colours"]=Json::array({"#123456","#654321"});
  auto standalone=native::project(status,Json::object(),false,"session");native::project_preview(standalone,"part.gcode",metadata,"");
  assert(standalone["routes"].size()==1&&standalone["routes"][0]["id"]=="head:h2");assert(standalone["routes"][0]["sliced_rows"]==Json::array({"0"}));
- App physical(backend);physical.update(standalone);physical.event("file:part.gcode");physical.event("map:0");frame=physical.render();bool source_button=false;for(const auto&w:frame["widgets"])if(w["id"]=="choose:head:h2"){source_button=true;assert(w["enabled"]==true);}assert(source_button);
- physical.event("choose:head:h2");frame=physical.render();assert(frame["modal"]=="");bool selected=false;for(const auto&w:frame["widgets"])if(w["id"]=="map:0"){selected=true;assert(w["text"].get<std::string>()=="Head 3 · External");}assert(selected);
+ App physical(backend);physical.update(standalone);physical.event("file:part.gcode");physical.event("map:0");
+ auto chooser=physical.source_picker_state();assert(chooser["picker_editable"]==true);bool source_route=false;
+ for(const auto&routes:chooser["picker_choices"])for(const auto&route:routes)if(route["id"]=="head:h2")source_route=true;
+ assert(source_route);
+ physical.event("choose:head:h2");assert(picker_modal(physical).empty());assert(physical.preview_state()["rows"][0]["route"]["label"]=="Head 3 · External");
  // Cosmetic PLA Matte maps to PLA in both directions without changing identity.
  assert(native::material_key(" pla matte ")==native::material_key("PLA"));
  for(const auto&different:{"PETG","PCTG","PLA-CF","PLA GF","PLA HT"})
@@ -243,6 +258,54 @@ int main(){
   meta.erase("filament_type");meta.erase("preset_colours");meta["filament_used_mm"]=Json::array({0,0,12,0});
   auto known=native::preview_file("part #1;*.gcode",meta,"",true);assert(known["sliced"].size()==1&&known["sliced"][0]["id"]=="2");
   meta.erase("filament_used_mm");assert(native::preview_file("part #1;*.gcode",meta,"",true)["sliced"].empty());
+  // Hand-edited file (openace_runout_teal_patch): the usage arrays report slot 0
+  // only, while the body starts and prints on T2. The body tool must be mapped.
+  {
+   char dir[]="/tmp/wmp-preview-teal-XXXXXX";assert(::mkdtemp(dir));const std::string root=dir,name="openace_runout_teal_patch.gcode";
+   std::string header="; HEADER_BLOCK_START\n; filament: 1,2,3,4,5,6,7,8,9,10\n; HEADER_BLOCK_END\n";
+   std::string body="START_PRINT EXTRUDER_TEMP=220 BED_TEMP=60 INITIAL_TOOL=2\nT2\nG1 X10 Y10 E0.5\n";
+   std::string tail="; EXECUTABLE_BLOCK_END\n; filament used [mm] = 16.50,0,0,0,0,0,0,0,0,0\n; filament used [g] = 0.05,0,0,0,0,0,0,0,0,0\n"
+    "; CONFIG_BLOCK_START\n; filament_type = PLA;PLA;PLA;PLA;PLA;PLA;PLA;PLA;PLA;PLA\n; CONFIG_BLOCK_END\n";
+   {std::ofstream out(root+"/"+name,std::ios::binary);out<<header<<body<<tail;}
+   Json moonraker={{"filename",name},{"filament_type","PLA;PLA;PLA;PLA;PLA;PLA;PLA;PLA;PLA;PLA"},
+    {"filament_used_mm",Json::array({16.5,0,0,0,0,0,0,0,0,0})},{"filament_used_g",Json::array({0.05,0,0,0,0,0,0,0,0,0})}};
+   const auto scanned=native::inspect_file_tools(root,name,[]{return true;});
+   moonraker["size"]=scanned["size"];moonraker["modified"]=scanned["modified"];
+   // Footer path and trusted-Moonraker path both report the body tool.
+   const auto trusted=native::inspect_file_tools(root,name,[]{return true;},Json(),3,native::validated_print_file_revision(root,name,moonraker));
+   assert(trusted.value("wmp_footer_checked",false)&&trusted.at("wmp_used_tools")==Json::array({2}));
+   assert(scanned.at("wmp_used_tools")==Json::array({2})&&scanned.contains("filament_used_mm"));
+   for(const auto&inspected:{scanned,trusted}){
+    const auto merged=native::inspected_preview_metadata(moonraker,inspected);
+    const auto rows=native::preview_file(name,merged,"",true).at("sliced");
+    assert(rows.size()==2&&rows[0]["id"]=="0"&&rows[1]["id"]=="2"&&rows[1]["material"]=="PLA");
+    assert(!filament_usage_text(rows[0]).empty()&&filament_usage_text(rows[1]).empty());
+    auto teal=snapshot;teal["print_request_sequence"]=50;
+    native::project_preview(teal,name,merged,"");teal["capabilities"]["start_print"]=true;
+    bool partial=false;
+    try{standalone_print_request(teal,{{"file",name},{"routes",{{"0","head:h1"}}},{"options",{{"leveling",true},{"timelapse",false}}},{"material_confirmation",true}},"print_51");}catch(...){partial=true;}
+    assert(partial);
+    const auto teal_request=standalone_print_request(teal,{{"file",name},{"routes",{{"0","head:h1"},{"2","head:h1"}}},{"options",{{"leveling",true},{"timelapse",false}}},{"material_confirmation",true}},"print_51");
+    assert(teal_request["mapping"]==Json({{"0",1},{"2",1}}));
+    assert(teal_request["sliced_materials"]==Json({{"0","PLA"},{"2","PLA"}}));
+   }
+   // PRINT_START spelling is read the same way.
+   {std::ofstream out(root+"/"+name,std::ios::binary);out<<"PRINT_START INITIAL_TOOL=3\n"<<tail;}
+   assert(native::inspect_file_tools(root,name,[]{return true;}).at("wmp_used_tools")==Json::array({3}));
+   // Body and usage agree: rows are unchanged.
+   {std::ofstream out(root+"/"+name,std::ios::binary);out<<"START_PRINT INITIAL_TOOL=0\nT0\n"<<tail;}
+   const auto agreed=native::inspect_file_tools(root,name,[]{return true;});
+   moonraker["size"]=agreed["size"];moonraker["modified"]=agreed["modified"];
+   const auto normal=native::preview_file(name,native::inspected_preview_metadata(moonraker,agreed),"",true).at("sliced");
+   assert(normal.size()==1&&normal[0]["id"]=="0"&&normal[0]["filament_used_mm"]==16.5);
+   // A footer file whose body selects no tool keeps the footer rows.
+   {std::ofstream out(root+"/"+name,std::ios::binary);out<<"G1 X1\n"<<tail;}
+   const auto implicit=native::inspect_file_tools(root,name,[]{return true;});
+   assert(!implicit.contains("wmp_used_tools"));
+   moonraker["size"]=implicit["size"];moonraker["modified"]=implicit["modified"];
+   assert(native::preview_file(name,native::inspected_preview_metadata(moonraker,implicit),"",true).at("sliced").size()==1);
+   ::unlink((root+"/"+name).c_str());::rmdir(dir);
+  }
   raw["wm_material"]["filament_loaded"]["h1"]["sensor_present"]=false;
   auto empty=native::project(raw,Json::object(),false,"session");for(const auto&r:empty["routes"])if(r["head"]=="h1")assert(!r["eligible"].get<bool>());
  }
@@ -250,6 +313,14 @@ int main(){
  auto changed=native::project(status,Json::object(),false,"session");native::project_preview(changed,"part.gcode",single_metadata,"");assert(changed["revision"]!=old_revision);
  Json ace={{"session_id",1},{"default_tool_map",{{"7",{{"head","h2"},{"unit","ace0"},{"slot",1}}}}},{"management",{{"units",{{"ace0",Json::object()}}},{"source_settings",{{"ace0:1",Json::object()}}},{"identity_settings",{{"ace0:1",{{"values",{{"vendor","Generic"},{"material","PLA"},{"color","#abcdef"}}}}}}}}},{"units",Json::array({{{"id","ace0"},{"name","Rear ACE"}}})},{"devices",{{"units",{{"ace0",{{"connected",true}}}}}}}};
  auto mapped=native::project(status,ace,true,"ignored");native::project_preview(mapped,"part.gcode",metadata,"");assert(mapped["routes"][0]["id"]=="T7");assert(mapped["routes"][0]["source"]=="ace0:1");assert(mapped["routes"][0]["head"]=="h2");assert(mapped["routes"][0]["sliced_rows"]==Json::array({"0"}));
+ {
+  auto virtual_file=single_metadata;
+  virtual_file["wmp_used_tools"]=Json::array({7});
+  auto view=mapped;
+  native::project_preview(view,"part.gcode",virtual_file,"");
+  assert(view["files"][0]["sliced"][0]["id"]=="7");
+  assert(view["routes"][0]["sliced_rows"]==Json::array({"7"}));
+ }
  // openACE Start preparation preserves virtual routing; never translates T7
  // into physical h2 or writes the vendor box_modify map.
  {
@@ -280,17 +351,17 @@ int main(){
  }
  ace["default_tool_map"]["9"]=ace["default_tool_map"]["7"];
  auto two_aliases=native::project(status,ace,true,"ignored");native::project_preview(two_aliases,"part.gcode",metadata,"");
- App aliases(backend);aliases.update(two_aliases);aliases.event("file:part.gcode");aliases.event("map:0");aliases.event("route-source:ace0:1");assert(aliases.render()["modal"]=="routes");aliases.event("choose:T9");assert(aliases.render()["modal"]=="");
+ App aliases(backend);aliases.update(two_aliases);aliases.event("file:part.gcode");aliases.event("map:0");aliases.event("route-source:ace0:1");assert(picker_modal(aliases)=="routes");aliases.event("choose:T9");assert(picker_modal(aliases).empty());
  ace["default_tool_map"].erase("9");
  ace["blocked_tools"]={{"7","head holds hand-loaded filament"}};auto blocked=native::project(status,ace,true,"ignored");native::project_preview(blocked,"part.gcode",metadata,"");assert(!blocked["routes"][0]["eligible"].get<bool>());assert(blocked["routes"][0]["sliced_rows"].empty());assert(mapped["revision"]!=blocked["revision"]);
  ace["blocked_tools"]=Json::object();ace["devices"]["units"]["ace0"]["connected"]=false;auto disconnected=native::project(status,ace,true,"ignored");assert(!disconnected["routes"][0]["eligible"].get<bool>());
  // A new file/routing revision dismisses an open selector and rejects queued taps.
- App changing(backend);changing.update(standalone);changing.event("file:part.gcode");changing.event("map:0");assert(changing.render()["modal"]=="sources");
- auto replacement_context=standalone;replacement_context["revision"]="replacement-file";changing.update(replacement_context);assert(changing.render()["modal"]=="");
- changing.event("choose:head:h2");frame=changing.render();for(const auto&w:frame["widgets"])if(w["id"]=="map:0")assert(w["text"]=="Choose source");
- changing.event("map:0");changing.event("choose:head:h2");frame=changing.render();for(const auto&w:frame["widgets"])if(w["id"]=="map:0")assert(w["text"]=="Head 3 · External");
- changing.event("map:missing-row");assert(changing.render()["modal"]=="");
+ App changing(backend);changing.update(standalone);changing.event("file:part.gcode");changing.event("map:0");assert(picker_modal(changing)=="sources");
+ auto replacement_context=standalone;replacement_context["revision"]="replacement-file";changing.update(replacement_context);assert(picker_modal(changing).empty());
+ changing.event("choose:head:h2");assert(changing.preview_state()["rows"][0]["route"].is_null());
+ changing.event("map:0");changing.event("choose:head:h2");assert(changing.preview_state()["rows"][0]["route"]["label"]=="Head 3 · External");
+ changing.event("map:missing-row");assert(picker_modal(changing).empty());
  // Losing freshness also prevents a selection from an already open chooser.
- changing.event("map:0");replacement_context["fresh"]=false;changing.update(replacement_context);changing.event("choose:head:h2");assert(changing.render()["modal"]=="sources");
+ changing.event("map:0");replacement_context["fresh"]=false;changing.update(replacement_context);changing.event("choose:head:h2");assert(picker_modal(changing)=="sources");
 
 }

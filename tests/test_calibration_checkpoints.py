@@ -198,51 +198,6 @@ def test_incomplete_or_out_of_scope_results_never_publish(env, fault):
     assert env.config.autosave.fileconfig.get('extruder', 'pid_kp') == '20'
 
 
-def test_manual_disk_edit_during_measurement_is_not_overwritten(env):
-    with pytest.raises(ValueError, match='changed during calibration measurement'):
-        with env.stage('PID_CALIBRATE HEATER=extruder TARGET=220', env.attempt):
-            pid(env)
-            env.path.write_text(env.path.read_text().replace('max_accel: 5000', 'max_accel: 6000'))
-    assert env.disk().get('printer', 'max_accel') == '6000'
-    assert env.disk().get('extruder', 'pid_kp') == '20'
-
-
-@pytest.mark.parametrize('fault', ['fsync', 'replace', 'readback'])
-def test_publication_failures_are_explicit_and_leave_complete_files(env, monkeypatch, fault):
-    raw = env.path.read_bytes()
-    if fault == 'fsync':
-        monkeypatch.setattr(checkpoints.os, 'fsync', lambda fd: (_ for _ in ()).throw(OSError('fsync failed')))
-    elif fault == 'replace':
-        monkeypatch.setattr(checkpoints.os, 'replace', lambda *args: (_ for _ in ()).throw(OSError('replace failed')))
-    else:
-        original = checkpoints._read_regular
-        calls = []
-        def read(path):
-            result = original(path); calls.append(True)
-            return (b'changed after replace', result[1]) if len(calls) == 4 else result
-        monkeypatch.setattr(checkpoints, '_read_regular', read)
-    with pytest.raises((ValueError, OSError)):
-        with env.stage('PID_CALIBRATE HEATER=extruder TARGET=220', env.attempt): pid(env)
-    assert env.path.exists() and env.attempt['checkpoints'][-1]['state'] == 'unconfirmed'
-    assert env.config.autosave.fileconfig.get('extruder', 'pid_kp') == '20'
-    assert env.disk().get('extruder', 'pid_kp') == ('31' if fault == 'readback' else '20')
-    if fault != 'readback': assert env.path.read_bytes() == raw
-    assert not list(env.path.parent.glob('.wmp-calibration-*'))
-
-
-@pytest.mark.parametrize('changed', ['request', 'actor', 'shutdown', 'openace'])
-def test_changed_owner_cannot_publish(env, changed):
-    raw = env.path.read_bytes()
-    with pytest.raises(ValueError, match='owner or printer state changed'):
-        with env.stage('PID_CALIBRATE HEATER=extruder TARGET=220', env.attempt):
-            pid(env)
-            if changed == 'request': env.cal._current_attempt = dict(env.attempt)
-            elif changed == 'actor': env.actor[0] = object()
-            elif changed == 'shutdown': env.printer.is_shutdown = lambda: True
-            else: env.objects['openace'] = object()
-    assert env.path.read_bytes() == raw
-
-
 @pytest.fixture
 def bound(env):
     from test_calibration_commands import setup
@@ -408,20 +363,6 @@ def test_checkpoint_status_and_files_stay_bounded(env):
     assert len(list(env.path.parent.iterdir())) == 1
 
 
-def test_stale_ticket_cannot_checkpoint_again(bound):
-    from test_calibration_tickets import ticket
-    env = bound
-    env.p.on_run = lambda command: mesh(env) if command == 'G29' else None
-    old = ticket(env.runner, 'G29', 1)
-    env.runner.cmd_run(old)
-    env.runner.cmd_run(ticket(env.runner, 'M400', 2))
-    raw = env.path.read_bytes()
-    with pytest.raises(RuntimeError, match='retired'):
-        env.runner.cmd_run(old)
-    assert env.path.read_bytes() == raw
-    assert env.runner._current_attempt['request'] != old.binding['REQUEST']
-
-
 def test_factory_pid_producer_preserves_unrelated_autosave_tuning(env):
     import ast
     import logging
@@ -473,33 +414,6 @@ def test_foreign_keyword_config_calls_retain_their_api(env):
     assert env.disk().get('printer', 'max_accel') == '5000'
 
 
-def test_checkpointed_types_keep_final_factory_restart_receipt(bound):
-    from test_calibration_tickets import ticket
-    from test_calibration_commands import module
-    env = bound
-    env.p.objects['gcode'] = env.p
-    env.p.restarts = []
-    env.p.request_restart = env.p.restarts.append
-    def run(command):
-        if command == 'G29': mesh(env)
-        elif command == 'PID_CALIBRATE HEATER=extruder TARGET=220': pid(env)
-        elif command == 'SAVE_CONFIG': env.config.cmd_SAVE_CONFIG(NS())
-    env.p.on_run = run
-    env.runner.cmd_run(ticket(env.runner, 'G29', 1))
-    env.runner.cmd_run(ticket(env.runner, 'PID_CALIBRATE HEATER=extruder TARGET=220', 1, 1))
-    assert env.p.restarts == []
-    env.runner.cmd_run(ticket(env.runner, 'SAVE_CONFIG', 1, 2))
-    assert env.p.restarts == ['firmware_restart']
-    assert env.runner.save_result['state'] == 'saved'
-    loaded = env.disk()
-    env.config.status_raw_config = {section: dict(loaded.items(section, raw=True)) for section in loaded.sections()}
-    env.config.status_save_pending = {}
-    env.config.save_config_pending = False
-    fresh = module.CalibrationCommands(env.p, env.p)
-    fresh._restore_save_result()
-    assert fresh.save_result['state'] == 'confirmed'
-
-
 def test_checkpointed_mesh_keeps_one_early_save_after_offset_failure(bound):
     from test_calibration_tickets import ticket
     env = bound
@@ -541,3 +455,48 @@ def test_checkpoint_cannot_republish_a_positive_disk_probe_offset(env):
     with pytest.raises(ValueError, match='zero or less'):
         checkpoints.publish(env.config, env.cal.gcode, str(env.path), {})
     assert env.path.read_bytes() == before
+
+
+# A checkpoint that wrote and read back its section leaves nothing to save for
+# it: no Save badge for values already in printer.cfg.
+
+@pytest.mark.parametrize('kind', ['mesh', 'pid', 'vibration'])
+def test_saved_checkpoint_clears_its_pending_section_only(env, kind):
+    env.config.set('printer', 'max_accel', '10000')  # an unrelated pending edit
+    command, section, produce = {
+        'mesh': ('G29', 'bed_mesh default', mesh),
+        'pid': ('PID_CALIBRATE HEATER=extruder TARGET=220', 'extruder', pid),
+        'vibration': ('SHAPER_CALIBRATE', 'input_shaper', vibration)}[kind]
+    with env.stage(command, env.attempt):
+        produce(env)
+    status = env.config.get_status(0)
+    assert section not in status['save_config_pending_items']
+    assert status['save_config_pending_items']['printer']['max_accel'] == '10000'
+    assert status['save_config_pending'] is True
+    assert env.attempt['checkpoints'][-1]['state'] == 'saved'
+
+
+def test_saved_checkpoint_alone_leaves_nothing_pending(env):
+    with env.stage('G29', env.attempt):
+        mesh(env)
+    status = env.config.get_status(0)
+    assert status['save_config_pending_items'] == {} and status['save_config_pending'] is False
+    assert env.config.autosave.fileconfig.get('bed_mesh default', 'x_count') == '2'  # values kept
+
+
+def test_failed_checkpoint_write_still_restores_pending(env, monkeypatch):
+    pending = copy.deepcopy(env.config.status_save_pending)
+    monkeypatch.setattr(checkpoints, 'publish', lambda *a, **k: (_ for _ in ()).throw(ValueError('write failed')))
+    with pytest.raises(ValueError, match='write failed'):
+        with env.stage('G29', env.attempt):
+            mesh(env)
+    assert env.config.status_save_pending == pending
+    assert env.attempt['checkpoints'][-1]['state'] == 'unconfirmed'
+
+
+def test_saved_pid_keeps_an_unrelated_pending_option_in_its_section(env):
+    env.config.set('extruder', 'rotation_distance', '21.999')
+    with env.stage('PID_CALIBRATE HEATER=extruder TARGET=220', env.attempt):
+        pid(env)
+    pending = env.config.get_status(0)['save_config_pending_items']
+    assert pending['extruder'] == {'rotation_distance': '21.999'}

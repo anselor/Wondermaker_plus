@@ -42,34 +42,12 @@ recovery tooling can explicitly request
 without reconstructing a plan from the current checkout. This route accepts only
 interrupted journals, validates their retained evidence and refuses concurrent
 configuration edits. It restores only the two configuration files; it does not
-restore helpers, restart services or approve printer operation. Coordinate those
-steps with the installation journal. Older backups without candidate bytes still
-require the original reviewed installation plan. This is not factory-reset or
-topology-change recovery.
+restore helpers or restart services. The next install or uninstall runs this
+route for every interrupted journal before doing anything else. This is not
+factory-reset or topology-change recovery.
 
-The unified package requires SSH and does not accept `--config-only` or `--files`.
-Its release qualification is tracked in
-[the standalone checklist](../docs/ui/standalone-completion.md); a
-packaging-control-only export is not a released screen installer.
-
-For the **historical configuration installer**, full installation copies the required `klipper_extras/wmp_identification.py`,
-`klipper_extras/wmp_recovery.py`, and `klipper_extras/wmp_case_light.py` helpers into Klipper's extras directory, backs
-up and uploads changed configuration, and restarts Klipper. The recovery helper
-establishes Z at the bottom before unreferenced tool pickup; the light helper
-exposes the stock case light to G-code.
-
-For later updates, HTTP is enough if the matching helpers are already installed:
-
-```bash
-uv run --with jinja2 python tools/deploy.py install config --config-only
-uv run --with jinja2 python tools/deploy.py install config --config-only --files macros.cfg
-```
-
-Use full installation again when a helper changes or vendor firmware removes
-it. HTTP checks the running helpers' expected status fields but cannot compare
-their source. Add `--no-restart` to defer loading the uploaded configuration.
-Installation refuses changes during running or paused prints or when the printer's
-state cannot be established. A failure during upload may leave some changes applied.
+Configuration is installed over SSH. Installation refuses changes during running
+or paused prints or when the printer's state cannot be established.
 
 Power-loss recovery also requires the `preload` component. Before updating an
 interrupted print, read the [checkpoint upgrade limits](../client-preload/README.md#upgrading-with-an-interrupted-print).
@@ -196,12 +174,20 @@ Firmware 1.1.13's collision monitor remains enabled around tool-alignment probin
 
 Standalone filament settings include an **Appearance** selector: Standard,
 Translucent, Gradient and Co-extrusion. Existing profiles default to Standard.
-Translucent uses a subtle checkerboard swatch. In R4, Gradient and Co-extrusion
-save the classification but still display the primary solid colour; additional
-colours and blended/radial rendering are deferred. Appearance is cosmetic: it
-does not change material, temperatures, physical load state or recipe admission.
-The primary `color: #RRGGBB` stays compatible with Orca. Optional profile key
-`appearance` accepts `standard`, `translucent`, `gradient` or `co-extrusion`.
+Translucent uses a subtle checkerboard swatch. Gradient takes up to 5 colours
+and blends them; Co-extrusion takes up to 3 and shows them as sectors. Appearance
+is cosmetic: it does not change material, temperatures, physical load state or
+recipe admission. The primary `color: #RRGGBB` stays compatible with Orca.
+Optional profile key `appearance` accepts `standard`, `translucent`, `gradient` or
+`co-extrusion`; `additional_colors` lists the colours after `color`, each
+`#RRGGBB`. Standard and Translucent clear `additional_colors`.
+
+When a head sensor sees filament while the printer is idle, the head reads as
+loaded even without a WM+ load record, so the screen offers **Unload**. The
+identity comes from the head's profile or stock slot; with neither, brand and
+colour show as unknown. Nothing is written to `wmp_filament_loaded.json`. During
+a print, or while a filament or head operation is pending or running, filament
+WM+ did not load still reads as empty.
 
 Use **Load** on the screen to feed inserted filament. The insertion sensor reports
 that filament is present rather than starting a second automatic load/purge cycle.
@@ -429,6 +415,34 @@ the backend helper set that unified-package installation of `config` and
 `material` installs. The historical configuration installer does not install
 them.
 
+### Purge spot and dock lane
+
+Filament service (standalone, hand-fed and openACE-owned load and unload) and
+power-loss Continue purge at `save_variables` `purge_position` `[x, y]`, default
+`[-13.0, 80.0]`. To use a bin elsewhere, change `purge_position` (and
+`wipe_position` if the wiper moves too):
+
+```gcode
+SAVE_VARIABLE VARIABLE=purge_position VALUE="[-13.0, 285.0]"
+```
+
+A purge spot behind the dock lane is reached by first moving forward along Y to
+`save_variables` `dock_lane_y` (default `260`) with X unchanged, then moving X,
+then moving straight back along Y. Wipe moves go to the wipe Y before X. With the
+default purge spot the moves are unchanged. A malformed `purge_position`, or a
+`dock_lane_y` that is not a number within the Y travel, refuses the service with
+a message naming the setting.
+
+### Discarding a new bed mesh
+
+`WMP_DISCARD_BED_MESH [PROFILE=default]` drops an unsaved bed mesh result without
+a restart. It restores the saved `[bed_mesh <profile>]` from `printer.cfg` in the
+pending `SAVE_CONFIG` data and leaves other pending changes queued. If the
+discarded mesh was active, the saved mesh becomes active; with no saved mesh,
+compensation turns off. It replies "There is no unsaved bed mesh to discard." when
+nothing is pending and "This mesh is already saved." when the pending values equal
+`printer.cfg`. Nothing is written to disk. The screen's **Discard** uses it.
+
 ### Startup, print end, and cooling
 
 The startup purge runs on the plate's left edge at X0, Y100–150. The previous
@@ -459,8 +473,7 @@ SET_GCODE_VARIABLE MACRO=PRINT_END VARIABLE=bed_drop_minimum VALUE=50
 ```
 
 Both settings must be finite, nonnegative millimetres. Setting both to zero
-turns automatic lowering/parking off. Old package defaults migrate to the new
-pair; a custom legacy fixed drop retains that behavior with target zero.
+turns automatic lowering/parking off.
 
 Both paths clear the old mesh before calculating physical clearance. After
 lowering has drained, a homed, confirmed attached head parks beside the left
@@ -502,6 +515,13 @@ The required `wmp_recovery` helper tracks actual Z homing. It invalidates that
 reference when the Z motor is disabled or Klipper restarts. Assigning software
 coordinates cannot mark Z as physically homed. Tool selection with no valid Z
 reference homes the bed to the bottom before X/Y homing and pickup.
+
+When the bed fails to lower during Z homing (a ZRU-C016 Platform lowering error
+during the homing seek, or the bottom switch not reached by the WM+ bottom seek),
+the XYZ tab offers **Raise bed 25 mm** after Klipper is Ready. It is not offered
+just because Z is unhomed. While that clearance record is open, `G28 Z` and `G28`
+home Z to the bottom only. A completed Z home clears the offer. Clear the
+obstruction, often purge filament on a Z screw, before homing.
 
 Recovery restores the exact print mesh, probing head, offsets, and tool mapping.
 It shuts Klipper down if required saved information is missing or mismatched,

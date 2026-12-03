@@ -48,6 +48,7 @@ def usage_machine(print_material):
     Path(obj.profile_path).write_text(json.dumps(profiles))
     path.write_bytes(STAMP)
     scan=obj._begin_usage_scan(str(path))
+    assert scan is not None, obj._material_settings()._recipe_usage_error
     for line in STAMP.splitlines(keepends=True):scan['scanner'].feed(line)
     obj._finish_usage_scan(scan,hashlib.sha256(STAMP).hexdigest())
     stream=open(path,'r')
@@ -132,6 +133,7 @@ def test_managed_entry_never_gates_print_on_usage_support(print_material,unsuppo
     path.write_bytes(data)
     request['file'].update(size=path.stat().st_size,modified=path.stat().st_mtime)
     request['profile_revision']=obj._profiles()[1]
+    request['mapping']={'2':2,'3':2}  # STAMP selects T2 and T3; both need a head
     if missing_recovery:
         loaded=obj._loaded_filament_status(0)
         loaded['h2'].pop('source')
@@ -150,7 +152,7 @@ def test_managed_entry_never_gates_print_on_usage_support(print_material,unsuppo
         with path.open() as actual:
             objects['virtual_sdcard'].current_file=actual
             obj._bind_usage_stream()
-            assert obj._material_settings()._active_recipe_heads(0,check_file=True)=={'h2','h3'}
+            assert obj._material_settings()._active_recipe_heads(0,check_file=True)=={'h2'}
 
 
 def test_complete_tool_membership_uses_full_mapping_not_requested_subset(usage_machine):
@@ -162,6 +164,7 @@ def test_complete_tool_membership_uses_full_mapping_not_requested_subset(usage_m
     # Re-observe the actual job at its valid startup boundary with a many-to-one
     # mapping; both sliced tools consume head 1, not physical heads 2 and 3.
     scan=obj._begin_usage_scan(str(path))
+    assert scan is not None, obj._material_settings()._recipe_usage_error
     for line in STAMP.splitlines(keepends=True):scan['scanner'].feed(line)
     obj._finish_usage_scan(scan,hashlib.sha256(STAMP).hexdigest(),stream)
     assert obj._material_settings()._active_recipe_heads(0,check_file=True)=={'h1'}
@@ -185,6 +188,7 @@ def test_optional_recovery_still_detects_in_place_source_change_during_scan(prin
     obj._recovery_clearance()._recovery_file_effect_contract=lambda:envelope.effect_contract(cfg,dict(envelope.TRANSFORMS))
     path.write_bytes(STAMP)
     request['file'].update(size=path.stat().st_size,modified=path.stat().st_mtime)
+    request['mapping']={'2':2,'3':2}
     loaded=obj._loaded_filament_status(0)
     obj._filament_state()._loaded_filament_status=lambda now:loaded
     obj.printer.get_reactor().pause=lambda when:loaded['h2'].update(source='external:h1')

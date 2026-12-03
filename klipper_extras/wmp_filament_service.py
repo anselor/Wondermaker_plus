@@ -1,17 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Standalone filament load/unload execution, cancellation and result records."""
-import json
+"""Filament Load/Unload execution and Stop.
+
+The press runs the procedure for the head as it is now. The current result
+is kept in memory for the screen; nothing is saved or restored across a
+restart. Every failed or stopped procedure turns the heater off.
+"""
+import hashlib
+import copy
 import logging
-import os
 import re
 import uuid
 
 try:
-    from .wmp_persistence import atomic_write
-    from .wmp_filament_types import FilamentCancelled
+    from . import wmp_filament_profiles, wmp_printer_motion
+    from .wmp_openace_adapter import openace_local_owner
+    from .wmp_filament_types import FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, material_family, transition_temperature, cross_family_purge
 except ImportError:
-    from wmp_persistence import atomic_write
-    from wmp_filament_types import FilamentCancelled
+    import wmp_filament_profiles
+    import wmp_printer_motion
+    from wmp_openace_adapter import openace_local_owner
+    from wmp_filament_types import FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, material_family, transition_temperature, cross_family_purge
 
 try:
     from .wmp_filament_planning import service_progress_steps
@@ -19,83 +27,27 @@ except ImportError:
     from wmp_filament_planning import service_progress_steps
 
 
+HANDFED_UNLOAD_CLEARANCE_MM = 50.0
+
+
 class FilamentService:
     def __init__(self, material):
         self.material = material
 
-    def _filament_operation_path(self):
-        return os.path.join(os.path.dirname(self.material.profile_path), "wmp_filament_operation.json")
-
-
     def _persist_filament_operation(self):
-        # openACE owns its own recovery. Never overwrite a standalone journal
-        # with an operation whose outcome is managed by another component.
-        if self.material.printer.lookup_object("openace", None) is not None:
-            return
-        operation = self.filament_operation
-        if not operation.get("id"):
-            return
-        path = self._filament_operation_path()
-        payload = json.dumps({"version": 1, "operation": operation}, sort_keys=True)
-        if payload == getattr(self, "_filament_journal_payload", None):
-            return
-        atomic_write(path, payload, ".wmp-operation-")
-        self._filament_journal_payload = payload
-
+        """Results are kept in memory only."""
 
     def _record_filament_result(self):
-        # This journal describes an attempt. In-memory request IDs, generation
-        # retirement and current worker ownership—not durable ACKs—prevent replay.
-        try:
-            self._persist_filament_operation()
-        except Exception as error:
-            message = str(error)[:512]
-            if self.filament_operation.get("persistence_error") != message:
-                logging.exception("Unable to persist filament result")
-            self.filament_operation["persistence_error"] = message
-
+        """Results are kept in memory only."""
 
     def _restore_filament_operation(self):
-        path = self._filament_operation_path()
-        try:
-            with open(path) as stream:
-                payload = stream.read(131073)
-        except FileNotFoundError:
-            return
-        except (OSError, UnicodeError) as error:
-            self.filament_operation = {"state": "unknown", "message": "Saved filament result is unreadable: " + str(error)[:512]}
-            return
-        try:
-            if len(payload) > 131072:
-                raise ValueError("journal too large")
-            record = json.loads(payload)
-            operation = record["operation"]
-            if (record.get("version") != 1 or not isinstance(operation, dict)
-                    or not isinstance(operation.get("id"), str)
-                    or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", operation["id"])
-                    or operation.get("head") not in ("h0", "h1", "h2", "h3")
-                    or operation.get("action") not in ("load", "unload")
-                    or operation.get("state") not in ("running", "unknown", "complete", "failed", "refused")):
-                raise ValueError("invalid operation")
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            self.filament_operation = {"state": "unknown", "message": "Saved filament result is invalid: " + str(error)[:512]}
-            return
-        operation["previous_session"] = operation.get("previous_session", operation.get("session", ""))
-        operation["session"] = self.material.session_id
-        if operation.get("state") in ("running", "unknown"):
-            operation.update(state="unknown", message="Filament operation interrupted by restart; verify stopped state before continuing")
-            # The old pause cannot authorize motion or resume in a new process.
-            if "pause_origin" in operation:
-                operation["interrupted_pause_origin"] = operation.pop("pause_origin")
-        self.filament_operation = operation
-        self._filament_requests.add(operation["id"])
+        """Nothing is restored after a restart; the sensors are current."""
 
 
     def cmd_FILAMENT_SERVICE(self, gcmd):
-        # Console/legacy entry point: retain the same admission, operation
-        # receipt, cancellation and completion implementation as the screen.
-        # T is intentionally unsupported: vendor service macros mixed physical
-        # ACTIVATE_EXTRUDER selection with logical M109 addressing.
+        # Console entry point: the same procedure as the screen. T is not
+        # accepted: vendor service macros mixed physical ACTIVATE_EXTRUDER
+        # selection with logical M109 addressing.
         if set(gcmd.get_command_parameters()) - {"HEAD", "ACTION", "ID"}:
             raise gcmd.error("Use ACTION=load|unload HEAD=0..3 and optional ID; HEAD is physical, not a mapped T tool")
         head = gcmd.get_int("HEAD", minval=0, maxval=3)
@@ -106,262 +58,180 @@ class FilamentService:
         if sd is None or sd.is_cmd_from_sd():
             raise gcmd.error("Use Filaments for managed service; this asynchronous command cannot run from print G-code")
         request_id = gcmd.get("ID", "service-" + uuid.uuid4().hex)
-        try:
-            now = self.material.printer.get_reactor().monotonic()
-            if action == "load" and self.material.printer.lookup_object("openace", None) is not None:
-                plans = [p for p in self.material._openace_load_plans(head, now)
-                         if p.get("direct") and p.get("source") == "external:h%d" % head]
-                if len(plans) != 1:
-                    raise ValueError("Select an ACE slot in Filaments to load this head")
-                plan = plans[0]
-            else:
-                plan = self.material._filament_plan(head, action, now)
-        except (ValueError, OSError, KeyError, AttributeError, TypeError) as error:
-            raise gcmd.error(str(error))
-        arguments = {"HEAD": str(head), "ACTION": action, "ID": request_id,
-                     "TOKEN": plan["token"]}
-        if (gcmd.get("ID", None) is None
-                and self.material.printer.lookup_object("openace", None) is None
-                and self.material.printer.lookup_object("AFC", None) is None):
-            sequence = getattr(self.material, "_filament_request_sequence", 0) + 1
-            request_id = "filament_" + str(sequence)
-            arguments.update(ID=request_id, SESSION=self.material.session_id, SEQUENCE=str(sequence))
         command = self.material.printer.lookup_object("gcode").create_gcode_command(
-            "WMP_FILAMENT_SEQUENCE", "WMP_FILAMENT_SEQUENCE", arguments)
+            "WMP_FILAMENT_SEQUENCE", "WMP_FILAMENT_SEQUENCE",
+            {"HEAD": str(head), "ACTION": action, "ID": request_id})
         self.cmd_FILAMENT_SEQUENCE(command)
         gcmd.respond_info("Filament operation %s: %s" %
                           (request_id, self.filament_operation.get("state", "unknown")))
 
 
+    def _current_plan(self, head, action, now, source=None):
+        """Build the plan for the head as it is now.
+
+        SOURCE only selects which ACE slot to load from; an unknown source
+        falls back to the head's default procedure.
+        """
+        if action == "load" and self.material.printer.lookup_object("openace", None) is not None:
+            plans = self.material._openace_load_plans(head, now)
+            plan = next((p for p in plans if source is not None and p.get("source") == source), None)
+            if plan is not None:
+                if plan.get("refusal"):
+                    raise ValueError(plan["refusal"])
+                return plan
+        return self.material._filament_plan(head, action, now)
+
+
     def cmd_FILAMENT_SEQUENCE(self, gcmd):
-        request_id = gcmd.get("ID")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", request_id):
-            raise gcmd.error("Invalid filament request ID")
-        sequenced = self.material._admit_material_sequence(gcmd, "filament", request_id)
-        if self.material._material_operation_active("toolhead_operation"):
-            raise gcmd.error("Toolhead operation is unresolved: state=" + str(getattr(self.material, "toolhead_operation", {}).get("state"))[:80])
-        if self.filament_operation.get("state") == "running":
-            raise gcmd.error("A filament operation is already running: filament_operation.state=running")
-        if not sequenced and request_id in self._filament_requests:
-            raise gcmd.error("Filament request already attempted; inspect its result")
-        if self.filament_operation.get("state") == "unknown" and (
-                self.material.printer.lookup_object("openace", None) is not None
-                and getattr(self.material, "_openace_filament_recovery", None) is not None):
-            raise gcmd.error("Previous filament operation is unresolved")
-        if not sequenced and len(self._filament_requests) >= 1024:
-            raise gcmd.error("Legacy filament request limit reached; use the current touchscreen or WMP_FILAMENT_SERVICE without ID")
+        """Run Load or Unload for HEAD now.
+
+        ID names the result for the screen. SOURCE picks the ACE slot for an
+        openACE load. Other parameters from older screens are ignored.
+        """
+        request_id = gcmd.get("ID", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", request_id or ""):
+            request_id = "filament-" + uuid.uuid4().hex
         head = gcmd.get_int("HEAD", minval=0, maxval=3)
         action = gcmd.get("ACTION")
+        if action not in ("load", "unload"):
+            raise gcmd.error("ACTION must be load or unload")
+        toolhead = getattr(self.material, "toolhead_operation", {})
+        if toolhead.get("state") in ("pending", "running"):
+            raise gcmd.error("A head change is running. Wait for it to finish.")
+        if self.filament_operation.get("state") == "running":
+            raise gcmd.error("Load or Unload is already running. Wait for it to finish or press Stop.")
         try:
             now = self.material.printer.get_reactor().monotonic()
-            if action == "load" and self.material.printer.lookup_object("openace", None) is not None:
-                plans = self.material._openace_load_plans(head, now)
-                plan = next((p for p in plans if p["token"] == gcmd.get("TOKEN")), None)
-                if plan is None:
-                    raise ValueError("Selected ACE Load procedure changed; review it again")
-            else:
-                plan = self.material._filament_plan(head, action, now)
-            if gcmd.get("TOKEN") != plan["token"]:
-                raise ValueError("Filament procedure changed; review it again")
+            plan = self._current_plan(head, action, now, gcmd.get("SOURCE", None))
             self.material._begin_explicit_physical_action("filament " + action)
         except (ValueError, OSError, KeyError, AttributeError, TypeError) as error:
-            if not sequenced:
-                self._filament_requests.add(request_id)
             self.filament_operation = {"id": request_id, "session": self.material.session_id,
                 "head": "h%d" % head, "action": action, "state": "refused",
                 "message": str(error)}
             raise gcmd.error(str(error))
-        if not sequenced:
-            self._filament_requests.add(request_id)
         self.material._filament_checks.pop(plan["head"], None)
         self.filament_operation = {"id": request_id, "session": self.material.session_id,
-            "head": plan["head"], "action": action, "state": "running",
-            "command_generation": plan["command_generation"]}
+            "head": plan["head"], "action": action, "state": "running"}
+        if plan.get("metadata_owner") == "openace":
+            self.filament_operation.update(physical_owner="wm", metadata_owner="openace",
+                metadata_context=copy.deepcopy(plan["metadata_context"]), openace_cancel_supported=True)
+        if plan.get("paused_direct"):
+            self.filament_operation["paused_direct"] = True
         if plan.get("pause_origin"):
             self.filament_operation["pause_origin"] = plan["pause_origin"]
-        self._record_filament_result()
-        if "service" in plan or plan.get("owner") == "openace":
-            # Return the command receipt before long waits, so the screen's
-            # status worker keeps polling live preparation/insertion progress.
-            scheduling_failed = False
+        if "service" in plan or plan.get("paused_direct") or plan.get("owner") == "openace":
+            # Return the command reply before long waits, so the screen keeps
+            # polling preparation and insertion progress.
+            accepted_operation = self.filament_operation
+            source = gcmd.get("SOURCE", None)
             def execute(now):
-                if scheduling_failed:
-                    return
                 dispatched = False
                 try:
                     with self.material.printer.lookup_object("gcode").get_mutex():
+                        if (self.filament_operation is not accepted_operation
+                                or accepted_operation.get("state") != "running"
+                                or accepted_operation.get("dispatched")):
+                            return
+                        accepted_operation["dispatched"] = True
+                        if accepted_operation.get("cancel_requested"):
+                            raise ValueError("Stopped before it started.")
+                        # The printer may have changed while queued: rebuild
+                        # the plan for the head as it is now and run that.
                         now = self.material.printer.get_reactor().monotonic()
-                        if not self.material._filament_context_valid(plan, now):
-                            raise ValueError("Printer became busy before loading: " + getattr(self.material, "_filament_context_refusal", "context admission was not confirmed"))
-                        if plan.get("owner") == "openace" and action == "load":
-                            current = next((p for p in self.material._openace_load_plans(head, now) if p["token"] == plan["token"]), None)
-                        else:
-                            current = self.material._filament_plan(head, action, now)
-                        if current != plan:
-                            raise ValueError("Filament service context changed")
+                        current = self._current_plan(head, action, now, source)
                         dispatched = True
-                        self._execute_filament(gcmd, head, action, plan)
+                        self._execute_filament(gcmd, head, action, current)
                 except Exception as error:
                     if self.filament_operation.get("state") == "running":
                         self.filament_operation.update(state="failed" if dispatched else "refused", message=str(error))
-                        self._record_filament_result()
             try:
                 self.material.printer.get_reactor().register_callback(execute)
             except Exception as error:
-                # A callback can be enqueued before registration raises. It
-                # must never execute after we have reported that nothing ran.
-                scheduling_failed = True
                 self.filament_operation.update(state="refused", message=str(error))
-                self._record_filament_result()
                 raise
             return
         self._execute_filament(gcmd, head, action, plan)
 
 
     def _handle_filament_cancel(self, web_request):
-        # Webhooks run on the reactor without waiting for the G-code mutex.
-        # Only record intent here; the running procedure owns hardware cleanup.
+        """Stop the filament procedure that is running now.
+
+        Webhooks run on the reactor without the G-code mutex: only intent is
+        recorded here and the running procedure turns the heater off. Older
+        screens send ``session``, ``id``, ``head`` and ``scope``; all ignored.
+        """
         operation = self.filament_operation
-        if (web_request.get_str("session") != self.material.session_id or
-                operation.get("session") != self.material.session_id or
-                web_request.get_str("id") != operation.get("id") or
-                web_request.get_str("head") != operation.get("head")):
-            raise web_request.error("Filament operation changed")
-        if operation.get("state") != "running":
-            raise web_request.error("Filament operation is not running")
+        if operation.get("state") not in ("pending", "running"):
+            web_request.send({"state": "noop"})
+            return
+        operation.update(cancel_requested=True, message="Stopping")
+        child = operation.get("head_service", {})
+        if child.get("state") in ("pending", "running", "unknown"):
+            try:
+                adapter = self.material._toolhead_adapter()
+                if adapter is not None:
+                    adapter.stop(child.get("session"), child.get("id"), "Operator stopped filament service")
+            except Exception:
+                logging.exception("WM+ head stop request failed; the procedure stops at its next step")
         owner = self.material.printer.lookup_object("openace", None)
         binding = getattr(self.material, "_openace_filament_cancel", None)
-        if owner is not None or binding is not None:
-            if (binding is None or owner is not binding["owner"]
-                    or operation is not binding["operation"]):
-                raise web_request.error("openACE filament owner changed")
-            plan = binding["plan"]
-            now = self.material.printer.get_reactor().monotonic()
-            ace = owner.get_status(now)
-            if (not self.material._filament_context_valid(plan, now)
-                    or ace.get("session_id") != plan["ace_session"]
-                    or ace.get("operation") not in (None, binding["owner_operation"])
-                    or "job" not in ace or ace["job"] is not None and
-                    (not isinstance(ace["job"], dict) or ace["job"].get("active") is not False)):
-                raise web_request.error("openACE filament operation changed")
-            operation.update(cancel_requested=True, message="Requesting openACE stop")
-            # Between commands WM+ owns the insertion wait. During a command,
-            # ask the owner to abort on the reactor, never queue behind G-code.
-            # Intent must stay latched even if dispatch fails, but a failed
-            # dispatch must not suppress a later STOP retry. The binding is
-            # revalidated above on every request before touching the owner.
-            if binding["active"] and not binding.get("abort_dispatched", False):
-                owner.abort_operation("WM+ filament STOP " + operation["id"])
+        if owner is not None and binding is not None and binding.get("active") \
+                and not binding.get("abort_dispatched", False):
+            reason = "WM+ filament STOP " + str(operation.get("id", ""))
+            try:
+                if binding.get("scoped_stop"):
+                    owner.stop_operation(operation.get("id"), reason)
+                else:
+                    owner.abort_operation(reason)
                 binding["abort_dispatched"] = True
-        operation.update(cancel_requested=True, message="Cancellation requested; waiting for the current phase to stop")
-        web_request.send({"id": operation["id"], "session": self.material.session_id,
+            except Exception:
+                logging.exception("openACE stop request failed; the procedure stops at its next step")
+        web_request.send({"id": operation.get("id"), "session": self.material.session_id,
                           "state": "requested"})
 
 
     def cmd_RECOVER_FILAMENT(self, gcmd):
-        operation = self.filament_operation
+        """Make sure a head is stopped: drain motion, heater off, read the sensor.
+
+        HEAD is required. SESSION, ID and GENERATION from older screens are
+        ignored. Nothing is replayed.
+        """
         head = gcmd.get_int("HEAD", minval=0, maxval=3)
-        if (gcmd.get("SESSION") != self.material.session_id or operation.get("session") != self.material.session_id
-                or gcmd.get("ID") != operation.get("id") or operation.get("head") != "h%d" % head):
-            reason = ("SESSION differs from printer session" if gcmd.get("SESSION") != self.material.session_id else
-                      "operation session differs from printer session" if operation.get("session") != self.material.session_id else
-                      "ID differs from operation" if gcmd.get("ID") != operation.get("id") else
-                      "HEAD differs from operation; requested=h%d, recorded=%s" % (head, str(operation.get("head"))[:80]))
-            raise gcmd.error("Filament operation changed; reopen recovery: " + reason)
-        if operation.get("state") != "unknown":
-            raise gcmd.error("Filament operation does not need reconciliation: state=" + str(operation.get("state"))[:80])
-        binding = getattr(self.material, "_openace_filament_recovery", None)
-        if binding is not None:
-            if (operation is not binding["operation"]
-                    or self.material.printer.lookup_object("openace", None) is not binding["owner"]
-                    or gcmd.get_int("GENERATION", minval=0, maxval=9223372036854775807)
-                    != getattr(self.material, "_command_generation", 0)):
-                raise gcmd.error("openACE recovery context changed")
-            try:
-                self.material._finish_openace_filament_stop(binding["plan"], head)
-            except Exception as error:
-                operation.update(state="unknown", message="Stop not confirmed: " + str(error))
-                raise gcmd.error(operation["message"])
-            self.material._openace_filament_recovery = None
-            operation.pop("openace_recovery_supported", None)
-            gcmd.respond_info(operation["message"])
-            return
-        if (self.material.printer.lookup_object("openace", None) is not None
-                or self.material.printer.lookup_object("AFC", None) is not None):
-            raise gcmd.error("Another filament manager owns this printer")
-        # Explicit cleanup is a new admission, not a replay of retired feed work.
-        recovery_context = dict(operation, command_generation=getattr(self.material, "_command_generation", 0))
-        if not self.material._filament_context_valid(recovery_context, self.material.printer.get_reactor().monotonic()):
-            raise gcmd.error("Filament recovery requires an idle printer: " + getattr(self.material, "_filament_context_refusal", "context admission was not confirmed"))
-        if self.material._material_operation_active("toolhead_operation"):
-            raise gcmd.error("Resolve the toolhead operation first")
+        operation = self.filament_operation
+        if operation.get("state") == "running":
+            raise gcmd.error("Load or Unload is running. Press Stop first.")
         heater = "extruder" if head == 0 else "extruder%d" % head
         if self.material.printer.lookup_object(heater, None) is None:
-            raise gcmd.error("Physical head is unavailable")
+            raise gcmd.error("Head %d is not installed" % (head + 1))
         run = self.material.printer.lookup_object("gcode").run_script_from_command
-        operation.update(phase="draining", steps=[
-            {"phase": "draining", "label": "Wait for motion to stop"},
-            {"phase": "cooling", "label": "Turn heater off"},
-            {"phase": "verifying", "label": "Verify filament and attachment sensors"}])
         errors = []
-        failed_phase = None
-        # No feed, tool-change, homing or retry of the original sequence. Even
-        # if draining fails, still attempt to stop this operation's heater.
         try:
             run("M400")
         except Exception as error:
-            errors.append("motion stop: " + str(error))
-            failed_phase = "draining"
-        operation["phase"] = "cooling"
+            errors.append("motion did not stop: " + str(error))
         try:
             run("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % heater)
-            now = self.material.printer.get_reactor().monotonic()
-            if self.material.printer.lookup_object(heater).get_status(now).get("target") != 0:
-                raise ValueError("heater target is not zero")
         except Exception as error:
-            errors.append("heater off: " + str(error))
-            failed_phase = failed_phase or "cooling"
-        operation["phase"] = "verifying"
-        try:
-            now = self.material.printer.get_reactor().monotonic()
-            if not self.material._filament_context_valid(recovery_context, now):
-                raise ValueError("printer became busy: " + getattr(self.material, "_filament_context_refusal", "context admission was not confirmed"))
-            attachment = self.material._attachment(now)
-            if attachment.get("state") not in ("attached", "empty"):
-                raise ValueError("head attachment sensors disagree")
-            presence = self.material._sensor_filament_status(now)[operation["head"]]["state"]
-            if presence not in ("loaded", "empty"):
-                raise ValueError("filament sensor is unavailable")
-        except Exception as error:
-            errors.append("sensor verification: " + str(error))
-            failed_phase = failed_phase or "verifying"
+            errors.append("heater off failed: " + str(error))
+        now = self.material.printer.get_reactor().monotonic()
+        presence = self.material._sensor_filament_status(now, include_identity=False).get(
+            "h%d" % head, {}).get("state")
+        if operation.get("head") == "h%d" % head and operation.get("state") in ("unknown", "failed"):
+            operation.update(state="failed", recovered=True, phase="stopped", recovery_presence=presence)
         if errors:
-            # Later safety cleanup is still attempted, but must not make an
-            # earlier failed stage appear completed in the progress display.
-            operation.update(phase=failed_phase, message="Recovery not confirmed: " + "; ".join(errors))
-            self._record_filament_result()
-            raise gcmd.error(operation["message"])
-        confirmed = self.material._loaded_filament_status(now).get(operation["head"], {}).get("state") == "loaded"
-        operation.update(state="failed", recovered=True, phase="stopped",
-                         recovery_presence=presence, recovery_attachment=attachment,
-                         message=("Stopped. Filament remains loaded." if confirmed else
-                                  "Stopped. Filament is present; complete Load before printing." if presence == "loaded" else
-                                  "Stopped. Head is empty."))
-        self._record_filament_result()
-        gcmd.respond_info(operation["message"])
+            raise gcmd.error("Head %d: %s" % (head + 1, "; ".join(errors)))
+        message = ("Head %d stopped; heater off. Filament is present." if presence == "loaded"
+                   else "Head %d stopped; heater off. Head is empty." if presence == "empty"
+                   else "Head %d stopped; heater off.") % (head + 1)
+        if operation.get("head") == "h%d" % head:
+            operation["message"] = message
+        gcmd.respond_info(message)
 
 
     def _filament_checkpoint(self, phase):
-        scope = getattr(self, '_boundary_scope', None)
-        if scope is not None and (scope['actor'] is not scope['current_actor']() or not self._scope_owned(scope)):
-            raise ValueError('Filament service owner changed before the next phase')
         self.filament_operation["phase"] = phase
-        self._record_filament_result()
         if self.filament_operation.get("cancel_requested"):
             raise FilamentCancelled("Filament operation cancelled")
-        if self.filament_operation.get("pause_origin") and not self.material._filament_context_valid(
-                self.filament_operation, self.material.printer.get_reactor().monotonic()):
-            raise ValueError("Paused print context changed during filament service: " + getattr(self.material, "_filament_context_refusal", "context admission was not confirmed"))
 
 
     @staticmethod
@@ -370,14 +240,7 @@ class FilamentService:
         return getcurrent()
 
     def _scope_owned(self, scope, check_generation=True):
-        operation = self.filament_operation
-        return (operation is scope['operation'] and operation.get('id') == scope['id']
-                and operation.get('head') == scope['head']
-                and operation.get('session') == scope['session']
-                and self.material.session_id == scope['session']
-                and (not check_generation or getattr(self.material, '_command_generation', 0) == scope['generation'])
-                and all(self.material.printer.lookup_object(owner, None) is captured
-                        for owner, captured in scope['owners']))
+        return scope is not None and self.filament_operation is scope['operation']
 
     def wait_owner(self):
         scope = getattr(self, '_boundary_scope', None)
@@ -385,19 +248,11 @@ class FilamentService:
                 and self._scope_owned(scope) and self.filament_operation.get('state') == 'running'
                 else None)
 
-    def _cleanup_scope_owned(self, scope):
-        if scope is None or self._scope_owned(scope):
-            return True
-        if self.filament_operation is scope['operation']:
-            self.filament_operation.update(state="unknown", message="Filament owner changed; stopping and heater state need verification")
-        return False
-
     def check_operation_boundary(self, label):
+        """Unwind nested homing at a safe boundary after Stop."""
         scope = getattr(self, '_boundary_scope', None)
         if scope is None or scope['actor'] is not scope['current_actor']():
             return
-        if not self._scope_owned(scope):
-            raise getattr(self.material.printer, 'command_error', ValueError)('Filament service owner changed at operation boundary')
         operation = self.filament_operation
         if operation.get('state') != 'running' or not operation.get('cancel_requested'):
             return
@@ -413,11 +268,7 @@ class FilamentService:
         current_actor = self._current_actor
         operation = self.filament_operation
         previous = getattr(self, '_boundary_scope', None)
-        self._boundary_scope = dict(operation=operation, id=operation.get('id'),
-            head=operation.get('head'), session=self.material.session_id,
-            generation=getattr(self.material, '_command_generation', 0),
-            actor=current_actor(), current_actor=current_actor,
-            owners=tuple((owner, self.material.printer.lookup_object(owner, None)) for owner in ('openace', 'AFC')))
+        self._boundary_scope = dict(operation=operation, actor=current_actor(), current_actor=current_actor)
         try:
             if plan.get("pause_origin"):
                 self.material._pause_origin.update(serviced=True, ready=False)
@@ -425,102 +276,193 @@ class FilamentService:
                     self.material._pause_origin["fault"]["service_required"].add(plan["head"])
             return self._execute_filament_impl(gcmd, head, action, plan)
         finally:
-            scope = self._boundary_scope
-            owned = self._scope_owned(scope)
             self._boundary_scope = previous
             binding = getattr(self.material, "_openace_filament_cancel", None)
-            if owned and binding is not None and self.filament_operation.get("state") == "unknown":
-                self.material._openace_filament_recovery = binding
-                self.filament_operation["openace_recovery_supported"] = True
             if binding is None or binding.get("operation") is operation:
                 self.material._openace_filament_cancel = None
             if self.filament_operation is operation:
                 self.filament_operation.pop("openace_cancel_supported", None)
-                self._record_filament_result()
 
 
     def _execute_filament_impl(self, gcmd, head, action, plan):
         if plan.get("owner") == "openace":
-            steps = ([{"phase": "heating", "label": "Mount and heat head"},
-                      {"phase": "inserting", "label": "Insert filament"},
-                      {"phase": "feeding", "label": "Load filament"}] if plan.get("direct") else
-                     [{"phase": "feeding", "label": "Load filament via openACE" if action == "load" else "Unload filament via openACE"}])
-            steps.append({"phase": "verifying", "label": "Verify filament state"})
-            self.filament_operation.update(steps=steps, phase=steps[0]["phase"])
+            return self.material._execute_legacy_openace_filament(gcmd, head, action, plan)
+        if plan.get("metadata_owner") == "openace":
+            return self.material._execute_managed_manual_filament(gcmd, head, action, plan)
+        return self.material._execute_manual_filament(gcmd, head, action, plan)
+
+
+
+
+    def _execute_legacy_openace_filament(self, gcmd, head, action, plan):
+        """Compatibility dispatch, separate from the WM physical procedure."""
+        steps = [{"phase": "feeding", "label": "Load filament via openACE" if action == "load" else "Unload filament via openACE"}]
+        steps.append({"phase": "verifying", "label": "Verify filament state"})
+        self.material.filament_operation.update(steps=steps, phase=steps[0]["phase"])
+        try:
+            run = self.material.printer.lookup_object("gcode").run_script_from_command
+            owner = self.material.printer.lookup_object("openace")
+            owner_operation = "select T%d" % plan["tool"] if action == "load" else "unload " + plan["head"]
+            binding = {"owner": owner, "operation": self.material.filament_operation,
+                       "plan": plan, "active": False, "owner_operation": owner_operation}
+            progress = self.material.printer.lookup_object("openace_progress", None)
+            has_progress = progress is not None
+            binding["scoped_stop"] = has_progress and callable(getattr(owner, "stop_operation", None))
+            if binding["scoped_stop"] or (not has_progress and callable(getattr(owner, "abort_operation", None))):
+                self.material._openace_filament_cancel = binding
+                self.material.filament_operation["openace_cancel_supported"] = True
+            def checkpoint():
+                if self.material.filament_operation.get("cancel_requested"):
+                    raise FilamentCancelled("openACE filament stop requested")
+            def owner_command(command):
+                checkpoint()
+                binding["active"] = True
+                try:
+                    run(command)
+                finally:
+                    binding["active"] = False
+                checkpoint()
+            command = ("OPENACE_SELECT TOOL=%d" % plan["tool"]) if action == "load" else "OPENACE_UNLOAD HEAD=" + plan["head"]
+            if has_progress:
+                command += " ID=" + self.material.filament_operation["id"]
+            dispatch_error = None
             try:
-                run = self.material.printer.lookup_object("gcode").run_script_from_command
-                owner = self.material.printer.lookup_object("openace")
-                owner_operation = ("openace_load_direct " + plan["head"] if plan.get("direct") else
-                                   "select T%d" % plan["tool"] if action == "load" else "unload " + plan["head"])
-                binding = {"owner": owner, "operation": self.filament_operation,
-                           "plan": plan, "active": False, "owner_operation": owner_operation}
-                if callable(getattr(owner, "abort_operation", None)):
-                    self.material._openace_filament_cancel = binding
-                    self.filament_operation["openace_cancel_supported"] = True
-                def checkpoint():
-                    if self.filament_operation.get("cancel_requested"):
-                        raise FilamentCancelled("openACE filament stop requested")
-                def owner_command(command):
-                    checkpoint()
-                    binding["active"] = True
-                    try:
-                        run(command)
-                    finally:
-                        binding["active"] = False
-                    checkpoint()
-                if plan.get("direct"):
-                    self.filament_operation.update(message="Mounting and heating the head")
-                    owner_command("OPENACE_LOAD_DIRECT HEAD=%s TEMP=%.3f" % (plan["head"], plan["target"]))
-                    self.filament_operation.update(phase="inserting", message="Insert filament into Head %d" % (head + 1))
-                    reactor = self.material.printer.get_reactor(); deadline = reactor.monotonic() + 180
-                    while True:
-                        checkpoint()
-                        self.material._openace_filament_context(plan, reactor.monotonic())
-                        if self.material._sensor_filament_status(reactor.monotonic())[plan["head"]]["state"] == "loaded":
-                            break
-                        if reactor.monotonic() >= deadline:
-                            raise ValueError("No filament detected; loading timed out")
-                        reactor.pause(reactor.monotonic() + .25)
-                    self.filament_operation.update(phase="feeding", message="Loading filament")
-                    owner_command("OPENACE_LOAD_DIRECT HEAD=%s DONE=1" % plan["head"])
-                else:
-                    owner_command(("OPENACE_SELECT TOOL=%d" % plan["tool"]) if action == "load" else "OPENACE_UNLOAD HEAD=" + plan["head"])
-                self.filament_operation["phase"] = "verifying"
-                ace = self.material.printer.lookup_object("openace").get_status(self.material.printer.get_reactor().monotonic())
-                actual = ace.get("loaded", {}).get(plan["head"], {})
-                completed = (actual.get("state") == "loaded" and actual.get("verified") is True
-                             and actual.get("destination") == plan["destination"]
-                             and isinstance(actual.get("identity"), dict)
-                             and all(actual["identity"].get(field) == plan["identity"].get(field)
-                                     for field in ("material", "color"))) if action == "load" else actual.get("state") == "empty"
-                if (ace.get("session_id") != plan["ace_session"]
-                        or "operation" not in ace or ace["operation"] is not None or not completed):
-                    raise gcmd.error("openACE %s completion is not confirmed" % action)
-            except Exception:
-                if self.filament_operation.get("cancel_requested"):
-                    try:
-                        self.material._finish_openace_filament_stop(plan, head)
-                    except Exception as error:
-                        self.filament_operation.update(state="unknown", message="Stop not confirmed: " + str(error))
-                        raise
-                    return
-                if plan.get("direct"):
-                    try:
-                        # Do not cool a replacement job or owner's heater.
-                        self.material._openace_filament_context(plan, self.material.printer.get_reactor().monotonic())
-                        run("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % ("extruder" if head == 0 else "extruder%d" % head))
-                    except Exception:
-                        pass
-                self.filament_operation.update(state="unknown", message="openACE filament outcome uncertain; inspect backend recovery state")
+                owner_command(command)
+            except FilamentCancelled:
                 raise
-            self.filament_operation.update(state="complete", message="openACE verified the selected source loaded" if action == "load" else "openACE reports the head empty")
-            gcmd.respond_info(self.filament_operation["message"])
+            except Exception as error:
+                dispatch_error = error
+            self.material.filament_operation["phase"] = "verifying"
+            now = self.material.printer.get_reactor().monotonic()
+            outcome, message = None, ""
+            if has_progress:
+                publication = progress.get_status(now)
+                result = publication.get("operation") if publication.get("schema") == 1 else None
+                if isinstance(result, dict) and result.get("id") == self.material.filament_operation["id"]:
+                    outcome, message = result.get("result"), result.get("message") or ""
+            if outcome in ("failed", "paused", "stopped"):
+                self.material.filament_operation.update(
+                    state="failed", message=message or "openACE " + action + " " + outcome,
+                    stopped=outcome == "stopped")
+                gcmd.respond_info(self.material.filament_operation["message"])
+                return
+            # Otherwise openACE's own record or the head sensor tells what happened.
+            presence = self.material._sensor_filament_status(now, include_identity=False).get(
+                plan["head"], {}).get("state")
+            recorded = (owner.get_status(now).get("loaded", {}).get(plan["head"], {})
+                        if callable(getattr(owner, "get_status", None)) else {})
+            recorded_done = (recorded.get("state") == "loaded" and recorded.get("verified") is True
+                             if action == "load" else recorded.get("state") == "empty")
+            done = (outcome == "complete" or recorded_done
+                    or presence == ("loaded" if action == "load" else "empty"))
+            if not done:
+                if dispatch_error is not None:
+                    raise dispatch_error
+                raise ValueError("Head %d: the %s did not finish; the head sensor %s filament."
+                                 % (head + 1, action, "shows no" if presence == "empty" else "still shows"))
+        except Exception as error:
+            if self.material.filament_operation.get("cancel_requested"):
+                self.material._finish_openace_filament_stop(plan, head)
+                return
+            self.material.filament_operation.update(state="failed", message=str(error))
+            raise
+        self.material.filament_operation.update(state="complete", message="Filament loaded." if action == "load" else "Filament unloaded.")
+        gcmd.respond_info(self.material.filament_operation["message"])
+        return
+
+
+
+    def _execute_managed_manual_filament(self, gcmd, head, action, plan):
+        """WM does the physical work for a hand-fed head, then reports it to openACE."""
+        return self._execute_direct_manual_filament(gcmd, head, action, plan)
+
+    def _execute_direct_manual_filament(self, gcmd, head, action, plan):
+        operation = self.material.filament_operation
+        operation.update(direct_report=True, physical_owner="wm", metadata_owner="openace",
+                         action=action, metadata_context=copy.deepcopy(plan["metadata_context"]))
+        if plan.get("paused_direct"):
+            operation["paused_direct"] = True
+        self.material._execute_manual_filament(gcmd, head, action, plan)
+        try:
+            self._report_direct_manual_completion(operation)
+        except Exception as error:
+            logging.exception("openACE hand-fed report failed")
+            operation.update(metadata_error=str(error),
+                             message=operation.get("message", "") + " openACE was not told: " + str(error))
+        gcmd.respond_info(operation["message"])
+
+    def _report_direct_manual_completion(self, operation):
+        """Tell openACE what the finished procedure did (OPENACE_*_DIRECT)."""
+        receipt = operation.get("physical_outcome", {})
+        head, action = operation["head"], operation["action"]
+        if receipt.get("completed") is not True or receipt.get("action") != action:
             return
+        if receipt.get("metadata_reported") is True:
+            return
+        adapter = getattr(getattr(self.material, "_extruder_service", None), "ace", None)
+        if adapter is None or not getattr(adapter, "direct_report_available", False):
+            return  # This openACE has no hand-fed report command; nothing to tell.
+        adapter.report_direct_completion(head, action)
+        receipt["metadata_reported"] = True
+        operation.pop("metadata_error", None)
+
+    def _execute_manual_filament(self, gcmd, head, action, plan):
+        """WM-owned preparation, heating, insertion, feed/withdrawal and finish.
+
+        The caller admits the operation and supplies the reviewed recipe. This
+        procedure does not delegate physical work to a filament manager.
+        """
+        managed = plan.get("metadata_owner") == "openace"
+        if managed:
+            self.material.filament_operation.update(physical_owner="wm", metadata_owner="openace",
+                metadata_context=copy.deepcopy(plan["metadata_context"]))
+        def extrusion(sequence):
+            try:
+                from .wm_material import run_standalone_extrusion_sequence
+            except ImportError:
+                from wm_material import run_standalone_extrusion_sequence
+            try:
+                if managed:
+                    result = wmp_printer_motion.run_extrusion_recipe(self.material.printer, sequence)
+                else:
+                    result = run_standalone_extrusion_sequence(self.material.printer, sequence)
+            except Exception as error:
+                result = getattr(error, "motion_result", None)
+                if isinstance(result, dict):
+                    self.material.filament_operation["motion_result"] = copy.deepcopy(result)
+                raise
+            if isinstance(result, dict):
+                self.material.filament_operation["motion_result"] = copy.deepcopy(result)
+        def presence(now):
+            records = (self.material._sensor_filament_status(now, include_identity=False) if managed
+                       else self.material._sensor_filament_status(now))
+            return records[plan["head"]]["state"]
+        def presence_or_none(now):
+            try:
+                return presence(now)
+            except Exception:
+                return None
+        heater = "extruder" if head == 0 else "extruder%d" % head
+        paused_direct = plan.get("paused_direct", False)
+        heat_here = paused_direct
+        if plan.get("heat_here"):
+            # The in-place recipe heats the nozzle itself unless it is hot already.
+            state = self.material.printer.lookup_object(heater).get_status(
+                self.material.printer.get_reactor().monotonic())
+            temperature = state.get("temperature")
+            heat_here = not (state.get("can_extrude") is True and state.get("target") == plan["target"]
+                             and isinstance(temperature, (int, float)) and abs(temperature - plan["target"]) <= 5)
+        heats_nozzle = "service" in plan or heat_here
+        # Hand-fed Load waits for the filament at the head sensor and checks
+        # it afterwards; the legacy in-place recipe feeds at once.
+        sensed_load = action == "load" and ("service" in plan or paused_direct)
+        heater = "extruder" if head == 0 else "extruder%d" % head
         steps = []
         if "service" in plan:
             steps.extend(service_progress_steps(head, plan["service"]))
+        if heats_nozzle:
             steps.append(("heating", "Wait for nozzle temperature"))
-            if action == "load":
+            if sensed_load:
                 steps.append(("inserting", "Insert filament"))
         steps.append(("feeding", "Feed filament" if action == "load" else "Retract filament"))
         if action == "load":
@@ -531,43 +473,58 @@ class FilamentService:
             returning = dict(plan["service"], needs_home=False, attachment={"head": "h%d" % head})
             steps.extend(service_progress_steps(plan["service"]["return_head"], returning, "returning"))
         steps.append(("finishing", "Finish and turn heater off"))
-        self.filament_operation["steps"] = [{"phase": phase, "label": label} for phase, label in steps]
+        if plan.get("direct_report") and action == "unload":
+            steps.append(("removing", "Remove filament"))
+        self.material.filament_operation["steps"] = [{"phase": phase, "label": label} for phase, label in steps]
         try:
-            self._filament_checkpoint(steps[0][0])
+            self.material._filament_checkpoint(steps[0][0])
             if "service" in plan:
                 self.material._prepare_service(head, dict(plan["service"], heat_target=plan["target"]))
+            if heat_here:
+                self.material.printer.lookup_object("gcode").run_script_from_command(
+                    "SET_HEATER_TEMPERATURE HEATER=%s TARGET=%g" % (heater, plan["target"]))
+            if heats_nozzle:
                 self._filament_checkpoint("heating")
-                heater = "extruder" if head == 0 else "extruder%d" % head
                 self.filament_operation.update(message="Heating Head %d" % (head + 1))
                 reactor = self.material.printer.get_reactor(); heat_deadline = reactor.monotonic() + 300
                 while True:
-                    self._filament_checkpoint("heating")
+                    self.material._filament_checkpoint("heating")
                     state = self.material.printer.lookup_object(heater).get_status(reactor.monotonic())
-                    if state.get("target") != plan["target"] or not self.material._filament_context_valid(plan, reactor.monotonic()):
-                        raise ValueError("Heating cancelled or printer became busy: " + ("heater target=%s; expected %s" % (repr(state.get("target"))[:80], repr(plan["target"])[:80]) if state.get("target") != plan["target"] else getattr(self.material, "_filament_context_refusal", "context admission was not confirmed")))
+                    if state.get("target") != plan["target"]:
+                        raise ValueError("Head %d heater target was changed; press %s again to continue."
+                                         % (head + 1, action.capitalize()))
                     if abs(state.get("temperature", 0) - plan["target"]) <= 3 and state.get("can_extrude"):
                         break
                     if reactor.monotonic() >= heat_deadline:
-                        raise ValueError("Nozzle heating timed out")
+                        raise ValueError("Head %d did not reach %d C in 5 minutes. Check the heater, then press %s again."
+                                         % (head + 1, plan["target"], action.capitalize()))
                     reactor.pause(reactor.monotonic() + .25)
-                if action == "load":
-                    self.filament_operation.update(message="Insert filament into Head %d" % (head + 1))
+                if sensed_load:
+                    self.material.filament_operation.update(message="Insert filament into Head %d" % (head + 1))
                     reactor = self.material.printer.get_reactor()
                     deadline = reactor.monotonic() + 180
-                    while self.material._sensor_filament_status(reactor.monotonic())[plan["head"]]["state"] != "loaded":
-                        self._filament_checkpoint("inserting")
+                    while presence(reactor.monotonic()) != "loaded":
+                        self.material._filament_checkpoint("inserting")
                         if reactor.monotonic() >= deadline:
-                            raise ValueError("No filament detected; loading timed out")
+                            raise ValueError("No filament detected at Head %d in 3 minutes. Insert it and press Load again." % (head + 1))
                         reactor.pause(reactor.monotonic() + .25)
-                if not self.material._filament_context_valid(plan, reactor.monotonic()) or self.material._attachment(reactor.monotonic()) != {"state": "attached", "head": plan["head"]}:
-                    raise ValueError("Printer or attachment changed before extrusion")
+                if self.material._attachment(reactor.monotonic()) != {"state": "attached", "head": plan["head"]}:
+                    raise ValueError("Head %d is no longer mounted. Mount it and press %s again." % (head + 1, action.capitalize()))
                 if self.material.printer.lookup_object("toolhead").get_status(reactor.monotonic()).get("extruder") != heater:
-                    raise ValueError("Active extruder changed before feeding")
+                    raise ValueError("Head %d is no longer the active extruder. Press %s again." % (head + 1, action.capitalize()))
                 if self.material.printer.lookup_object(heater).get_status(reactor.monotonic()).get("target") != plan["target"]:
-                    raise ValueError("Heating cancelled")
-                self.filament_operation.update(message="Loading filament" if action == "load" else "Unloading filament")
-            self._filament_checkpoint("feeding")
-            sequence = "G1 E%g F400" % plan.get("feed_mm", 55.) if action == "load" else "_TIP_SHAPE_MOVES CLASS=" + plan["class"]
+                    raise ValueError("Head %d heater target was changed; press %s again to continue."
+                                     % (head + 1, action.capitalize()))
+                self.material.filament_operation.update(message="Loading filament" if action == "load" else "Unloading filament")
+            self.material._filament_checkpoint("feeding")
+            # This procedure handles hand-fed filament. Installing openACE must
+            # not activate feeder assistance inside its withdrawal macro.
+            if action == "load":
+                sequence = "G1 E%g F400" % plan.get("feed_mm", 55.)
+            else:
+                # Continue past the shaped tip so the tail clears the drive gears.
+                sequence = "_TIP_SHAPE_MOVES CLASS=%s ACE_ASSIST=0\nG1 E-%g F400" % (
+                    plan["class"], HANDFED_UNLOAD_CLEARANCE_MM)
             if action == "load":
                 # Persist uncertainty before dispatch: a partial feed may leave
                 # both materials in the hotend even if the command raises.
@@ -576,29 +533,30 @@ class FilamentService:
                 # Once explicit withdrawal begins, the old loaded confirmation
                 # is no longer trustworthy, even if the process dies mid-move.
                 # Keep identity; inlet presence alone must never restore it.
-                self.material._set_filament_loaded(plan["head"], False)
-            self.material._run_filament_extrusion(self.material.printer, sequence)
+                if not managed:
+                    self.material._set_filament_loaded(plan["head"], False)
+            extrusion(sequence)
             if action == "unload":
-                self.material._set_filament_loaded(plan["head"], False)
+                if not managed:
+                    self.material._set_filament_loaded(plan["head"], False)
             else:
-                if "service" in plan and self.material._sensor_filament_status(self.material.printer.get_reactor().monotonic())[plan["head"]]["state"] != "loaded":
-                    raise ValueError("Filament sensor does not confirm loading")
+                if sensed_load and presence(self.material.printer.get_reactor().monotonic()) != "loaded":
+                    raise ValueError("Head %d sensor shows no filament after feeding. Check the filament path, then press Load again." % (head + 1))
                 # Confirm loaded only after purge/wipe and final checks. A
                 # stopped partial Load is present, but not ready for printing.
-                self._filament_checkpoint("purging")
-                self.filament_operation.update(message="Purging nozzle")
-                self.material._run_filament_extrusion(self.material.printer, "G1 E%g F400" % plan.get("purge_mm", 50.))
+                self.material._filament_checkpoint("purging")
+                self.material.filament_operation.update(message="Purging nozzle")
+                extrusion("G1 E%g F400" % plan.get("purge_mm", 50.))
                 self.material._record_hotend_material(plan["head"], plan["identity"], purged=True)
                 if "service" in plan:
-                    self._filament_checkpoint("wiping")
-                    self.filament_operation.update(message="Wiping nozzle")
+                    self.material._filament_checkpoint("wiping")
+                    self.material.filament_operation.update(message="Wiping nozzle")
                     now = self.material.printer.get_reactor().monotonic()
                     th = self.material.printer.lookup_object("toolhead").get_status(now)
-                    if (not self.material._filament_context_valid(plan, now)
-                            or self.material._attachment(now) != {"state": "attached", "head": plan["head"]}
+                    if (self.material._attachment(now) != {"state": "attached", "head": plan["head"]}
                             or th.get("extruder") != heater
                             or not all(axis in th.get("homed_axes", "") for axis in "xy")):
-                        raise ValueError("Printer or attachment changed before wiping")
+                        raise ValueError("Head %d moved or lost homing before the nozzle wipe. Wipe it by hand or press Load again." % (head + 1))
                     self.material.printer.lookup_object("gcode").run_script_from_command("WIPE_NOZZLE XY_ONLY=1\nM400")
                     self.material.log_dock_xy("load_wipe_complete", head)
             if plan.get("service", {}).get("return_head") is not None:
@@ -607,51 +565,44 @@ class FilamentService:
                 now = self.material.printer.get_reactor().monotonic()
                 return_head = plan["service"]["return_head"]
                 returning = self.material._service_context(return_head, now)
-                for field, indices in (("positions", "dock_heads"), ("offsets", "offset_heads")):
-                    if any(returning[field][index] != plan["service"][field][index]
-                           for index in set(returning[indices]) | set(plan["service"][indices])):
-                        raise ValueError("Calibration changed before returning the paused head")
-                if returning["probe"] != plan["service"]["probe"]:
-                    raise ValueError("Probe reference changed before returning the paused head")
                 if returning["attachment"] != {"state": "attached", "head": plan["head"]}:
-                    raise ValueError("Service head attachment changed before return")
+                    raise ValueError("Head %d is no longer mounted. Mount Head %d, then press Resume."
+                                     % (head + 1, return_head + 1))
                 returning["restore_offset"] = plan["service"]["return_offset"]
                 self.material._prepare_service(return_head, returning, phase_name="returning")
-            self._filament_checkpoint("finishing")
-            if "service" in plan:
+            self.material._filament_checkpoint("finishing")
+            if heats_nozzle:
                 self.material.printer.lookup_object("gcode").run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % heater)
                 if self.material.printer.lookup_object(heater).get_status(self.material.printer.get_reactor().monotonic()).get("target") != 0:
                     raise ValueError("Heater shutdown is not confirmed")
-                if action == "load" and self.material._sensor_filament_status(self.material.printer.get_reactor().monotonic())[plan["head"]]["state"] != "loaded":
-                    raise ValueError("Filament sensor does not confirm completion")
-            self.material._set_filament_loaded(plan["head"], action == "load")
+                if sensed_load and presence(self.material.printer.get_reactor().monotonic()) != "loaded":
+                    raise ValueError("Head %d sensor shows no filament after loading. Check the filament path, then press Load again." % (head + 1))
+            if plan.get("direct_report") and action == "unload":
+                reactor = self.material.printer.get_reactor()
+                deadline = reactor.monotonic() + 180
+                self.material.filament_operation.update(message="Remove filament from Head %d" % (head + 1))
+                self._filament_checkpoint("removing")
+                while presence(reactor.monotonic()) != "empty":
+                    if reactor.monotonic() >= deadline or self.material.filament_operation.get("cancel_requested"):
+                        break
+                    reactor.pause(reactor.monotonic() + .25)
+            if not managed:
+                self.material._set_filament_loaded(plan["head"], action == "load")
+            else:
+                # This is WM's physical receipt, not a write to openACE's
+                # loaded-source bookkeeping or permission to resume a print.
+                self.material.filament_operation["physical_outcome"] = {
+                    "action": action, "completed": True, "metadata_reported": False}
         except Exception as error:
             cancelled = isinstance(error, FilamentCancelled) or getattr(error, 'wmp_filament_cancel', False) is True
-            scope = getattr(self, '_boundary_scope', None)
-            # Shared tool faults deliberately retire their own queued macro
-            # generation. That single, tagged transition keeps this same
-            # operation's cool-down authority; replacement owners do not.
-            fault = getattr(error, 'wmp_toolchange_fault', None)
-            if (scope is not None and self._scope_owned(scope, check_generation=False)
-                    and isinstance(fault, tuple) and len(fault) == 2
-                    and fault[0] in (-2, -3, -5)
-                    and getattr(self.material, '_command_generation', 0) == scope['generation'] + 1):
-                saved = self.material.printer.lookup_object('save_variables').get_status(
-                    self.material.printer.get_reactor().monotonic()).get('variables', {})
-                if saved.get('fail_flag') == fault[0]:
-                    scope['generation'] += 1
-            if not self._cleanup_scope_owned(scope):
-                raise
             # A caught exception proves dispatch returned, not that queued moves
-            # drained. Only release the UI for an operator check after M400.
+            # drained. Drain before reporting, then always turn the heater off.
             state = "unknown"
             try:
                 self.material.printer.lookup_object("gcode").run_script_from_command("M400")
                 state = "failed"
             except Exception:
                 pass
-            if not self._cleanup_scope_owned(scope):
-                raise
             if cancelled and state == "failed":
                 try:
                     from .wmp_stop_points import finish_cancelled_toolchange
@@ -660,31 +611,157 @@ class FilamentService:
                 try:
                     self.filament_operation['toolchange_cleanup'] = 'unconfirmed'
                     self.filament_operation['toolchange_cleanup'] = finish_cancelled_toolchange(
-                        self.material.printer,
-                        lambda: scope is not None and self._scope_owned(scope))
+                        self.material.printer, lambda: True)
                 except Exception as cleanup_error:
-                    state = "unknown"
                     self.filament_operation['toolchange_cleanup_error'] = str(cleanup_error)
-            if "service" in plan or cancelled:
-                try:
-                    self.material.printer.lookup_object("gcode").run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % ("extruder" if head == 0 else "extruder%d" % head))
-                    if self.material.printer.lookup_object("extruder" if head == 0 else "extruder%d" % head).get_status(self.material.printer.get_reactor().monotonic()).get("target") != 0:
-                        state = "unknown"
-                except Exception:
-                    state = "unknown"
-            if not self._cleanup_scope_owned(scope):
-                raise
-            self.filament_operation.update(state=state, cancelled=cancelled,
-                message=("Cancelled; inspect filament before another operation" if cancelled and state == "failed" else
-                         "Procedure interrupted; stopping and heater state need verification" if state == "unknown" else
-                         str(error) + "; inspect filament before another operation"), error=str(error))
+            heater_off = True
+            try:
+                self.material.printer.lookup_object("gcode").run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % heater)
+                if self.material.printer.lookup_object(heater).get_status(self.material.printer.get_reactor().monotonic()).get("target") != 0:
+                    heater_off = False
+            except Exception:
+                heater_off = False
+            if not heater_off:
+                state = "unknown"
+            if self.material.filament_operation.get("motion_result", {}).get("parser") in ("failed", "unknown"):
+                state = "unknown"
+            now = self.material.printer.get_reactor().monotonic()
+            sensor_state = presence_or_none(now)
+            sensed = (" Filament is at the head sensor." if sensor_state == "loaded" else
+                      " The head sensor shows no filament." if sensor_state == "empty" else "")
+            heat = " Heater is off." if heater_off else " Turn the Head %d heater off." % (head + 1)
+            self.material.filament_operation.update(state=state, cancelled=cancelled,
+                message=(("Stopped." if cancelled else str(error).rstrip(".") + ".") + heat + sensed),
+                error=str(error))
             raise
         if plan.get("pause_origin"):
-            if not self.material._filament_context_valid(plan, self.material.printer.get_reactor().monotonic()):
-                self.filament_operation.update(state="failed", message="Paused context changed at completion")
-                raise gcmd.error("Paused context changed at completion")
             self.material._pause_origin["ready"] = action == "load"
-        self.filament_operation.update(state="complete", message="Filament loaded." if action == "load" else "Filament unloaded. Please remove filament.")
-        gcmd.respond_info(self.filament_operation["message"])
+        message = "Filament loaded." if action == "load" else "Filament unloaded."
+        if action == "unload" and not plan.get("direct_report"):
+            message += " Please remove filament."
+        self.material.filament_operation.update(state="complete", message=message)
+        if not managed:
+            gcmd.respond_info(self.material.filament_operation["message"])
 
+
+
+    def _manual_filament_recipe(self, head, action, identity):
+        """WM physical recipe policy; metadata ownership stays with the caller.
+
+        This does not admit or execute an operation. It accepts the selected
+        identity without consulting WM's editable filament profile store.
+        """
+        if action not in ("load", "unload") or type(head) is not int or not 0 <= head <= 3:
+            raise ValueError("Invalid filament procedure")
+        key = "h%d" % head
+        material = identity["material"].upper()
+        temperatures = {name.upper(): temp for name, temp in MATERIALS}
+        recipe_material = material if material in temperatures else material_family(identity)
+        if recipe_material not in temperatures:
+            raise ValueError("No supported %s recipe for %s" % (action, identity["material"]))
+        # Match the existing shaping classes. Do not derive a physical head
+        # from box_modify or use the logical M104/M109 handlers here.
+        base = material_family(identity)
+        base = {"PCTG": "PETG", "PA6": "PA", "PA12": "PA"}.get(base, base)
+        cls = "soft" if base in ("TPU", "TPE") else "petg" if base in ("PETG", "PET") else "abs" if base in ("ABS", "ASA", "HIPS", "WOOD") else "pla"
+        # Both directions service the same material. An unrelated unload table
+        # can leave PETG too cold despite a higher configured spool temperature.
+        target = temperatures[recipe_material]
+        if identity.get("nozzle_temp", 0) > 0:
+            target = identity["nozzle_temp"]
+        previous_material, transition_note = None, ""
+        if action == "load":
+            previous_material = self.material._hotend_material_history().get(key)
+            target, transition_note = transition_temperature(identity, previous_material, target)
+        minimum, maximum = identity.get("nozzle_temp_min", 0), identity.get("nozzle_temp_max", 0)
+        if action == "load" and material in GENERIC_NOZZLE_RANGES:
+            minimum, maximum = GENERIC_NOZZLE_RANGES[material]
+        if action == "unload":
+            # Use the existing shaping class at a spool-supported temperature.
+            # Bounds constrain the recipe, not the spool's load target.
+            if minimum:
+                target = max(target, minimum)
+            if maximum:
+                target = min(target, maximum)
+        if minimum and target < minimum:
+            raise ValueError("%s requires %g C; filament minimum is %g C" % (action.capitalize(), target, minimum))
+        if maximum and target > maximum:
+            raise ValueError("%s requires %g C; filament maximum is %g C" % (action.capitalize(), target, maximum))
+        result = {"target": target, "class": cls}
+        if action == "load":
+            result.update(previous_material=copy.deepcopy(previous_material), transition_note=transition_note,
+                          temperature_description="Load temperature: %g C." % target)
+            if transition_note:
+                result["temperature_description"] += " " + transition_note
+            normal_purge = getattr(self.material, "load_purge_mm", 50.)
+            cross_material = cross_family_purge(identity, previous_material)
+            purge = getattr(self.material, "cross_material_purge_mm", normal_purge) if cross_material else normal_purge
+            result.update(feed_mm=getattr(self.material, "load_feed_mm", 55.), purge_mm=purge,
+                          purge_source="cross_material" if cross_material else "same_family")
+        return result
+
+
+
+    @staticmethod
+    def _handfed_recipe_identity(assignment):
+        """Project metadata into the existing WM physical recipe/history schema."""
+        identity = {"brand": assignment.get("vendor") or assignment.get("brand") or "Unknown",
+                    "material": assignment["material"],
+                    "color": "#" + assignment["color"].lstrip("#")}
+        for field in ("nozzle_temp", "nozzle_temp_min", "nozzle_temp_max", "bed_temp"):
+            if field in assignment:
+                identity[field] = assignment[field]
+        if "nozzle_temp" not in identity and "temp" in assignment:
+            identity["nozzle_temp"] = assignment["temp"]
+        wmp_filament_profiles.validate_identity(identity)
+        return identity
+
+
+
+    def _take_head_for_manual_service(self, head):
+        operation = self.material.filament_operation
+        physical_head = "h%d" % head
+        request_id = "manual-head-" + hashlib.sha256((operation["id"] + ":" + physical_head).encode()).hexdigest()
+        local_owner = openace_local_owner(self.material.printer)
+        if local_owner is not None:
+            # Reuse WM's guarded physical provider. This command owns the
+            # filament transaction already, so no second Take request is queued.
+            context = dict(session=self.material.session_id,
+                           generation=getattr(self.material, "_command_generation", 0),
+                           owner=local_owner, kind="manual_filament")
+            previous = getattr(self.material, "_head_command_context", None)
+            self.material._head_command_context = context
+            try:
+                self.material._execute_physical_head_change(physical_head, "take", request_id)
+            except Exception as error:
+                logging.warning("Manual filament mount of %s failed: %s", physical_head, error)
+                raise ValueError("Could not mount Head %d. Open Tools and check the head." % (head + 1)) from error
+            finally:
+                self.material._head_command_context = previous
+            return
+        try:
+            adapter = self.material._toolhead_adapter()
+        except ValueError:
+            adapter = None
+        if adapter is None:
+            raise ValueError("Could not mount Head %d. Open Tools and check the head." % (head + 1))
+        prepared = adapter.prepare_head(self.material.session_id, request_id, "h%d" % head, "take")
+        self.material._filament_checkpoint("preparing")
+        operation["head_service"] = dict(session=self.material.session_id, id=request_id, head="h%d" % head,
+                                         state="pending")
+        def check_cancel():
+            if operation.get("cancel_requested"):
+                raise FilamentCancelled("Filament operation cancelled")
+        self.material._head_command_context = dict(session=self.material.session_id,
+            generation=getattr(self.material, "_command_generation", 0),
+            owner=self.material.printer.lookup_object("openace", None), kind="manual_filament",
+            command_pause_check=check_cancel)
+        try:
+            operation["head_service"]["state"] = "unknown"
+            result = adapter.run_head(prepared)
+            operation["head_service"].update(state=result["state"], result=result)
+            if result["state"] != "complete":
+                raise ValueError(result.get("reason") or "Head change did not complete")
+        finally:
+            self.material._head_command_context = None
 

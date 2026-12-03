@@ -4,3 +4,7 @@
 *.gz binary
 *.png binary
 *.jpg binary
+# Vendor stock copies keep their exact bytes (some are CRLF).
+klipper_backport/input_shaper/stock-1.1.13/** -text
+# Vendor Moonraker stock copies keep their exact bytes (application.py is CRLF).
+tools/moonraker_stock/** -text

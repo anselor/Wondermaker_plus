@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from test_deploy import deploy
 import preload_bundle as pb
+from conftest import fake_client
 
 
 @pytest.fixture
@@ -18,7 +19,7 @@ def published(tmp_path):
         source=stage/path.name; source.write_bytes(b'candidate '+path.name.encode())
         outputs[path.name]={'file':path.name,'sha256':pb.digest(source)}
     (stage/'outputs.json').write_text(json.dumps(outputs))
-    pb.publish_stage(stage,lib,drop)
+    pb.publish_stage(stage,lib,drop,client=fake_client(tmp_path))
     return stage,old,new,drop
 
 
@@ -92,7 +93,7 @@ def test_existing_publication_journal_cannot_be_overwritten(published):
     stage,old,new,drop=published
     before={p:p.read_bytes() for p in stage.iterdir() if p.is_file()}
     with pytest.raises(ValueError,match='journal already exists'):
-        pb.publish_stage(stage,old.parent,drop)
+        pb.publish_stage(stage,old.parent,drop,client=fake_client(old.parent.parent))
     assert {p:p.read_bytes() for p in stage.iterdir() if p.is_file()}==before
 
 
@@ -118,11 +119,11 @@ def test_publication_checkpoint_and_process_loss(tmp_path,monkeypatch,loss):
         return replace(src,dst)
     monkeypatch.setattr(pb.os,'replace',interrupted)
     if loss=='journal':
-        with pytest.raises(OSError,match='journal publication failed'):pb.publish_stage(stage,lib,drop)
+        with pytest.raises(OSError,match='journal publication failed'):pb.publish_stage(stage,lib,drop,client=fake_client(tmp_path))
         assert not (stage/'publication.json').exists()
         assert not list(stage.glob('.publication-*'))
     else:
-        with pytest.raises(SystemExit):pb.publish_stage(stage,lib,drop)
+        with pytest.raises(SystemExit):pb.publish_stage(stage,lib,drop,client=fake_client(tmp_path))
         monkeypatch.setattr(pb.os,'replace',replace)
         pb.restore_publication(stage)
     assert target.read_bytes()==b'previous library'
@@ -226,16 +227,16 @@ def interrupted_replace(source, target):
         os.kill(os.getpid(), signal.SIGKILL)
     return replace(source, target)
 pb.os.replace = interrupted_replace
-pb.publish_stage(sys.argv[1], sys.argv[2], sys.argv[3])
+pb.publish_stage(sys.argv[1], sys.argv[2], sys.argv[3], client=sys.argv[6])
 '''
-    killed = subprocess.run([sys.executable, '-c', crash, str(interrupted), str(old.parent), str(drop), str(old), checkpoint], capture_output=True, timeout=10)
+    killed = subprocess.run([sys.executable, '-c', crash, str(interrupted), str(old.parent), str(drop), str(old), checkpoint, fake_client(tmp_path)], capture_output=True, timeout=10)
     assert killed.returncode == -signal.SIGKILL, killed.stderr
     recovered = subprocess.run([sys.executable, '-c', setup + 'pb.restore_publication(sys.argv[1])', str(interrupted)], capture_output=True, timeout=10)
     assert recovered.returncode == 0, recovered.stderr.decode()
     assert old.read_bytes() == b'previous' and not new.exists()
     assert drop.read_bytes() == b'old override'
     retry = fresh_stage('retry')
-    pb.publish_stage(retry, old.parent, drop)
+    pb.publish_stage(retry, old.parent, drop, client=fake_client(tmp_path))
     assert old.read_bytes() == (retry / old.name).read_bytes()
     assert new.read_bytes() == (retry / new.name).read_bytes()
     pb.restore_publication(retry)

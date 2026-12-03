@@ -30,7 +30,7 @@ def rig():
         def __init__(self,p,e):self.stepper_positions=[]
         def homing_move(self,target,speed):
             calls.append(('tap',position[0],speed));travel=travels.pop(0)
-            self.stepper_positions=[NS(stepper_name=n,start_pos=0,trig_pos=d,stepper=NS(get_step_dist=lambda:1.)) for n,d in [('stepper_x',-travel),('stepper_y',travel)]]
+            self.stepper_positions=[NS(stepper_name=n,start_pos=0,trig_pos=d,halt_pos=d,stepper=NS(get_step_dist=lambda:1.)) for n,d in [('stepper_x',-travel),('stepper_y',travel)]]
             position[:]=target
         def check_no_movement(self):return None
     cmd=NS(error=ValueError,respond_info=lambda text:calls.append(('report',text)))
@@ -69,6 +69,45 @@ def test_disagreeing_contacts_are_not_accepted(rig):
     rig.travels[:]=[3.4625,4.5,5.]
     with pytest.raises(ValueError,match='repeat contacts differ'):execute(rig)
     assert rig.limits[1]==(1.,-1.)
+
+
+def test_logs_distinct_start_trigger_halt_without_changing_reference_or_motion(rig,caplog):
+    reads=[]
+    class Move(rig.Move):
+        def homing_move(self,target,speed):
+            super().homing_move(target,speed)
+            for p in self.stepper_positions:
+                p.start_pos=1000
+                p.trig_pos=1000+p.trig_pos/.00625
+                # Deliberately inconsistent halt/history evidence is diagnostic
+                # only: it must not replace the established trigger checks.
+                p.halt_pos=995 if p.stepper_name=='stepper_x' else 1005
+                def distance(name=p.stepper_name):
+                    reads.append(name)
+                    return .00625
+                p.stepper=NS(get_step_dist=distance)
+    rig.Move=Move
+    with caplog.at_level('INFO'):execute(rig)
+    records=[r for r in caplog.records if str(r.msg).startswith('Fixed-X Y home ')]
+    assert len(records)==3 and len(reads)==6
+    for r,travel in zip(records,[3.4625,4.98,5.01]):
+        x,tap,observed,delta,positions,trigger_y,halt_y=r.args
+        assert x==298 and observed==pytest.approx(travel)
+        assert positions['stepper_x']==dict(start=1000,trigger=1000-travel/.00625,halt=995,step_dist_mm=.00625)
+        assert positions['stepper_y']==dict(start=1000,trigger=1000+travel/.00625,halt=1005,step_dist_mm=.00625)
+        assert trigger_y==pytest.approx(-travel) and halt_y==pytest.approx(-.03125)
+    assert rig.position==[298.,0.,42.,7.] and rig.limits[1]==(-3,350)
+
+
+def test_failed_confirmation_logs_all_positions_before_unchanged_refusal(rig,caplog):
+    rig.travels[:]=[5.,7.8,5.]
+    with caplog.at_level('INFO'),pytest.raises(ValueError,match='confirmation travelled 7.80000'):
+        execute(rig)
+    records=[r for r in caplog.records if str(r.msg).startswith('Fixed-X Y home ')]
+    assert len(records)==2
+    assert records[-1].args[4]['stepper_x']==dict(start=0,trigger=-7.8,halt=-7.8,step_dist_mm=1.)
+    assert records[-1].args[5:]==(-7.8,-7.8)
+    assert rig.limits[1]==(1.,-1.) and len([c for c in rig.calls if c[0]=='tap'])==2
 
 
 def test_vendor_quick_stop_between_coarse_y_and_x_prevents_further_motion(rig):

@@ -1,0 +1,143 @@
+{
+  "attention": {
+    "code": "unload_stuck",
+    "detail": "inlet did not provide a fresh clear edge within reverse envelope (118 mm; head sensor on Head 2 reads present after extruder 118 mm, ACE 0 mm commanded)",
+    "head": "h1",
+    "message": "Head 2 could not unload the filament from A1: it is still at the head. Check that its spool can turn and take the filament back, pull it back by hand if needed, then press Resume.",
+    "resume": true,
+    "source": "ace0:1",
+    "tool": 2
+  },
+  "busy": null,
+  "config_revision": 3,
+  "editor_revision": 4,
+  "features": [
+    "jog",
+    "unit_remove_unmap",
+    "feed_unit",
+    "job_resuming",
+    "labels",
+    "adopt_unit",
+    "slot_position"
+  ],
+  "heads": [
+    {
+      "can": [],
+      "color": "",
+      "feed": "direct",
+      "id": "h0",
+      "material": "",
+      "name": "",
+      "sensor": true,
+      "source": null,
+      "source_label": null,
+      "state": "unknown",
+      "temp": 0,
+      "vendor": ""
+    },
+    {
+      "can": [
+        "load",
+        "unload"
+      ],
+      "color": "#008060",
+      "feed": "unit",
+      "id": "h1",
+      "material": "PLA",
+      "name": "eSUN PLA Green",
+      "sensor": true,
+      "source": "ace0:0",
+      "source_label": "A1",
+      "state": "in_transit",
+      "temp": 220,
+      "vendor": "eSUN"
+    }
+  ],
+  "job": {
+    "active": true,
+    "paused_tool": 2,
+    "resuming": null,
+    "tools": {
+      "2": {
+        "head": "h1",
+        "source": "ace0:1"
+      }
+    }
+  },
+  "revision": 19,
+  "schema": 1,
+  "session": "268000",
+  "tools": {
+    "0": {
+      "head": "h0",
+      "source": "external:h0"
+    },
+    "1": {
+      "head": "h1",
+      "source": "ace0:0"
+    },
+    "2": {
+      "head": "h1",
+      "source": "ace0:1"
+    }
+  },
+  "units": [
+    {
+      "connected": true,
+      "dryer": true,
+      "id": "ace0",
+      "label": "A",
+      "name": "ACE 2",
+      "slots": [
+        {
+          "color": "#008060",
+          "head": "h1",
+          "index": 0,
+          "label": "A1",
+          "material": "PLA",
+          "name": "eSUN PLA Green",
+          "position": "rest",
+          "present": true,
+          "temp": 220,
+          "vendor": "eSUN"
+        },
+        {
+          "color": "#00CCCC",
+          "head": "h1",
+          "index": 1,
+          "label": "A2",
+          "material": "PLA",
+          "name": "ELEGOO PLA Teal",
+          "position": "rest",
+          "present": true,
+          "temp": 220,
+          "vendor": "ELEGOO"
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 2,
+          "label": "A3",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": false,
+          "temp": 0,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 3,
+          "label": "A4",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "vendor": ""
+        }
+      ]
+    }
+  ]
+}

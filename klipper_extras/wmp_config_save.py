@@ -81,7 +81,9 @@ class ConfigurationSave:
 
     def cmd_SAVE_PRINT_MESH(self, gcmd):
         """Optional print recovery persistence; never save unrelated edits."""
-        if (self.material.printer.lookup_object("openace", None) is not None
+        pending_job = getattr(self.material, "_pending_recovery_submission", None) or {}
+        ace_recovery = pending_job.get("record", {}).get("owner") == "openace"
+        if ((self.material.printer.lookup_object("openace", None) is not None and not ace_recovery)
                 or self.material.printer.lookup_object("AFC", None) is not None):
             config = self.material.printer.lookup_object("configfile")
             check_probe_offset(config, config.autosave.fileconfig, gcmd.error)
@@ -195,13 +197,13 @@ class ConfigurationSave:
         return ""
 
 
-    def _stock_startup_file(self):
+    def _stock_startup_file(self, allow_openace=False):
         """Read-only binding for a stock SD START_PRINT, never a remote save."""
         now = self.material.printer.get_reactor().monotonic()
         sd = self.material.printer.lookup_object("virtual_sdcard")
         stream = getattr(sd, "current_file", None)
         prefix = "Stock startup mesh save requires the active SD startup: "
-        if self.material.printer.lookup_object("openace", None) is not None:
+        if not allow_openace and self.material.printer.lookup_object("openace", None) is not None:
             raise ValueError(prefix + "openACE owns the printer")
         if self.material.printer.lookup_object("AFC", None) is not None:
             raise ValueError(prefix + "AFC owns the printer")
@@ -244,8 +246,16 @@ class ConfigurationSave:
         restarts bypass it; not-ready recovery keeps the vendor's explicit
         restart route. No journal is cleared and no operation is replayed here.
         """
-        if (self.material.printer.lookup_object("openace", None) is not None
-                or self.material.printer.lookup_object("AFC", None) is not None):
+        if self.material.printer.lookup_object("openace", None) is not None:
+            operation = self.material.filament_operation
+            if (operation.get("physical_owner") == "wm"
+                    and operation.get("state") in ("pending", "running")):
+                raise self.material.printer.command_error("Stop the WM manual filament procedure before restarting")
+            # An interrupted WM procedure remains in its journal. In particular,
+            # parser-recovery may need a new session; restarting does not clear
+            # that hold or supply filament completion evidence.
+            return
+        if self.material.printer.lookup_object("AFC", None) is not None:
             return
         try:
             now = self.material.printer.get_reactor().monotonic()
@@ -265,6 +275,8 @@ class ConfigurationSave:
                 raise ValueError("Resolve the managed cancellation result before restarting")
             if self.material._recovery_attempt_active():
                 raise ValueError("Resolve the managed recovery result before restarting")
+            if self.material._filament_service_unresolved():
+                raise ValueError('Resolve the Load/Unload result before restarting')
             for name in ("filament_operation", "toolhead_operation"):
                 state = getattr(self.material, name, {}).get("state")
                 if self.material._material_operation_active(name):

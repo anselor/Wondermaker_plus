@@ -29,13 +29,40 @@ struct Stop: wmp_openace::HttpPort{
   assert(path=="/printer/wmp/recovery/stop");auto args=Json::parse(body);
   {std::lock_guard<std::mutex>lock(mutex);posts++;last=args;wake.notify_all();}
   if(lose)throw std::runtime_error("lost stop acknowledgement");
-  args["state"]="requested";return Json{{"result",args}}.dump();
+  // Klipper answers with state alone; nothing is echoed.
+  return Json{{"result",{{"state","requested"}}}}.dump();
  }
  void wait(){std::unique_lock<std::mutex>lock(mutex);assert(wake.wait_for(lock,std::chrono::seconds(3),[this]{return posts==1;}));}
 };
 int main(){
  Http http;Stop control;RecoveryWorker worker(http,control);
  Json helper={{"session_id","session"},{"afc_metadata",{{"owner","standalone"}}},{"recovery_review_protocol",1},{"recovery_continue_protocol",1},{"recovery_stop_protocol",1}};
+ {
+  struct CheckpointHttp:wmp_openace::HttpPort{
+   unsigned attempts=0;
+   std::string get(const std::string&)override{assert(false);return {};}
+   std::string post(const std::string&path,const std::string&body)override{
+    assert(path=="/printer/gcode/script");
+    const auto script=Json::parse(body).at("script").get<std::string>();
+    assert(script.find("WMP_RECOVERY_CONTINUE ID=screen_")==0);
+    assert(script.find(" FILE_HEX=746573743b20706172742e67636f6465")!=std::string::npos);
+    ++attempts;
+    return R"({"error":{"message":"Load filament in the saved print head before continuing"}})";
+   }
+  } wire;
+  RecoveryWorker checkpoint(wire,control);
+  auto status=helper;
+  status["checkpoint_continue_protocol"]=1;
+  checkpoint.observe(status,true);
+  for(unsigned attempt=1;attempt<=2;++attempt){
+   assert(checkpoint.select_native(2,"test; part.gcode","","",""));
+   const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+   while(checkpoint.result().value("delivery_pending",true)&&std::chrono::steady_clock::now()<until)std::this_thread::yield();
+   const auto result=checkpoint.result();
+   assert(result.at("state")=="refused"&&wire.attempts==attempt);
+   assert(result.at("message")=="Load filament in the saved print head before continuing");
+  }
+ }
  auto selected=native_recovery_selection("attempt","session","part.gcode","plr_dataB.ini",std::string(16,'a'),std::string(16,'b'));
  for(bool malformed:{false,true}){
   struct RefusalHttp:wmp_openace::HttpPort{bool malformed;unsigned scripts=0;
@@ -207,7 +234,7 @@ int main(){
   h.erase("recovery_attempt");h.erase("recovery_submission");
   flow.observe(h,true);assert(flow.select(selected));transport.wait();
   assert(flow.result().value("can_stop",false)&&flow.stop());stop.wait();assert(!flow.stop());
-  assert(stop.last==Json({{"id","wmp2rc_1"},{"session","session"},{"ticket",std::string(64,'e')}}));
+  assert(stop.last==Json::object()); // The body names nothing.
   Json request={{"id","wrong"},{"session","session"},{"file","part.gcode"},{"execution_hash",std::string(16,'c')}};
   h["recovery_submission"]={{"request",request},{"state","cancelled"},{"before_execution",true},{"message","Cancelled before preparation"}};
   flow.observe(h,true);assert(flow.result().at("state")!="cancelled");
@@ -227,7 +254,7 @@ int main(){
   auto pick=native_recovery_selection("local-choice","modern","part.gcode","plr_dataB.ini",std::string(16,'a'),std::string(16,'b'));
   flow.observe(h,true);assert(flow.select(pick));modern.wait();
   h["recovery_attempt"]={{"request",{{"id",modern.request.at("id")},{"session","modern"},{"file","part.gcode"},{"execution_hash",std::string(16,'c')}}},{"state","running"}};
-  flow.observe(h,true);assert(flow.stop());stop.wait();assert(stop.last.at("id")=="wmp2rc_1");
+  flow.observe(h,true);assert(flow.stop());stop.wait();assert(stop.last==Json::object());
   h["recovery_attempt"]["state"]="stopped";flow.observe(h,true);modern.release();
   auto done=[&]{const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);while(flow.result().value("delivery_pending",true)&&std::chrono::steady_clock::now()<end)std::this_thread::yield();assert(!flow.result().value("delivery_pending",true));};
   done();const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);while(flow.result().value("stop","")!="requested"&&std::chrono::steady_clock::now()<end)std::this_thread::yield();

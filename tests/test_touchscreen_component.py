@@ -45,39 +45,21 @@ def test_lost_install_reply_reports_known_journal(monkeypatch):
         touchscreen.install(ctx)
 
 
-def test_lost_process_recovers_touchscreen_from_prepared_installer_receipt(tmp_path,monkeypatch):
-    from install_journal import Journal
-    journal=Journal(tmp_path/'install.json')
-    journal.create('printer','user',['touchscreen']);journal.begin('touchscreen')
+def test_lost_process_recovers_touchscreen_from_printed_journal(tmp_path,monkeypatch,capsys):
     ctx=SimpleNamespace(host='printer',user='user',ssh=lambda:None,
-        DeployError=deploy.DeployError,printing_now=lambda:False,
-        rollback_backend=SimpleNamespace(journal=journal))
+        DeployError=deploy.DeployError,printing_now=lambda:False)
     monkeypatch.setattr(touchscreen,'upload',lambda client:'/tmp/stage')
     monkeypatch.setattr(touchscreen,'transaction_code',lambda action,source,path:(action,path))
     calls=[]
     def remote(ctx,command,**kwargs):
-        action,path=command;calls.append(action)
-        saved=Journal(journal.path).load('printer','user')
-        assert saved.recovery_receipts()==[('touchscreen',{'kind':'touchscreen-transaction','journal':path})]
+        action,path=command;calls.append((action,path))
         if action=='install':raise SystemExit('installer process lost')
         return touchscreen.RESULT_MARKER+json.dumps({'state':'restored','journal':path})
     monkeypatch.setattr(preflight,'remote',remote)
     with pytest.raises(SystemExit):touchscreen.install(ctx)
-    deploy.recover_installation(ctx,journal.path)
-    assert calls==['install','restore']
-    assert Journal(journal.path).load('printer','user').value['state']=='restored'
-
-
-def test_touchscreen_checkpoint_failure_prevents_remote_activation(tmp_path,monkeypatch):
-    from install_journal import Journal
-    journal=Journal(tmp_path/'install.json')
-    journal.create('printer','user',['touchscreen']);journal.begin('touchscreen')
-    ctx=SimpleNamespace(ssh=lambda:None,rollback_backend=SimpleNamespace(journal=journal))
-    monkeypatch.setattr(touchscreen,'upload',lambda client:'/tmp/stage')
-    def fail():raise OSError('checkpoint unavailable')
-    monkeypatch.setattr(journal,'save',fail)
-    monkeypatch.setattr(preflight,'remote',lambda *a,**kw:pytest.fail('activated without recovery checkpoint'))
-    with pytest.raises(OSError,match='checkpoint unavailable'):touchscreen.install(ctx)
+    printed=capsys.readouterr().out.split('Touchscreen transaction journal: ')[1].split()[0]
+    touchscreen.recover(ctx,printed)
+    assert calls==[('install',printed),('restore',printed)]
 
 
 def test_transaction_notes_on_stdout_do_not_break_result_parsing(capsys):

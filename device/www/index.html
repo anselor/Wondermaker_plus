@@ -79,7 +79,7 @@
       outPix = new Uint32Array(imgData.data.buffer),
       armed = true, down = null, frames = 0, live = false,
       visible = !document.hidden, intersecting = true,
-      aborter = null, reconnectTimer = null, fallbackTimer = null;
+      aborter = null, reconnectTimer = null, fallbackTimer = null, stateEvents = null, legacyStateTimer = null, backlight = -1;
 
   function api(path, body) {
     return fetch(path, {
@@ -172,7 +172,7 @@
 
     fetch("stream.bin", { cache: "no-store", signal: controller.signal }).then(function (res) {
       if (!res.ok || !res.body) throw new Error("stream " + res.status);
-      live = true;
+      live = true; paintConnection();
       var reader = res.body.getReader();
       return (function pump() {
         return reader.read().then(function (r) {
@@ -182,7 +182,7 @@
         });
       })();
     }).catch(function () {
-      live = false;
+      live = false; paintConnection();
       if (visible && intersecting) dead.classList.add("show");
     }).finally(function () {
       if (aborter === controller) aborter = null;
@@ -196,8 +196,11 @@
     if (!visible || !intersecting) {
       clearTimeout(reconnectTimer);
       if (aborter) aborter.abort();
+      if (stateEvents) { stateEvents.close(); stateEvents = null; }
+      clearInterval(legacyStateTimer); legacyStateTimer = null;
+      clearInterval(fallbackTimer); fallbackTimer = null;
       live = false;
-    } else connect();
+    } else { connect(); subscribeState(); }
   }
   document.addEventListener("visibilitychange", updateVisibility);
   if (window.IntersectionObserver) {
@@ -211,7 +214,7 @@
   function fallback() {
     if (!visible || !intersecting || fallbackTimer) return;
     var im = new Image();
-    im.onload = function () { ctx.drawImage(im, 0, 0); frames++; dead.classList.remove("show"); };
+    im.onload = function () { if (!visible || !intersecting) return; live = true; paintConnection(); ctx.drawImage(im, 0, 0); frames++; dead.classList.remove("show"); };
     fallbackTimer = setInterval(function () {
       if (visible && intersecting) im.src = "snapshot.jpg?t=" + Date.now();
     }, 3000);
@@ -294,25 +297,39 @@
     statusEl.textContent = msg;
     bar.classList.add("show");
     clearTimeout(sayTimer);
-    sayTimer = setTimeout(function () { bar.classList.remove("show"); }, 2200);
+    sayTimer = setTimeout(function () { bar.classList.remove("show"); paintConnection(); }, 2200);
   }
 
   // ---- housekeeping -----------------------------------------------------
-  function poll() {
-    api("api/state").then(function (s) {
-      armed = !!s.armed;
-      paintArm();
-      if (!bar.classList.contains("show")) {
-        statusEl.textContent = (!live ? "Screen disconnected"
-          : s.backlight === 0 ? "Screen asleep" : "Screen connected");
-      }
-    }).catch(function () {});
+  function paintConnection() {
+    if (!bar.classList.contains("show"))
+      statusEl.textContent = !live ? "Screen disconnected" : backlight === 0 ? "Screen asleep" : "Screen connected";
+  }
+
+  function applyState(state) {
+    armed = state.armed;
+    backlight = state.backlight;
+    paintArm();
+    paintConnection();
+  }
+
+  function subscribeState() {
+    if (stateEvents || legacyStateTimer) return;
+    if (!window.EventSource) {
+      function refreshLegacyState() { api("api/state").then(applyState).catch(function () {}); }
+      refreshLegacyState();
+      legacyStateTimer = setInterval(refreshLegacyState, 5000);
+      return;
+    }
+    var events = new EventSource("api/state/events");
+    stateEvents = events;
+    events.onmessage = function (message) {
+      if (stateEvents === events) applyState(JSON.parse(message.data));
+    };
   }
 
   paintArm();
-  connect();
-  poll();
-  setInterval(poll, 5000);
+  updateVisibility();
 })();
 </script>
 </body>

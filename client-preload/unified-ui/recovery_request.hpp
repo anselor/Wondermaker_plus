@@ -32,10 +32,10 @@ inline std::string recovery_ticket_suffix(const Json&request,const Json&ticket,c
 }
 // The review is not a lease. The command repeats backend admission, and callers
 // send it once: lost delivery is reconciled through the durable attempt receipt.
-inline std::string recovery_continue_script(const Json&selection,const Json&review){
+inline std::string recovery_continue_script(const Json&selection,const Json&review,const std::string&owner="standalone"){
  const auto&request=review.at("request");
  if(!request.is_object()||request.size()!=10||!request.at("version").is_number_integer()
-    ||request.at("version")!=1||request.at("owner")!="standalone"
+    ||request.at("version")!=1||(owner!="standalone"&&owner!="openace")||request.at("owner")!=owner
     ||review.at("selected_file")!=selection.at("file"))throw std::runtime_error("Recovery review changed selection");
  const auto suffix=recovery_ticket_suffix(request,review.value("ticket",Json()),selection.at("id"),"wmp2rc_");
  for(const auto*key:{"session","checkpoint","checkpoint_hash","job_hash"})
@@ -43,6 +43,7 @@ inline std::string recovery_continue_script(const Json&selection,const Json&revi
  const auto&execution=review.at("execution");
  if(!request.at("file").is_string()||request.at("file").get<std::string>().empty()
     ||request.at("file")!=execution.at("file").at("path")
+    ||execution.contains("openace_tool")!=(owner=="openace")
     ||request.at("job_hash")!=execution.at("job_fingerprint")
     ||!recovery_hex(request.at("execution_hash"),16)||!recovery_hex(request.at("deposition_sha256"),64))
   throw std::runtime_error("Recovery review has incomplete execution evidence");
@@ -54,7 +55,7 @@ inline std::string recovery_continue_script(const Json&selection,const Json&revi
 }
 inline std::string recovery_retirement_script(const Json&identity,const Json&request){
  if(!request.is_object()||request.size()!=4||!request.at("version").is_number_integer()
-    ||request.at("version")!=1||!request.at("evidence").is_object())
+    ||(request.at("version")!=1&&request.at("version")!=2))
   throw std::runtime_error("Invalid recovery discard review");
  for(const auto*key:{"id","session"}){
   if(request.at(key)!=identity.at(key))throw std::runtime_error("Discard review changed identity");
@@ -62,10 +63,15 @@ inline std::string recovery_retirement_script(const Json&identity,const Json&req
   if(value.empty()||value.size()>64||value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)
    throw std::runtime_error("Invalid discard identity");
  }
- const auto&e=request.at("evidence");
- if(e.size()!=3||!e.contains("receipt")||!e.at("receipt").is_object()
-    ||!e.contains("manifest")||!e.at("manifest").is_object()||!recovery_hex(e.at("fingerprint"),64))
-  throw std::runtime_error("Invalid discard evidence");
+ if(request.at("version")==2){
+  if(!request.at("file").is_string()||request.at("file").get<std::string>().size()>=4096)
+   throw std::runtime_error("Invalid saved print path");
+ }else{
+  const auto&e=request.at("evidence");
+  if(!e.is_object()||e.size()!=3||!e.contains("receipt")||!e.at("receipt").is_object()
+     ||!e.contains("manifest")||!e.at("manifest").is_object()||!recovery_hex(e.at("fingerprint"),64))
+   throw std::runtime_error("Invalid discard evidence");
+ }
  const auto payload=request.dump();if(payload.size()>8192)throw std::runtime_error("Discard review too large");
  std::string hex;const char*digits="0123456789abcdef";
  for(unsigned char c:payload){hex+=digits[c>>4];hex+=digits[c&15];}

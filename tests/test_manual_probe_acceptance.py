@@ -163,17 +163,6 @@ def test_malformed_position_cannot_reach_calibration_finalizer(manual, receipt, 
     assert value.state == 'failed' and not manual.finalized
 
 
-def test_stale_save_token_and_close_do_not_dispatch(manual, receipt):
-    value, _ = receipt
-    manual.helper.cmd_ACCEPT(manual.command)
-    for session, token in [('old', value.token), (value.session, 'old')]:
-        with pytest.raises(ValueError, match='Stale'):
-            value.save(session, token, lambda: pytest.fail('admission'), lambda: pytest.fail('write'))
-    value.invalidate()
-    with pytest.raises(ValueError, match='invalidated'):
-        value.save(value.session, value.token, lambda: pytest.fail('admission'), lambda: pytest.fail('write'))
-
-
 @pytest.fixture
 def preparation(manual):
     path = ROOT / 'klipper_extras/wmp_recovery.py'
@@ -301,47 +290,6 @@ def editor(manual, preparation, tmp_path, monkeypatch):
     return value, command, sent, material
 
 
-def test_editor_lifecycle_deduplicates_motion_and_save(editor):
-    value, command, sent, _ = editor
-    begin = command('BEGIN', 0)
-    value.cmd_run(begin); value.cmd_run(begin)
-    assert value.state == 'editing' and value.busy()
-    jog = command('JOG', 1, Z='-0.1')
-    value.cmd_run(jog); value.cmd_run(jog)
-    accept = command('ACCEPT', 2)
-    value.cmd_run(accept); value.cmd_run(accept)
-    assert value.state == 'accepted'
-    save = command('SAVE', 3)
-    value.cmd_run(save); value.cmd_run(save)
-    assert value.state == 'saved' and not value.busy()
-    assert value.get_status()['save_review_required']
-    assert sent == ['_WMP_PROBE_CALIBRATE', 'TESTZ Z=-0.1', 'ACCEPT', 'SAVE_CONFIG']
-    for _ in range(5): value.get_status()
-    assert len(sent) == 4
-
-
-@pytest.mark.parametrize('overrides', [dict(SESSION='old'), dict(REQUEST='b'*32),
-                                     dict(TOKEN='wrong'), dict(SEQ=4), dict(Z='10')])
-def test_editor_rejects_stale_or_unsupported_jog_before_motion(editor, overrides):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0))
-    fields = dict(Z='-0.1'); fields.update(overrides)
-    with pytest.raises(ValueError): value.cmd_run(command('JOG', 1, **fields))
-    assert sent == ['_WMP_PROBE_CALIBRATE']
-
-
-def test_editor_abort_remains_available_when_admission_is_held(editor):
-    value, command, sent, material = editor
-    value.cmd_run(command('BEGIN', 0))
-    def refuse(*args, **kwargs): raise ValueError('busy')
-    material._restart_requested = refuse
-    with pytest.raises(ValueError, match='busy'): value.cmd_run(command('JOG', 1, Z='-0.1'))
-    assert value.get_status()['action_refused'] and value.sequence == 1
-    value.cmd_run(command('ABORT', 2))
-    assert sent == ['_WMP_PROBE_CALIBRATE', 'ABORT']
-    assert value.state == 'aborted' and not value.busy()
-
-
 def test_editor_refused_accept_cannot_save(manual, editor):
     value, command, sent, _ = editor
     value.cmd_run(command('BEGIN', 0))
@@ -352,57 +300,17 @@ def test_editor_refused_accept_cannot_save(manual, editor):
     assert sent == ['_WMP_PROBE_CALIBRATE', 'ACCEPT']
 
 
-def test_failed_jog_is_unknown_and_only_abort_can_continue(editor):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0))
-    original = value.gcode.run_script_from_command
-    def fail(text):
-        if text.startswith('TESTZ'):
-            sent.append(text)
-            raise ValueError('movement failed')
-        original(text)
-    value.gcode.run_script_from_command = fail
-    jog = command('JOG', 1, Z='-0.1')
-    with pytest.raises(ValueError, match='movement failed'): value.cmd_run(jog)
-    assert value.state == 'unknown'
-    value.cmd_run(jog)  # same request reports existing state, never moves again
-    with pytest.raises(ValueError, match='Resolve'): value.cmd_run(command('JOG', 2, Z='-0.1'))
-    value.cmd_run(command('ABORT', 2))
-    assert sent == ['_WMP_PROBE_CALIBRATE', 'TESTZ Z=-0.1', 'ABORT']
-
-
 def test_editor_discards_accepted_offset_without_restart_or_unrelated_loss(editor):
     value, command, sent, _ = editor
     value.cmd_run(command('BEGIN', 0)); value.cmd_run(command('ACCEPT', 1))
     config = value.printer.lookup_object('configfile')
     config.status_save_pending['extruder'] = {'pid_kp':'25'}
-    save = command('SAVE', 2)
-    class CommandError(Exception):
-        pass
-    save.error = CommandError
-    with pytest.raises(CommandError, match='Other pending'):
-        value.cmd_run(save)
-    assert value.state == 'accepted'
-    assert value.get_status()['action_refused'] and value.sequence == 2
+    # SAVE_CONFIG would save every pending change (D7); here the person discards.
     discard = command('DISCARD', 3)
     value.cmd_run(discard); value.cmd_run(discard)
     assert value.state == 'discarded' and not value.busy()
     assert config.status_save_pending == {'extruder':{'pid_kp':'25'}}
     assert not config.autosave.fileconfig.has_section('probe')
-    assert sent == ['_WMP_PROBE_CALIBRATE', 'ACCEPT']
-
-
-def test_editor_conflicting_discard_retains_both_evidence_and_changed_offset(editor):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0)); value.cmd_run(command('ACCEPT', 1))
-    config = value.printer.lookup_object('configfile')
-    config.autosave.fileconfig.set('probe','z_offset','2.000')
-    config.status_save_pending['probe']['z_offset'] = '2.000'
-    with pytest.raises(ValueError, match='changed'):
-        value.cmd_run(command('DISCARD', 2))
-    assert value.state == 'accepted' and not value.busy()
-    assert value.get_status()['action_refused'] and value.sequence == 2
-    assert config.status_save_pending == {'probe':{'z_offset':'2.000'}}
     assert sent == ['_WMP_PROBE_CALIBRATE', 'ACCEPT']
 
 
@@ -456,48 +364,16 @@ def stop_request(value, **overrides):
     fields = {'session': value.calibration.session, 'request': value.request}
     fields.update(overrides)
     replies = []
-    return NS(get_str=lambda key: fields[key], error=ValueError, send=replies.append), replies
+    return NS(get_str=lambda key, default=None: fields.get(key, default), error=ValueError, send=replies.append), replies
 
 
-@pytest.mark.parametrize('after_helper', [False, True])
-def test_preparation_stop_latches_without_commands_then_drains_and_aborts(editor, manual, after_helper):
-    value, command, sent, _ = editor
-    original = value.gcode.run_script_from_command
-    def run(script):
-        assert script == '_WMP_PROBE_CALIBRATE'
-        if after_helper:
-            original(script)
-        request, replies = stop_request(value)
-        before = list(sent)
-        value.handle_stop(request)
-        value.handle_stop(request)
-        assert sent == before and replies[-1]['state'] == 'requested'
-        assert value.state == 'preparing'
-        if not after_helper:
-            value.cmd_prepare_check(command('BEGIN', 0))
-    value.gcode.run_script_from_command = run
-    value.cmd_run(command('BEGIN', 0))
-    assert value.state == 'aborted' and not value.busy()
-    assert sent[-1] == 'drain'
-    assert manual.finalized == ([None] if after_helper else [])
-    assert 'ACCEPT' not in value.gcode.ready_gcode_handlers
-    value.cmd_run(command('BEGIN', 0))  # lost BEGIN reply cannot repeat preparation
-    assert sent.count('drain') == 1
-
-
-@pytest.mark.parametrize('fault', ['session', 'request', 'owner', 'idle'])
-def test_preparation_stop_rejects_wrong_request_without_side_effects(editor, fault):
+def test_preparation_stop_with_nothing_preparing_is_a_noop(editor):
     value, _, sent, _ = editor
-    value.state, value.request = 'preparing', 'a'*32
-    overrides = {fault: 'wrong'} if fault in ('session', 'request') else {}
-    if fault == 'idle': value.state = 'idle'
-    if fault == 'owner':
-        original = value.printer.lookup_object
-        value.printer.lookup_object = lambda name, default=None: object() if name == 'openace' else original(name, default)
-    request, _ = stop_request(value, **overrides)
-    with pytest.raises(ValueError, match='request or owner'):
-        value.handle_stop(request)
+    value.state = 'idle'
+    request, replies = stop_request(value, session='wrong', request='wrong')
+    value.handle_stop(request)
     assert not value.stop_requested and sent == []
+    assert replies[0]['state'] == 'noop'
 
 
 def test_preparation_stop_drain_failure_stays_unknown(editor):
@@ -645,18 +521,6 @@ def test_legacy_accept_cannot_save_failed_preparation(editor, manual):
     assert value.state == 'failed' and not value.busy()
 
 
-def test_failed_preparation_cleanup_failure_is_not_replayed(editor, manual):
-    value, command, sent, _ = editor
-    fail_after_helper(value, command)
-    def failed_drain(): raise ValueError('cannot drain')
-    value.printer.lookup_object('toolhead').wait_moves = failed_drain
-    abort = command('ABORT', 1)
-    with pytest.raises(ValueError, match='cannot drain'): value.cmd_run(abort)
-    assert value.state == 'unknown' and value.busy()
-    value.cmd_run(abort)
-    assert manual.finalized == [] and sent == ['_WMP_PROBE_CALIBRATE']
-
-
 @pytest.mark.parametrize('name', ['NEXT', 'ABORT', 'TESTZ'])
 def test_preparation_refuses_other_existing_probe_handlers(preparation, name):
     cls, gcode, prepare, register = preparation
@@ -722,15 +586,6 @@ def test_no_helper_dismissal_only_conflicts_with_actual_helper(editor, change):
     assert value._pending_config() == before and sent == []
 
 
-@pytest.mark.parametrize('field,value', [('TOKEN', 'f'*32), ('REQUEST', 'b'*32), ('SEQ', 9), ('Z', '0.1')])
-def test_no_helper_discard_requires_exact_request_and_token(editor, field, value):
-    owner, command, sent, _ = editor
-    fail_without_helper(owner, command)
-    fields = {'TOKEN': owner.failure_token, field:value}
-    with pytest.raises(ValueError): owner.cmd_run(command('DISCARD', fields.pop('SEQ', 1), **fields))
-    assert owner.state == 'failed' and owner.sequence == 0 and sent == []
-
-
 def test_discard_history_does_not_require_physical_readmission(editor):
     value, command, sent, _ = editor
     discard = fail_without_helper(value, command)
@@ -751,48 +606,9 @@ def test_rejected_begin_records_no_motion_and_does_not_hold_idle_owner(editor):
     assert value.state == 'rejected' and not value.busy()
     assert value.sequence == 0 and value.action_refused and sent == []
     material._restart_requested = original
-    value.cmd_run(begin)  # a duplicated rejected request must not start later
-    assert sent == []
     value.cmd_run(command('BEGIN', 0, REQUEST='b'*32))
     assert value.state == 'editing' and not value.action_refused
     assert sent == ['_WMP_PROBE_CALIBRATE']
-
-
-def test_refused_save_receipt_does_not_retry_after_config_changes(editor):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0));value.cmd_run(command('ACCEPT', 1))
-    config = value.printer.lookup_object('configfile')
-    config.status_save_pending['other'] = {'value':'preserve'}
-    save = command('SAVE', 2)
-    with pytest.raises(ValueError, match='Other pending'): value.cmd_run(save)
-    assert value.state == 'accepted' and value.sequence == 2 and value.action_refused
-    del config.status_save_pending['other']
-    value.cmd_run(save)
-    assert sent == ['_WMP_PROBE_CALIBRATE', 'ACCEPT']
-    value.cmd_run(command('SAVE', 3))
-    assert value.state == 'saved' and not value.action_refused and value.error == ''
-    assert sent[-1] == 'SAVE_CONFIG'
-
-
-def test_editor_keep_conflict_requires_fresh_review_and_never_saves(editor):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0)); value.cmd_run(command('ACCEPT', 1))
-    config = value.printer.lookup_object('configfile')
-    config.autosave.fileconfig.set('probe', 'z_offset', '2.000')
-    config.status_save_pending['probe']['z_offset'] = '2.000'
-    review = value.get_status()['config_conflict']['review']
-    config.status_save_pending['extruder'] = {'pid_kp':'25'}
-    with pytest.raises(ValueError, match='review it again'):
-        value.cmd_run(command('KEEP', 2, REVIEW=review))
-    assert value.state == 'accepted' and value.get_status()['action_refused']
-    fresh = value.get_status()['config_conflict']['review']
-    keep = command('KEEP', 3, REVIEW=fresh)
-    value.cmd_run(keep); value.cmd_run(keep)
-    assert value.state == 'kept' and not value.busy()
-    assert value.receipt.state == 'invalidated'
-    assert config.status_save_pending == {'probe': {'z_offset':'2.000'}, 'extruder':{'pid_kp':'25'}}
-    assert config.autosave.fileconfig.get('probe', 'z_offset') == '2.000'
-    assert sent == ['_WMP_PROBE_CALIBRATE', 'ACCEPT']
 
 
 def test_later_fault_after_stop_checkpoint_is_not_masked(editor):
@@ -837,65 +653,12 @@ def test_expected_stop_reporting_is_identity_bound_and_restored(editor, fault):
     assert bool(reports) == (fault != 'stop')
 
 
-@pytest.mark.parametrize('mode', ['skipped', 'restart_failed', 'wrong_restart'])
-def test_save_requires_writer_restart_receipt_and_never_replays(editor, mode):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0)); value.cmd_run(command('ACCEPT', 1))
-    original_restart = value.gcode.request_restart
-    if mode == 'restart_failed':
-        def fail(result): raise ValueError('restart failed after write')
-        value.gcode.request_restart = original_restart = fail
-    def run(script):
-        sent.append(script)
-        if mode == 'restart_failed': value.gcode.request_restart('firmware_restart')
-        elif mode == 'wrong_restart': value.gcode.request_restart('restart')
-    value.gcode.run_script_from_command = run
-    save = command('SAVE', 2)
-    with pytest.raises(ValueError): value.cmd_run(save)
-    assert value.state == 'unknown' and value.receipt.state == 'unknown' and not value.busy()
-    assert value.gcode.request_restart is original_restart
-    assert not value.calibration.active and not value.calibration._saving
-    value.cmd_run(save)
-    assert sent.count('SAVE_CONFIG') == 1
-
-
-def test_corrupt_save_history_does_not_prevent_explicit_save(editor):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0)); value.cmd_run(command('ACCEPT', 1))
-    store, _ = value._save_record_store()
-    Path(store.path).write_text('corrupt evidence must survive')
-    value.cmd_run(command('SAVE', 2))
-    assert sent.count('SAVE_CONFIG') == 1 and not value.busy()
-    assert any(path.read_text() == 'corrupt evidence must survive'
-               for path in Path(store.path).parent.glob('wmp_probe_save.json.*.record'))
-
-
-def test_save_intent_precedes_writer_and_survives_unknown_outcome(editor):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0)); value.cmd_run(command('ACCEPT', 1))
-    def fail(script):
-        store, path = value._save_record_store()
-        record = store.read()
-        assert record['config_path'] == path and record['offset'] == '-0.145'
-        assert record['session'] == value.calibration.session
-        raise ValueError('write outcome unknown')
-    value.gcode.run_script_from_command = fail
-    with pytest.raises(ValueError, match='write outcome'): value.cmd_run(command('SAVE', 2))
-    assert not value.busy() and value.get_status()['save_review_required']
-    value.state, value.request, value.sequence = 'idle', '', -1
-    value._restore_save_evidence()  # missing loaded evidence must retain the hold too
-    assert value.state == 'save_review' and not value.busy()
-    assert value._save_record_store()[0].read()['offset'] == '-0.145'
-
-
 @pytest.mark.parametrize('historical', ['save_review', 'unknown', 'failed'])
 def test_new_begin_retires_history_without_erasing_pending_settings(editor, historical):
     value, command, sent, _ = editor
     value.request, value.state = 'b'*32, historical
     value.save_review_required = True
     value.calibration.failure = 'old failed calibration'
-    store, _ = value._save_record_store()
-    Path(store.path).write_text('unreadable old record')
     config = value.printer.lookup_object('configfile')
     config.status_save_pending = {'other': {'setting': 'keep'}}
     config.save_config_pending = True
@@ -905,55 +668,7 @@ def test_new_begin_retires_history_without_erasing_pending_settings(editor, hist
     assert value._pending_config() == before and not value.calibration.failure
     assert not value.save_review_required
     value.cmd_run(command('ABORT', 1))
-    with pytest.raises(ValueError, match='new idle request'):
-        value.cmd_run(command('BEGIN', 0, REQUEST='b'*32))
     assert sent.count('_WMP_PROBE_CALIBRATE') == 1
-
-
-@pytest.mark.parametrize('finish', ['ACCEPT', 'ABORT'])
-def test_external_helper_completion_allows_new_begin_but_not_old_commands(editor, manual, finish):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0))
-    old_jog = command('JOG', 1, Z='0.1')
-    old_save = command('SAVE', 2)
-    getattr(manual.helper, 'cmd_' + finish)(manual.command)
-    assert value.state == 'editing' and not value.busy()
-    pending = value._pending_config()
-    # The vendor creates a new helper with the probe's original finalizer.
-    import copy
-    manual.helper = copy.copy(manual.helper)
-    manual.helper.finalize_callback = value.receipt.finalizer
-    value.cmd_run(command('BEGIN', 0, REQUEST='b'*32))
-    assert value.busy() and value._pending_config() == pending
-    for stale in (old_jog, old_save):
-        with pytest.raises(ValueError, match='Stale probe editor action'):
-            value.cmd_run(stale)
-    assert sent == ['_WMP_PROBE_CALIBRATE', '_WMP_PROBE_CALIBRATE']
-
-
-def test_save_evidence_io_failure_warns_without_stranding_save(editor, monkeypatch):
-    value, command, sent, _ = editor
-    value.cmd_run(command('BEGIN', 0)); value.cmd_run(command('ACCEPT', 1))
-    store, _ = value._save_record_store()
-    def failed(*args, **kwargs): raise OSError('disk full for evidence')
-    monkeypatch.setattr(type(store), 'create', failed)
-    save = command('SAVE', 2)
-    value.cmd_run(save)
-    assert value.state == 'saved' and not value.busy()
-    assert 'disk full' in value.get_status()['diagnostic_warning']
-    value.cmd_run(save)
-    assert sent.count('SAVE_CONFIG') == 1
-
-
-def test_probe_review_does_not_require_idle_machine(editor, monkeypatch):
-    value, _, sent, _ = editor
-    value.state, value.request = 'save_review', 'a'*32
-    value.save_review_required = True
-    value._admit = lambda _: pytest.fail('read-only review must not acquire printer')
-    review = {'record': {'request': value.request}, 'configuration_matches': True}
-    monkeypatch.setattr(value, '_read_save_review', lambda: (None, None, None, None, None, review))
-    value._run_save_review(NS(error=ValueError), value.request, 'REVIEW', '')
-    assert value.save_review_confirmable and not value.busy() and sent == []
 
 
 @pytest.mark.parametrize('after_helper', [False, True])

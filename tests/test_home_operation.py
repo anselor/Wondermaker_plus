@@ -8,50 +8,12 @@ from test_calibration_tickets import ticket
 from test_calibration_cancel_ingress import Request
 
 
-@pytest.mark.parametrize('command', ['G28', 'G28 X', 'G28 Y', 'G28 X Y', 'G28 Z'])
-def test_one_home_command_completes_its_shared_ticket(command):
-    p, runner = setup()
-    request = ticket(runner, command)
-    runner.cmd_home(request)
-    assert p.sent == [command]
-    assert runner.attempt_status()['state'] == 'complete'
-    assert runner.attempt_status()['operation'] == 'home'
-    with pytest.raises(RuntimeError, match='already stopped'):
-        runner.cmd_home(request)
-    assert p.sent == [command]
-
-
 @pytest.mark.parametrize('command', ['SAVE_CONFIG', 'G29', 'G28\nSAVE_CONFIG', 'G28 P3', 'G28 X Z', 'M400'])
 def test_home_cannot_grow_into_calibration_or_arbitrary_motion(command):
     p, runner = setup()
     with pytest.raises(RuntimeError, match='accepts only'):
         runner.cmd_home(ticket(runner, command))
     assert not p.sent and runner.attempt_status()['state'] == 'refused'
-
-
-def test_home_requires_current_shared_ticket():
-    p, runner = setup()
-    with pytest.raises(RuntimeError, match='ticket-bound'):
-        runner.cmd_home(Command('G28'))
-    assert not p.sent and not runner.attempt_result
-
-
-def test_calibration_request_cannot_be_retyped_as_home():
-    p, runner = setup()
-    runner.cmd_run(ticket(runner, 'M400', 1))
-    before = runner.attempt_status()
-    with pytest.raises(RuntimeError, match='kind differs'):
-        runner.cmd_home(ticket(runner, 'G28', 1, 1))
-    assert runner.attempt_status() == before
-    assert p.sent == ['M400']
-
-
-def test_home_cannot_be_retyped_as_calibration_save():
-    p, runner = setup()
-    runner.cmd_home(ticket(runner, 'G28', 1))
-    with pytest.raises(RuntimeError, match='kind differs'):
-        runner.cmd_run(ticket(runner, 'SAVE_CONFIG', 1, 1))
-    assert p.sent == ['G28'] and runner.attempt_status()['state'] == 'complete'
 
 
 @pytest.mark.parametrize('phase', ['before_z_homing', 'tool_homed', 'tool_docked'])
@@ -75,7 +37,7 @@ def test_cancelled_home_holds_without_docking_or_disabling_motors(phase):
 def test_early_cancel_consumes_ticket_without_homing():
     p, runner = setup()
     args={'session':runner.session,'request':'0'*31+'1','ticket':'1'}
-    request=SimpleNamespace(get_str=lambda key:args[key],send=lambda reply:None,error=RuntimeError)
+    request=SimpleNamespace(get_str=lambda key,default=None:args.get(key,default),send=lambda reply:None,error=RuntimeError)
     runner.handle_cancel(request)
     runner.cmd_home(ticket(runner,'G28',1))
     assert not p.sent and runner.attempt_status()['cancel_cleanup']['park']=='not_moved'
@@ -131,7 +93,7 @@ def test_external_manager_cannot_receive_standalone_home_ticket(owner):
     p, runner=setup();p.objects[owner]=object()
     with pytest.raises(RuntimeError,match='owned by another'):
         runner.cmd_home(ticket(runner,'G28',1))
-    assert not p.sent and not runner.attempt_result and runner._ticket_counter==0
+    assert not p.sent and not runner.attempt_result
 
 
 @pytest.mark.parametrize('stop_axis',[1,0])

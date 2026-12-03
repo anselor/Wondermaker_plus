@@ -39,7 +39,7 @@ inline Json preview_file(const std::string&path,const Json&metadata,const std::s
  if(!metadata.is_object()||metadata.value("filename",path)!=path)throw std::runtime_error("Metadata belongs to a different file");
  auto materials=metadata_strings(metadata,"filament_type"),colors=metadata_strings(metadata,"preset_colours"),brands=metadata_strings(metadata,"filament_vendor");
  auto count=std::max(materials.size(),colors.size());
- if(usage_tools&&count==0)for(const auto*key:{"filament_used_mm","filament_used_g"})if(metadata.contains(key)&&metadata[key].is_array()){
+ if(usage_tools&&(count==0||metadata.contains("wmp_scan_stat")))for(const auto*key:{"filament_used_mm","filament_used_g"})if(metadata.contains(key)&&metadata[key].is_array()){
   if(metadata[key].size()>32)throw std::runtime_error("Unsupported filament usage metadata");
   count=std::max(count,metadata[key].size());
  }
@@ -54,22 +54,36 @@ inline Json preview_file(const std::string&path,const Json&metadata,const std::s
    usage[i]=usage[i].get<bool>()||values[i].get<double>()>0;
   }
  }
- for(std::size_t i=0;i<count;++i){
-  if(!usage.empty()&&!usage[i].get<bool>())continue;
-  std::string color=i<colors.size()?colors[i].get<std::string>():"#888888";
-  if(color.size()!=7||color[0]!='#'||color.substr(1).find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)color="#888888";
-  Json row={{"id",std::to_string(i)},{"color",color},{"material",i<materials.size()?materials[i].get<std::string>():"Unknown"},{"brand",i<brands.size()?brands[i].get<std::string>():""}};
-  for(const auto*key:{"filament_used_mm","filament_used_g"})if(metadata.contains(key)&&metadata[key].is_array())row[key]=metadata[key][i];
-  result["sliced"].push_back(row);
+ std::set<int> inspected;
+ if(usage_tools&&metadata.contains("wmp_used_tools")){
+  const auto& indices=metadata.at("wmp_used_tools");
+  if(!indices.is_array()||indices.empty()||indices.size()>4)throw std::runtime_error("Invalid inspected tool usage");
+  for(const auto&index:indices){
+   if(!index.is_number_integer()||index.get<int>()<0||index.get<int>()>3||!inspected.insert(index.get<int>()).second)
+    throw std::runtime_error("Invalid inspected tool index");
+  }
+  count=std::max(count,std::size_t(*inspected.rbegin()+1));
  }
- if(usage_tools&&result["sliced"].empty()&&metadata.contains("wmp_used_tools")){
-  const auto indices=metadata.at("wmp_used_tools");if(!indices.is_array()||indices.empty()||indices.size()>4)throw std::runtime_error("Invalid inspected tool usage");
-  std::set<int>seen;for(const auto&index:indices){if(!index.is_number_integer()||index.get<int>()<0||index.get<int>()>3||!seen.insert(index.get<int>()).second)throw std::runtime_error("Invalid inspected tool index");
-   result["sliced"].push_back({{"id",std::to_string(index.get<int>())},{"color","#888888"},{"material","Unknown"},{"brand",""}});}
+ // Rows: tools the body selects, plus tools with usage. A body tool is never
+ // hidden by a zero or missing usage entry.
+ for(std::size_t i=0;i<count;++i){
+  const bool selected=inspected.count(int(i))!=0,used=i<usage.size()&&usage[i].get<bool>();
+  if(!selected&&!used&&!(inspected.empty()&&usage.empty()))continue;
+  std::string color=i<colors.size()?colors[i].get<std::string>():"#888888";
+  const bool color_known=i<colors.size()&&color.size()==7&&color[0]=='#'&&color.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos;
+  if(!color_known)color="#888888";
+  Json row={{"id",std::to_string(i)},{"color",color},{"color_known",color_known},{"material",i<materials.size()?materials[i].get<std::string>():"Unknown"},{"brand",i<brands.size()?brands[i].get<std::string>():""}};
+  // A zero estimate for a selected tool is unknown, not an amount to show.
+  for(const auto*key:{"filament_used_mm","filament_used_g"})
+   if(metadata.contains(key)&&metadata[key].is_array()&&i<metadata[key].size()&&(!selected||metadata[key][i].get<double>()>0))
+    row[key]=metadata[key][i];
+  result["sliced"].push_back(row);
  }
  result["usage_known"]=!usage.empty()||(usage_tools&&metadata.contains("wmp_used_tools"));
  if(result["sliced"].empty())result["metadata_error"]="No used filament metadata available";
  // Keep raw file identity in the revision; a replacement file invalidates mapping.
+ const auto observed=metadata.value("wmp_observed_file_revision",Json());
+ if(observed.is_array()&&observed.size()==5)result["file_revision"]=observed;
  result["file_identity"]={{"size",metadata.value("size",Json())},{"modified",metadata.value("modified",Json())},{"uuid",metadata.value("uuid",Json())}};
  return result;
 }
@@ -83,10 +97,31 @@ inline std::string material_key(std::string value){
  return value;
 }
 inline void project_preview(Json&out,const std::string&path,const Json&metadata,const std::string&error){
- out["files"]=Json::array({preview_file(path,metadata,error,out.value("owner","")=="standalone"&&out.value("print_material_confirmation_protocol",0)==1)});
+ const auto mode=mode_of(out);
+ auto file=preview_file(path,metadata,error,mode.standalone()&&out.value("print_material_confirmation_protocol",0)==1);
+ if(mode.openace()&&error.empty()&&metadata.contains("wmp_used_tools")){
+  auto&rows=file["sliced"];
+  const auto&tools=metadata.at("wmp_used_tools");
+  Json matched=Json::array();
+  for(const auto&tool:tools){
+   const auto id=std::to_string(tool.get<int>());
+   for(const auto&row:rows)if(row.value("id","")==id){matched.push_back(row);break;}
+  }
+  const auto order=metadata.value("wmp_preset_tools",Json::array());
+  if(matched.size()==tools.size())rows=std::move(matched);
+  else if(rows.size()==1&&tools.size()==1)rows[0]["id"]=std::to_string(tools[0].get<int>());
+  else if(rows.size()==tools.size()&&order.size()==tools.size()){
+   for(std::size_t i=0;i<rows.size();++i)rows[i]["id"]=std::to_string(order[i].get<int>());
+  }else{
+   rows=Json::array();
+   file["metadata_error"]="Filament presets do not match the tools used in this file.";
+  }
+  file["usage_known"]=true;
+ }
+ out["files"]=Json::array({std::move(file)});
  for(auto&route:out["routes"]){route["sliced_rows"]=Json::array();if(!route.value("eligible",false))continue;
   std::string material;for(const auto&source:out["sources"])if(source.value("id","")==route.value("source",""))material=material_key(source.value("identity",Json::object()).value("material",""));
-  if(out.value("owner","")=="standalone"&&out.value("print_material_confirmation_protocol",0)==1){
+  if(mode_of(out).standalone()&&out.value("print_material_confirmation_protocol",0)==1){
    route["material_warnings"]=Json::object();
    for(const auto&row:out["files"][0]["sliced"]){const auto id=row.at("id").get<std::string>();route["sliced_rows"].push_back(id);
     auto sliced=row.value("material","");auto actual=material;
@@ -97,7 +132,7 @@ inline void project_preview(Json&out,const std::string&path,const Json&metadata,
      {
       const auto head=route.value("head","");
       const auto caption=head.size()==2&&head[0]=='h'&&head[1]>='0'&&head[1]<='3'
-       ?"Head "+std::to_string(head[1]-'0'+1):"Tool "+id;
+       ?head_label(head):"Tool "+id;
       route["material_warnings"][id]=caption+": file "+(sliced.empty()?"unknown":sliced)+", loaded "+(actual.empty()?"unknown":actual)+".";
      }
    }continue;

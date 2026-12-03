@@ -1,4 +1,4 @@
-"""Stop points recorded in the cancellation journal."""
+"""Stop points recorded in the in-memory cancellation record."""
 import re
 
 import pytest
@@ -22,10 +22,6 @@ def _restore(material):
     return material._print_cancel
 
 
-def _write(material, record):
-    material._write_recovery_json(material._cancellation()._print_cancel_path(), record)
-
-
 def _begin(managed_cancel_intent):
     fixture, binding, cleanup, original_worker = managed_cancel_intent
     material = fixture[0]
@@ -33,14 +29,13 @@ def _begin(managed_cancel_intent):
     return material
 
 
-def test_v3_record_with_stop_point_round_trips(managed_cancel_intent):
+def test_stop_point_is_recorded_and_not_restored_after_restart(managed_cancel_intent):
     material = _begin(managed_cancel_intent)
     material._record_stop_point(**STOP)
     assert material._print_cancel['version'] == 3
     assert len(material._print_cancel['stages']) == 6
-    record = _restore(material)
-    assert record['version'] == 3 and record['stop_point'] == STOP
-    assert record['state'] == 'unknown'
+    assert material._print_cancel['stop_point'] == STOP
+    assert _restore(material) == {}
 
 
 def test_stage_update_keeps_version_3(managed_cancel_intent):
@@ -48,42 +43,6 @@ def test_stage_update_keeps_version_3(managed_cancel_intent):
     material._record_stop_point(**STOP)
     material._cancellation()._print_cancel_stage('draining')
     assert material._print_cancel['version'] == 3
-
-
-@pytest.mark.parametrize('bad', [{'phase': 'Homed', 'label': 'x', 'state': 'y'},
-    {'phase': 'homed', 'label': 'x'}, {'phase': 'homed', 'label': 'x', 'state': 'y', 'extra': 1},
-    'homed', {'phase': 'homed', 'label': 1, 'state': 'y'},
-    {'phase': 'homed', 'label': 'x' * 161, 'state': 'y'}])
-def test_v3_rejects_malformed_stop_point(managed_cancel_intent, bad):
-    material = _begin(managed_cancel_intent)
-    _write(material, dict(material._print_cancel, version=3, stop_point=bad))
-    record = _restore(material)
-    assert record['state'] == 'unknown'
-    assert record['message'].startswith('Print cancellation record is unreadable')
-
-
-def test_v3_without_stop_point_restores(managed_cancel_intent):
-    material = _begin(managed_cancel_intent)
-    _write(material, dict(material._print_cancel, version=3))
-    assert 'stop_point' not in _restore(material)
-    assert material._print_cancel['version'] == 3
-
-
-def test_v2_record_still_restores(managed_cancel_intent):
-    material = _begin(managed_cancel_intent)
-    assert material._print_cancel['version'] == 2
-    _write(material, dict(material._print_cancel))
-    record = _restore(material)
-    assert record['version'] == 2 and record['state'] == 'unknown'
-    assert len(record['stages']) == 6
-
-
-def test_v2_record_with_stop_point_is_unreadable(managed_cancel_intent):
-    material = _begin(managed_cancel_intent)
-    _write(material, dict(material._print_cancel, stop_point=dict(STOP)))
-    record = _restore(material)
-    assert record['state'] == 'unknown'
-    assert record['message'].startswith('Print cancellation record is unreadable')
 
 
 def _cancelled(legacy_cancel_routes):
@@ -143,14 +102,14 @@ def test_unknown_stop_phase_is_an_error_even_without_request(legacy_cancel_route
         handlers['_WMP_STOP_POINT'](_point(phase))
 
 
-def test_stop_point_raises_even_when_persist_fails(legacy_cancel_routes, monkeypatch):
+def test_stop_point_raises_without_any_disk_write(legacy_cancel_routes, monkeypatch):
     material, objects, cleanup, handlers = _cancelled(legacy_cancel_routes)
     def fail(*args, **kwargs):
         raise OSError('disk')
     monkeypatch.setattr(material._recovery_storage(), '_write_recovery_json', fail)
     with pytest.raises(ValueError, match='Print cancellation requested; stopped at'):
         handlers['_WMP_STOP_POINT'](_point())
-    assert material._print_cancel['persistence_error'] == 'disk'
+    assert material._print_cancel['stop_point']['phase'] == 'homed'
 
 
 def test_stop_waits_rejects_bad_enable(legacy_cancel_routes):
@@ -197,7 +156,7 @@ def test_reset_file_event_closes_wait_region(tmp_path):
     material = WMMaterial(Config(printer, tmp_path))
     handle = object()
     printer.objects['virtual_sdcard'].current_file = handle
-    material._stop_waits = {'session': material.session_id, 'handle': handle}
+    material.cmd_STOP_WAITS({'ENABLE': '1'})
     assert material.stop_waits_open() is True
     for callback in printer.events['virtual_sdcard:reset_file']:
         callback()
@@ -666,12 +625,12 @@ def _start_print_env(managed_cancel_intent, guarded_legacy_dispatch, stuck=None)
     fixture's _cancel_routes_ready ran before the vendor heaters existed.
     """
     from types import SimpleNamespace as NS
+    from unittest.mock import patch
     fixture, dispatcher, events, waiting, vendor = guarded_legacy_dispatch
     material, objects, states, calls, review, request, timers, body, locked = fixture
     printer = material.printer
     printer.quick_stop_flag = False
     printer.is_shutdown = lambda: False
-    printer.get_start_args = lambda: {}
     env = NS(material=material, objects=objects, dispatcher=dispatcher, vendor=vendor, timers=timers,
              locked=locked, cleanup=managed_cancel_intent[2], ran=[], pauses=[], on_pause=None, targets={})
     def pause(eventtime):
@@ -693,6 +652,7 @@ def _start_print_env(managed_cancel_intent, guarded_legacy_dispatch, stuck=None)
     host.heaters = {name: Heater(name) for name in host.available_sensors}
     host._get_temp = lambda eventtime: 'T:%d' % len(env.pauses)
     host.get_all_heaters = lambda: [name for name in host.available_sensors if name in states]
+    host.lookup_heater = host.heaters.__getitem__
     objects['heaters'] = host
     objects.setdefault('toolhead', NS()).get_last_move_time = lambda: 0.
     dispatcher.respond_raw = lambda message: None
@@ -718,6 +678,10 @@ def _start_print_env(managed_cancel_intent, guarded_legacy_dispatch, stuck=None)
         record(gcmd)
         s = gcmd.get_float('S')
         run('M140 S%g\nTEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=%g MAXIMUM=%g' % (s, s - 1, s + 1))
+    def wait_start_bed(gcmd):
+        record(gcmd)
+        with patch.object(dispatcher, 'run_script_from_command', run):
+            material.cmd_WAIT_START_BED(dispatcher._get_extended_params(gcmd))
     def m109(gcmd):
         # [gcode_macro M109]: SET_HEATER_TEMPERATURE, then TEMPERATURE_WAIT within S +/- 2.5.
         record(gcmd)
@@ -734,6 +698,7 @@ def _start_print_env(managed_cancel_intent, guarded_legacy_dispatch, stuck=None)
     for name in ('TEMPERATURE_WAIT', '_WMP_STOP_POINT', '_WMP_STOP_WAITS'):
         handlers[name] = recorded(handlers[name])
     handlers.update({'SET_HEATER_TEMPERATURE': set_heater, 'M140': m140, 'M190': m190, 'M109': m109,
+                     '_WMP_WAIT_START_BED': wait_start_bed,
                      'G1': record, 'M104': record})
     for name in ('G28', 'BED_MESH_CALIBRATE', 'T0', 'T1', 'T2', 'T3'):
         handlers[name] = record
@@ -755,7 +720,7 @@ def _finish_sd_error_cancel(env):
     env.objects['print_stats'].state = 'error'
     env.locked[0] = False
     env.timers[-1].callback(5.)
-    assert env.material._print_cancel['state'] == 'complete'
+    assert env.material._print_cancel['state'] == 'complete', env.material._print_cancel.get('message')
     assert _motion_or_tool(env.cleanup) == []
     assert not any(line.startswith('G1') for line in env.cleanup)
 
@@ -1006,7 +971,7 @@ def test_pre_homing_state_text_does_not_claim_axes_unhomed(phase):
     assert state.startswith('not homed by this job')
 
 
-@pytest.mark.parametrize('change', [None, 'generation', 'session', 'handle', 'openace', 'quick_stop', 'shutdown'])
+@pytest.mark.parametrize('change', [None, 'handle', 'openace', 'quick_stop', 'shutdown'])
 def test_cancel_generation_unwind_is_only_cancelled_for_its_bound_job(legacy_cancel_routes, change):
     import io
     from test_wm_material import FakeCommand
@@ -1079,8 +1044,12 @@ def test_calibration_wait_requires_command_owner_and_keeps_vendor_behavior(wait_
 
 
 @pytest.mark.parametrize('after', [2, 5])
-def test_bound_calibration_mesh_cancel_retracts_and_never_finalizes(mesh_env, after):
+@pytest.mark.parametrize('local_openace', [False, True])
+def test_bound_calibration_mesh_cancel_retracts_and_never_finalizes(mesh_env, after, local_openace):
+    from types import SimpleNamespace as NS
     env = mesh_env
+    if local_openace:
+        env.objects['openace'] = NS(operation=None, job_active=False)
     calibration, attempt, actor = _bound_calibration(env)
     env.rig.on_probe = lambda count: count == after and attempt.update(cancel_requested=True)
     with pytest.raises(ValueError, match='stopped (between bed mesh points|before bed mesh finalization)'):
@@ -1279,3 +1248,70 @@ def test_resume_macro_boundary_stops_before_next_action(wait_env, monkeypatch, p
     assert tail == [] and env.forwarded == []
     assert env.material._print_cancel['stop_point']['label'] == StopPoints.STOP_POINTS[phase][0]
     assert env.material._stop_points()._resume_scope is None
+
+
+@pytest.mark.parametrize('filament_active', [False, True])
+@pytest.mark.parametrize('replaced', [False, True])
+def test_openace_print_stop_quiesces_sd_before_stock_cleanup(
+        legacy_cancel_routes, filament_active, replaced):
+    from types import SimpleNamespace
+
+    fixture, binding, cleanup, handlers, forwarded = legacy_cancel_routes
+    material, objects, states, calls, review, request, timers, body, locked = fixture
+    sd = objects['virtual_sdcard']
+    gcode = objects['gcode']
+    aborts = []
+    objects['openace'] = SimpleNamespace(
+        operation={} if filament_active else None, abort_operation=aborts.append)
+    gcode.run_script_from_command = lambda script: forwarded.append(script)
+    reactor = material.printer.get_reactor()
+    unregistered = []
+    reactor.unregister_timer = unregistered.append
+    sd.cmd_from_sd = True
+
+    gcode.run_script('CANCEL_PRINT')
+    assert sd.must_pause_work
+    assert material.stop_requested() == {'scope': 'print'}
+    assert len(aborts) == int(filament_active)
+    worker = timers[-1]
+    gcode.run_script('CANCEL_PRINT')  # SD error fallback coalesces with the UI request.
+    assert timers[-1] is worker and not forwarded
+    assert worker.callback(1.) == 1.05
+
+    sd.cmd_from_sd = False
+    sd.work_timer = None
+    locked[0] = False
+    if replaced:
+        sd.current_file = object()
+    assert worker.callback(2.) == reactor.NEVER
+    assert unregistered == [worker]
+    assert forwarded == ([] if replaced else ['CANCEL_PRINT'])
+    assert material.stop_requested() is None
+
+
+def test_openace_startup_cooldown_unwinds_on_stop(wait_env):
+    from types import SimpleNamespace
+
+    env = wait_env
+    env.objects['openace'] = SimpleNamespace(operation=None)
+    env.host.heaters['heater_bed'] = Sensor([41.])
+    _open(env)
+    env.on_pause = lambda count: env.objects['gcode'].run_script('CANCEL_PRINT')
+    with pytest.raises(ValueError, match='stopped while heating bed'):
+        env.handlers['TEMPERATURE_WAIT'](WaitCommand(SENSOR='heater_bed', MAXIMUM=37.))
+    assert len(env.pauses) == 1
+    assert not env.material.stop_waits_open()
+    assert not getattr(env.material, '_print_cancel', {})
+
+
+def test_openace_startup_mesh_stop_never_finalizes(mesh_env):
+    from types import SimpleNamespace
+
+    env = mesh_env
+    env.objects['openace'] = SimpleNamespace(operation=None)
+    _open(env)
+    env.rig.on_probe = lambda count: count == 2 and env.objects['gcode'].run_script('CANCEL_PRINT')
+    with pytest.raises(ValueError, match=MESH_LABEL % (2, 5)):
+        env.rig.helper.start_probe(MeshCommand())
+    assert len(env.rig.xy_points()) == 2
+    assert env.rig.finalized == []

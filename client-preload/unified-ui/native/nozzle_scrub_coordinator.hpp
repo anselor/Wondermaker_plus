@@ -135,6 +135,7 @@ public:
    flow_.open(heads,combined,data.value("calibration_session",""));
    request_.clear();pending_=false;
    flow_.observe(data,now_());view=nozzle_scrub_view(flow_.facts());}
+ nozzle_scrub_probe_height(view,data);
   action_.store(ActionNone);start_button_=nullptr;shown_=ScreenNone;
   if(view.state==ScrubState::Prepare){
    screen_.created(stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr));screen_.update(view);
@@ -280,6 +281,7 @@ public:
   if(start)start_from_prepare(brush);
   {std::lock_guard<std::mutex>lock(mutex_);
    view=nozzle_scrub_view(flow_.facts());hold=flow_.hold();bound=bound_locked();}
+  nozzle_scrub_probe_height(view,data);
   if(data.value("calibration_cancel_protocol",0)==2&&(view.state==ScrubState::Calibrate||view.state==ScrubState::Remeasure))view.cancel_visible=data.value("maintenance_cancel_available",false);
   if(view.state==ScrubState::Cancelling&&!data.value("maintenance_cancel_message","").empty())view.body=data.value("maintenance_cancel_message","");
   bool cancel=false,close=false;

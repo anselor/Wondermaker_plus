@@ -89,7 +89,7 @@ class RawHoming:
         parameters = gcmd.get_command_parameters()
         axes = '/'.join(axis for axis in 'XYZ' if axis in parameters) or 'X/Y/Z'
         binding = dict(HEX=b'G28'.hex(), SESSION=calibration.session,
-                       REQUEST=uuid.uuid4().hex, TICKET=str(calibration._ticket_counter + 1), SEQUENCE='0')
+                       REQUEST=uuid.uuid4().hex, SEQUENCE='0')
         request = calibration.gcode.create_gcode_command('_WMP_HOME_COMMAND', '_WMP_HOME_COMMAND', binding)
         return calibration._run_operation(request, 'home',
             execute=lambda: self.original(gcmd), home_axes=axes, home_origin='raw')

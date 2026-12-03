@@ -52,6 +52,18 @@ def test_progress_reads_do_not_change_state_or_hold_machine(preparation):
     assert not v.calls
 
 
+@pytest.mark.parametrize('actual, use_fan', [(36.08, False), (60., True)])
+def test_start_bed_wait_allows_small_overshoot_and_restores_cooling_fan(preparation, actual, use_fan):
+    v = preparation
+    v.temperatures['bed'] = lambda: actual
+    v.objects['fan_generic auxiliary_fan'] = NS(
+        fan=NS(max_power=.5), get_status=lambda _: {'speed': .125})
+    v.feature.cmd_WAIT_START_BED(Command(TARGET=35))
+    wait = 'M140 S35\nTEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=34 MAXIMUM=37'
+    assert v.calls == (['SET_FAN_SPEED FAN=auxiliary_fan SPEED=1', wait,
+                        'SET_FAN_SPEED FAN=auxiliary_fan SPEED=0.25'] if use_fan else [wait])
+
+
 def test_old_attempt_is_not_shown_for_new_print_of_same_filename(preparation):
     v=preparation;v.feature.cmd_BEGIN(Command())
     v.sd.current_file=object()
@@ -206,3 +218,14 @@ def test_pending_file_progress_continues_into_the_actual_sd_preparation(preparat
     assert [step['phase'] for step in progress['steps']][:2] == ['file', 'preheat']
     v.feature.file_scan_progress(attempt, 200)
     assert 'file_progress' not in v.feature.get_status(0)
+
+
+def test_saved_mesh_reports_load_without_probe_progress(preparation):
+    feature = preparation.feature
+    feature.cmd_BEGIN(Command(MESH='load'))
+    feature.cmd_STAGE(Command(PHASE='mesh_load'))
+    status = feature.get_status(0)
+    assert status['phase'] == 'mesh_load'
+    assert {'phase': 'mesh_load', 'label': 'Load saved bed mesh'} in status['steps']
+    assert not any(step['phase'] == 'mesh' for step in status['steps'])
+    assert 'mesh_progress' not in status

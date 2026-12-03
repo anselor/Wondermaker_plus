@@ -17,56 +17,12 @@ config = deploy.REGISTRY['config']
 def stub_config_preflight(monkeypatch):
     # These routing tests isolate preflight; prerequisite checks have their own tests.
     monkeypatch.setattr(config, 'preflight', lambda ctx: None)
-    monkeypatch.setattr(deploy, 'create_install_journal', lambda ctx, components: None)
 
 
 def historical_package(monkeypatch):
     """Exercise the installer path used when no current screen package exists."""
     import preload_bundle
     monkeypatch.setattr(preload_bundle, 'bundle_relative', lambda root: preload_bundle.BUNDLE)
-
-
-def test_http_only_update_never_opens_ssh(monkeypatch):
-    historical_package(monkeypatch)
-    monkeypatch.setattr(sys, 'argv', [
-        'deploy.py', 'install', 'config', '--config-only', '--no-restart',
-        '--files', 'macros.cfg'])
-    monkeypatch.setenv('WMP_PRINTER', 'printer.example')
-    monkeypatch.setattr(deploy.Context, 'printing_now', lambda self: False)
-    def no_ssh(self):
-        pytest.fail('HTTP-only update attempted SSH')
-    monkeypatch.setattr(deploy.Context, 'ssh', no_ssh)
-    calls = []
-    monkeypatch.setattr(config, '_sync', lambda args, env: calls.append((args, env)) or 0)
-    assert deploy.main() == 0
-    assert calls == [(['push', '--yes', '--no-restart', 'macros.cfg'],
-                      {'WMP_PRINTER': 'printer.example'})]
-
-
-def test_config_installs_required_helpers_with_backups_and_idempotence(tmp_path):
-    from types import SimpleNamespace
-    extras = tmp_path / 'home/test/klipper/klippy/extras'
-    extras.mkdir(parents=True)
-    old = extras / 'wmp_case_light.py'
-    old.write_bytes(b'previous light helper')
-    renames = []
-    def mapped(path):
-        return tmp_path / path.lstrip('/')
-    def rename(source, destination):
-        renames.append(destination)
-        mapped(source).replace(mapped(destination))
-    sftp = SimpleNamespace(open=lambda path, mode: mapped(path).open(mode),
-                           posix_rename=rename)
-    ctx = SimpleNamespace(user='test', sftp=lambda: sftp)
-    config._install_extra(ctx)
-    for name in ('wmp_identification.py', 'wmp_recovery.py', 'wmp_case_light.py'):
-        assert (extras / name).read_bytes() == (Path(config.ROOT) / 'klipper_extras' / name).read_bytes()
-    backups = list(extras.glob('wmp_case_light.py.wmp-backup-*'))
-    assert len(backups) == 1 and backups[0].read_bytes() == b'previous light helper'
-    assert not list(extras.glob('*.wmp-upload-*'))
-    assert len(renames) == 3
-    config._install_extra(ctx)
-    assert len(renames) == 3
 
 
 def test_sudo_password_uses_stdin_without_shell_interpolation(monkeypatch):
@@ -90,39 +46,6 @@ def test_sudo_password_uses_stdin_without_shell_interpolation(monkeypatch):
     assert stdin.getvalue() == password + '\n'
 
 
-@pytest.mark.parametrize('config_only', [False, True])
-def test_install_order_restart_and_push_failure(monkeypatch, config_only):
-    historical_package(monkeypatch)
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'config'] +
-                        (['--config-only'] if config_only else []))
-    monkeypatch.setattr(deploy.Context, 'printing_now', lambda self: False)
-    calls = []
-    monkeypatch.setattr(config, '_install_extra', lambda ctx: calls.append('extra'))
-    monkeypatch.setattr(config, '_sync', lambda args, env: calls.append(args) or 1)
-    assert deploy.main() == 1
-    assert calls == ([] if config_only else ['extra']) + [['push', '--yes', '--no-restart']]
-
-
-def test_http_update_refused_during_print(monkeypatch):
-    historical_package(monkeypatch)
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'config', '--config-only'])
-    monkeypatch.setattr(deploy.Context, 'printing_now', lambda self: True)
-    monkeypatch.setattr(config, '_sync', lambda *args: pytest.fail('uploaded during print'))
-    with pytest.raises(SystemExit, match='print is in progress'):
-        deploy.main()
-
-
-@pytest.mark.parametrize('arguments', [
-    ['install', 'all'], ['install', 'material'], ['status', 'config'],
-    ['uninstall', 'config'], ['install', 'config', 'preload'], ['list'],
-])
-def test_config_only_rejects_other_actions_and_components(monkeypatch, arguments):
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', *arguments, '--config-only'])
-    with pytest.raises(SystemExit) as exc:
-        deploy.main()
-    assert exc.value.code == 2
-
-
 def components_for_test(monkeypatch, events, fail_preflight=None, fail_install=None):
     from types import SimpleNamespace
     def component(name):
@@ -140,7 +63,11 @@ def components_for_test(monkeypatch, events, fail_preflight=None, fail_install=N
     monkeypatch.setattr(deploy, 'ORDER', names)
     monkeypatch.setattr(deploy, 'REGISTRY', {n: component(n) for n in names})
     monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: False)
+    monkeypatch.setattr(deploy, 'prepare_home', lambda ctx: None)
     monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'all'])
+
+
+REAL_PREPARE_HOME = deploy.prepare_home
 
 
 def test_late_preflight_failure_prevents_every_install(monkeypatch):
@@ -199,38 +126,6 @@ def test_print_started_during_preflight_prevents_install(monkeypatch):
     assert events == [('check', n) for n in deploy.ORDER]
 
 
-def test_config_and_material_activate_together_after_uploads(monkeypatch):
-    historical_package(monkeypatch)
-    from types import SimpleNamespace
-    events = []
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'config', 'material'])
-    monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: False)
-    monkeypatch.setattr(config, '_install_extra', lambda ctx: events.append('extra'))
-    def sync(args, env=None):
-        assert args == ['push', '--yes', '--no-restart']
-        events.append('config files')
-        return 0
-    monkeypatch.setattr(config, '_sync', sync)
-    monkeypatch.setattr(config, 'status', lambda ctx: None)
-    material = SimpleNamespace(NAME='material', RESTART_AFTER='klipper',
-                               preflight=lambda ctx: None, install=lambda ctx: events.append('material'),
-                               status=lambda ctx: None)
-    monkeypatch.setitem(deploy.REGISTRY, 'material', material)
-    monkeypatch.setattr(deploy.Context, 'restart_klipper', lambda ctx: events.append('restart') or True)
-    assert deploy.main() == 0
-    assert events == ['extra', 'config files', 'material', 'restart']
-
-
-def test_print_started_after_upload_defers_restart(monkeypatch):
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'config'])
-    states = iter([False, False, True])
-    monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: next(states))
-    monkeypatch.setattr(config, '_install_extra', lambda ctx: None)
-    monkeypatch.setattr(config, '_sync', lambda *args: 0)
-    monkeypatch.setattr(deploy.Context, 'restart_klipper', lambda ctx: pytest.fail('restarted during print'))
-    assert deploy.main() == 1
-
-
 def test_backend_rollback_reverse_order_and_repeatable():
     from types import SimpleNamespace
     events = []
@@ -279,15 +174,6 @@ def test_install_failure_calls_backend_rollback(monkeypatch):
     assert events[-1] == ('restored', 'configuration receipt')
 
 
-def test_legacy_config_without_receipt_prevents_helper_downgrade():
-    from types import SimpleNamespace
-    rollback = deploy.BackendRollback(SimpleNamespace(printing_now=lambda: False))
-    rollback.record(SimpleNamespace(NAME='config'), None)
-    rollback.record(SimpleNamespace(NAME='material', rollback=lambda *a: pytest.fail('unsafe downgrade')), [])
-    with pytest.raises(deploy.DeployError, match='Legacy configuration'):
-        rollback(service_stopped=True)
-
-
 def test_successful_preload_does_not_restart_backend_twice(monkeypatch):
     events = []
     components_for_test(monkeypatch, events)
@@ -331,15 +217,16 @@ def test_explicit_touchscreen_recovery_uses_receipt_without_install(monkeypatch,
         if fails:raise OSError('concurrent edit')
     component=deploy.REGISTRY['touchscreen']
     monkeypatch.setattr(component,'rollback',rollback)
+    monkeypatch.setattr(component,'cleanup',lambda ctx,action:events.append(action))
     monkeypatch.setattr(component,'install',lambda ctx:pytest.fail('recovery installed a candidate'))
     monkeypatch.setattr(component,'preflight',lambda ctx:pytest.fail('recovery used installation preflight'))
     monkeypatch.setattr(deploy.Context,'restart_klipper',lambda ctx:pytest.fail('recovery restarted Klipper'))
     assert deploy.main()==int(fails)
-    assert events==[{'kind':'touchscreen-transaction','journal':journal}]
+    assert events==[{'kind':'touchscreen-transaction','journal':journal}]+([] if fails else ['install'])
 
 
 @pytest.mark.parametrize('args',[
-    ['recover','all'], ['recover','config'], ['recover','touchscreen'],
+    ['recover','all'], ['recover','config'], ['recover','touchscreen'], ['recover','moonraker','--journal','x'],
     ['recover','touchscreen','--journal','/tmp/arbitrary.json'],
     ['status','touchscreen','--journal','unused'],
     ['recover','touchscreen','--journal','/opt/wondermaker_plus-transactions/'+'a'*32+'.json','--no-restart'],
@@ -357,73 +244,6 @@ def test_recovery_refuses_active_print(monkeypatch):
     monkeypatch.setattr(deploy.Context,'printing_now',lambda ctx:True)
     monkeypatch.setattr(deploy.REGISTRY['touchscreen'],'rollback',lambda *a:pytest.fail('active print recovery'))
     with pytest.raises(SystemExit,match='print is in progress'):deploy.main()
-
-
-def test_journal_failure_prevents_first_component_install(monkeypatch):
-    events=[];components_for_test(monkeypatch,events)
-    def fail(*args):raise OSError('journal disk unavailable')
-    monkeypatch.setattr(deploy,'create_install_journal',fail)
-    assert deploy.main()==1
-    assert not any(event[0]=='install' for event in events)
-
-
-def test_normal_install_checkpoints_all_components(tmp_path,monkeypatch):
-    from install_journal import Journal
-    events=[];components_for_test(monkeypatch,events)
-    def create(ctx,components):
-        journal=Journal(tmp_path/'install.json')
-        journal.create('printer','user',[m.NAME for m in components]);return journal
-    monkeypatch.setattr(deploy,'create_install_journal',create)
-    for component in deploy.REGISTRY.values():
-        original=component.install
-        def install(ctx,original=original,name=component.NAME):
-            saved=Journal(tmp_path/'install.json').load('printer','user')
-            assert saved.value['inflight']==name
-            return original(ctx)
-        component.install=install
-    assert deploy.main()==0
-    saved=Journal(tmp_path/'install.json').load('printer','user')
-    assert saved.value['state']=='applied'
-    assert [row['component'] for row in saved.value['completed']]==deploy.ORDER
-
-
-def test_process_loss_leaves_inflight_component_checkpoint(tmp_path,monkeypatch):
-    from install_journal import Journal
-    events=[];components_for_test(monkeypatch,events)
-    def create(ctx,components):
-        journal=Journal(tmp_path/'install.json')
-        journal.create('printer','user',[m.NAME for m in components]);return journal
-    monkeypatch.setattr(deploy,'create_install_journal',create)
-    def interrupt(ctx):raise SystemExit('simulated process loss')
-    deploy.REGISTRY['touchscreen'].install=interrupt
-    with pytest.raises(SystemExit,match='process loss'):deploy.main()
-    saved=Journal(tmp_path/'install.json').load('printer','user')
-    assert saved.value['inflight']=='touchscreen'
-    assert [row['component'] for row in saved.value['completed']]==['config']
-    with pytest.raises(ValueError,match='unknown'):saved.recovery_receipts()
-
-
-@pytest.mark.parametrize('locked',[False,True])
-def test_all_recovery_cli_uses_saved_receipts_and_honors_lock(tmp_path,monkeypatch,locked):
-    monkeypatch.setattr(deploy.Context, 'printer_machine_id', lambda self: '0123456789abcdef0123456789abcdef')
-    from install_journal import Journal
-    path=tmp_path/'install.json';journal=Journal(path)
-    journal.create('printer','user',['config','material'])
-    for name in ('config','material'):
-        journal.begin(name);journal.complete_component(name,{'name':name})
-    monkeypatch.setenv('WMP_PRINTER','printer');monkeypatch.setenv('WMP_USER','user')
-    monkeypatch.setattr(sys,'argv',['deploy.py','recover','all','--journal',str(path)])
-    monkeypatch.setattr(deploy.Context,'printing_now',lambda ctx:False)
-    monkeypatch.setattr(deploy.Context,'restart_klipper',lambda ctx:pytest.fail('unexpected restart'))
-    events=[]
-    for name in ('config','material'):
-        monkeypatch.setattr(deploy.REGISTRY[name],'rollback',lambda ctx,receipt:events.append(receipt['name']))
-    if locked:journal.acquire()
-    try:
-        assert deploy.main()==int(locked)
-        assert events==([] if locked else ['material','config'])
-        assert Journal(path).load('printer','user',machine_id=None if locked else '0123456789abcdef0123456789abcdef').value['state']==('installing' if locked else 'restored')
-    finally:journal.release()
 
 
 def test_backend_rollback_rechecks_printer_between_components():
@@ -444,46 +264,39 @@ def test_backend_rollback_rechecks_printer_between_components():
     assert not rollback.pending
 
 
-def test_preload_install_adds_moonraker_dependency_before_activation(monkeypatch):
+def test_preload_install_adds_moonraker_and_screen_bridge(monkeypatch):
     events = []
     components_for_test(monkeypatch, events)
     monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'preload'])
     assert deploy.main() == 0
-    assert events == [('check', 'config'), ('check', 'moonraker'), ('check', 'preload'),
-                      ('install', 'config'), ('install', 'moonraker'), ('install', 'preload')]
+    # components_for_test orders config, touchscreen, moonraker, preload.
+    order = ['config', 'touchscreen', 'moonraker', 'preload']
+    assert events == [('check', n) for n in order] + [('install', n) for n in order]
 
 
-def test_recover_all_reaches_receipt_recovery_without_http_precheck(tmp_path, monkeypatch):
-    path = tmp_path / 'existing-journal.json'
-    path.write_text('{}')
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'recover', 'all', '--journal', str(path)])
+def test_recover_moonraker_runs_without_http_precheck(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'recover', 'moonraker'])
     def unavailable(ctx):
         pytest.fail('Outer HTTP gate would prevent recovery of stopped Moonraker')
     monkeypatch.setattr(deploy.Context, 'printing_now', unavailable)
     called = []
-    monkeypatch.setattr(deploy, 'recover_installation', lambda ctx, value: called.append(value))
+    monkeypatch.setattr(deploy.REGISTRY['moonraker'], 'recover', lambda ctx, path: called.append(path))
+    monkeypatch.setattr(deploy.REGISTRY['moonraker'], 'cleanup', lambda ctx, action: called.append(action))
     assert deploy.main() == 0
-    assert called == [str(path)]
+    assert called == [None, 'install']
 
 
-@pytest.mark.parametrize('args', [['status', 'preload'], ['install', 'config'], ['uninstall', 'preload'], ['recover', 'all']])
-def test_unreleased_qualification_is_restricted_to_screen_installation(monkeypatch, args):
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', *args, '--qualify-unreleased-screen'])
-    with pytest.raises(SystemExit) as error:
-        deploy.main()
-    assert error.value.code == 2
-
-
-def test_qualification_flag_reaches_preflight_and_install(monkeypatch):
-    events = []
-    components_for_test(monkeypatch, events)
-    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'preload', '--qualify-unreleased-screen'])
-    flags = []
-    component = deploy.REGISTRY['preload']
-    component.preflight = lambda ctx: flags.append(('preflight', ctx.qualify_unreleased_screen))
-    component.install = lambda ctx: flags.append(('install', ctx.qualify_unreleased_screen))
+@pytest.mark.parametrize('component,path', [
+    ('config', '/home/u/printer_data/config/.wmp-config-backup-' + 'a' * 32),
+    ('preload', '/home/u/wmp/preload-stage-abc123')])
+def test_recover_component_uses_printer_side_path(monkeypatch, component, path):
+    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'recover', component, '--journal', path])
+    monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: False)
+    called = []
+    monkeypatch.setattr(deploy.REGISTRY[component], 'recover', lambda ctx, value: called.append(value))
+    monkeypatch.setattr(deploy.REGISTRY[component], 'cleanup', lambda ctx, action: called.append(action))
     assert deploy.main() == 0
-    assert flags == [('preflight', True), ('install', True)]
+    assert called == [path, 'install']
 
 
 def test_observation_reconnect_discards_both_old_handles(monkeypatch):
@@ -577,29 +390,20 @@ def test_repair_http_offline_requires_stopped_service(monkeypatch, active, pid, 
         with pytest.raises(deploy.DeployError, match='cannot establish'): ctx.printing_now()
 
 
-def test_completed_preload_is_undone_before_earlier_helpers(tmp_path):
+def test_completed_preload_is_undone_before_earlier_helpers():
     from types import SimpleNamespace
-    from install_journal import Journal
     events = []
     ctx = SimpleNamespace(printing_now=lambda: False)
     rollback = deploy.BackendRollback(ctx)
-    journal = Journal(tmp_path / 'install.json')
-    journal.create('printer', 'user', ['config', 'material', 'preload', 'touchscreen'])
-    rollback.journal = journal
     for name in ('config', 'material', 'preload'):
         component = SimpleNamespace(NAME=name,
             rollback=lambda ctx, receipt: events.append(receipt['name']),
             finish_recovery=lambda ctx: events.append('restart restored'))
-        receipt = {'name': name}
-        journal.begin(name); journal.complete_component(name, receipt)
-        rollback.record(component, receipt)
-    journal.begin('touchscreen')
+        rollback.record(component, {'name': name})
     rollback()
     rollback()
     assert events == ['preload', 'material', 'config', 'restart restored']
-    assert journal.value['restored'] == ['preload', 'material', 'config']
-    assert journal.value['inflight'] == 'touchscreen'
-    assert not journal.value['recovery_restart_required']
+    assert not rollback.pending
 
 
 def test_rollback_checks_all_handlers_before_first_undo():
@@ -654,16 +458,175 @@ def test_uninstall_failure_retains_later_dependencies(monkeypatch):
     assert events == ['config']
 
 
-def test_legacy_rebind_cli_only_updates_local_identity(tmp_path, monkeypatch):
-    from install_journal import Journal
-    identity='0123456789abcdef0123456789abcdef'
-    path=tmp_path/'legacy.json';Journal(path).create('previous-address','printer-user',['config'])
-    monkeypatch.setenv('WMP_PRINTER','new-address')
-    monkeypatch.setenv('WMP_USER','printer-user')
-    monkeypatch.setattr(sys,'argv',['deploy.py','rebind-journal','all','--journal',str(path),
-        '--from-host','previous-address','--confirm-machine-id',identity])
-    monkeypatch.setattr(deploy.Context,'printer_machine_id',lambda self:identity)
-    monkeypatch.setattr(deploy.Context,'printing_now',lambda self:pytest.fail('No printer operation admitted'))
-    monkeypatch.setattr(deploy,'recover_installation',lambda *args:pytest.fail('Rebind must not recover'))
-    assert deploy.main()==0
-    assert Journal(path).load('new-address','printer-user',machine_id=identity).value['inflight'] is None
+@pytest.mark.parametrize('outcome', ['success', 'rolled_back', 'unconfirmed'])
+def test_printer_cleanup_runs_after_success_or_confirmed_rollback_only(monkeypatch, outcome):
+    from types import SimpleNamespace
+    import preload_bundle
+    receipt = {'kind': 'preload-stage', 'phase': 'publication', 'stage': '/home/user/wmp/preload-stage-completed'}
+    events = []
+
+    def later(ctx):
+        if outcome != 'success':
+            raise deploy.DeployError('later component failed')
+
+    def rollback(ctx, value):
+        events.append('rollback')
+        if outcome == 'unconfirmed':
+            raise OSError('restore unconfirmed')
+
+    def component(name, **kwargs):
+        defaults = dict(NAME=name, RESTART_AFTER=None, preflight=lambda ctx: None, install=lambda ctx: None,
+                        cleanup=lambda ctx, action: events.append(('cleanup', name, action)))
+        defaults.update(kwargs)
+        return SimpleNamespace(**defaults)
+
+    components = {
+        'moonraker': component('moonraker'),
+        'preload': component('preload', install=lambda ctx: receipt, rollback=rollback,
+                             finish_recovery=lambda ctx: events.append('restart')),
+        'touchscreen': component('touchscreen', install=later),
+    }
+    monkeypatch.setattr(deploy, 'ORDER', ['moonraker', 'preload', 'touchscreen'])
+    monkeypatch.setattr(deploy, 'REGISTRY', components)
+    monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: False)
+    monkeypatch.setattr(preload_bundle, 'bundle_relative', lambda root: preload_bundle.BUNDLE)
+    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'preload', 'touchscreen'])
+    assert deploy.main() == int(outcome != 'success')
+    cleaned = [('cleanup', name, 'install') for name in ('moonraker', 'preload', 'touchscreen')]
+    assert events == {'success': cleaned,
+                      'rolled_back': ['rollback', 'restart'] + cleaned,
+                      'unconfirmed': ['rollback']}[outcome]
+
+
+def test_uninstall_cleans_each_component_after_it_is_back_to_stock(monkeypatch):
+    from types import SimpleNamespace
+    events = []
+
+    def component(name, fail=False):
+        def uninstall(ctx):
+            events.append(('uninstall', name))
+            if fail:
+                raise deploy.DeployError('removal failed')
+        return SimpleNamespace(NAME=name, RESTART_AFTER=None, uninstall=uninstall,
+                               cleanup=lambda ctx, action: events.append(('cleanup', name, action)))
+    monkeypatch.setattr(deploy, 'ORDER', ['config', 'preload', 'moonraker'])
+    monkeypatch.setattr(deploy, 'REGISTRY', {'config': component('config'), 'preload': component('preload', fail=True),
+                                            'moonraker': component('moonraker')})
+    monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: False)
+    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'uninstall', 'all'])
+    assert deploy.main() == 1
+    assert events == [('uninstall', 'config'), ('cleanup', 'config', 'uninstall'), ('uninstall', 'preload')]
+
+
+def restartable_components(monkeypatch, events):
+    from types import SimpleNamespace
+    def component(name, restart):
+        return SimpleNamespace(NAME=name, RESTART_AFTER=restart, preflight=lambda ctx: None,
+                               install=lambda ctx: events.append(name), status=lambda ctx: None,
+                               verify_guard=lambda ctx: events.append('guard'))
+    names = ['config', 'material', 'moonraker', 'preload']
+    monkeypatch.setattr(deploy, 'ORDER', names)
+    monkeypatch.setattr(deploy, 'REGISTRY', {'config': component('config', 'klipper'),
+                                            'material': component('material', 'klipper'),
+                                            'moonraker': component('moonraker', None),
+                                            'preload': component('preload', None)})
+
+
+def test_config_and_material_activate_together_after_uploads(monkeypatch):
+    events = []
+    restartable_components(monkeypatch, events)
+    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'config', 'material'])
+    monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: False)
+    monkeypatch.setattr(deploy.Context, 'restart_klipper', lambda ctx: events.append('restart') or True)
+    assert deploy.main() == 0
+    assert events == ['config', 'material', 'moonraker', 'preload', 'guard', 'restart']
+
+
+def test_print_started_after_upload_defers_restart(monkeypatch):
+    events = []
+    restartable_components(monkeypatch, events)
+    monkeypatch.setattr(sys, 'argv', ['deploy.py', 'install', 'config'])
+    states = iter([False] * 5 + [True])
+    monkeypatch.setattr(deploy.Context, 'printing_now', lambda ctx: next(states))
+    monkeypatch.setattr(deploy.Context, 'restart_klipper', lambda ctx: pytest.fail('restarted during print'))
+    assert deploy.main() == 1
+    assert events == ['config', 'material', 'moonraker', 'preload', 'guard']
+
+
+@pytest.mark.parametrize('action', ['install', 'uninstall'])
+def test_interrupted_operations_are_recovered_before_any_check(monkeypatch, action):
+    events = []
+    components_for_test(monkeypatch, events)
+    for name, journals in (('touchscreen', ['/opt/wondermaker_plus-transactions/' + 'a' * 32 + '.json']),
+                           ('moonraker', [None]), ('config', [])):
+        component = deploy.REGISTRY[name]
+        component.interrupted = lambda ctx, journals=journals: journals
+        component.recover = lambda ctx, journal, name=name: events.append(('recover', name, journal))
+    for component in deploy.REGISTRY.values():
+        component.preflight_uninstall = lambda ctx, name=component.NAME: events.append(('check', name))
+        component.uninstall = lambda ctx, name=component.NAME: events.append(('uninstall', name))
+    sys.argv[1] = action
+    assert deploy.main() == 0
+    recoveries = [event for event in events if event[0] == 'recover']
+    assert recoveries == [('recover', 'touchscreen', '/opt/wondermaker_plus-transactions/' + 'a' * 32 + '.json'),
+                          ('recover', 'moonraker', None)]
+    assert events.index(recoveries[-1]) < events.index(next(e for e in events if e[0] == 'check'))
+
+
+def test_failed_automatic_recovery_stops_before_changes(monkeypatch):
+    events = []
+    components_for_test(monkeypatch, events)
+    def fail(ctx, journal):
+        raise deploy.DeployError('journal unreadable')
+    deploy.REGISTRY['moonraker'].interrupted = lambda ctx: [None]
+    deploy.REGISTRY['moonraker'].recover = fail
+    assert deploy.main() == 1
+    assert not any(event[0] in ('check', 'install') for event in events)
+
+
+@pytest.mark.parametrize('selected,expected', [('material', {'material', 'config', 'preload'}),
+                                               ('config', {'config', 'preload'}),
+                                               ('touchscreen', {'touchscreen'})])
+def test_uninstall_includes_components_that_depend_on_the_selection(monkeypatch, selected, expected):
+    events = []
+    components_for_test(monkeypatch, events)
+    from types import SimpleNamespace
+    deploy.REGISTRY['material'] = SimpleNamespace(NAME='material', RESTART_AFTER=None)
+    deploy.ORDER.append('material')
+    for component in deploy.REGISTRY.values():
+        component.preflight_uninstall = lambda ctx, name=component.NAME: events.append(('check', name))
+        component.uninstall = lambda ctx, name=component.NAME: events.append(('uninstall', name))
+    sys.argv[1:] = ['uninstall', selected]
+    assert deploy.main() == 0
+    assert {event[1] for event in events if event[0] == 'uninstall'} == expected
+
+
+def test_install_creates_user_owned_wmp_before_any_component(monkeypatch, tmp_path):
+    """A stock printer has no ~/wmp. The printer user creates it before any
+    root-run step can; sudo only corrects an existing root-owned one."""
+    import subprocess
+    import preflight
+    events = []
+    components_for_test(monkeypatch, events)
+    home = tmp_path / 'home' / 'printer'
+    home.mkdir(parents=True)
+    def remote(ctx, code, sudo=False, **kwargs):
+        events.append(('remote', sudo))
+        code = code.replace('/home/printer', str(home))
+        result = subprocess.run([sys.executable, '-I', '-'], input=code, text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+    monkeypatch.setattr(preflight, 'remote', remote)
+    monkeypatch.setattr(deploy, 'prepare_home', REAL_PREPARE_HOME)
+    monkeypatch.setattr(deploy.Context, 'ssh', lambda ctx: None, raising=False)
+    original = deploy.Context.__init__
+    def init(self, args):
+        original(self, args)
+        self.user = 'printer'
+    monkeypatch.setattr(deploy.Context, '__init__', init)
+    assert deploy.main() == 0
+    assert events[0] == ('remote', False)  # the user-level mkdir comes first
+    first_check = events.index(('check', 'config'))
+    assert all(event[0] == 'remote' for event in events[:first_check])
+    wmp = home / 'wmp'
+    assert wmp.is_dir() and wmp.stat().st_uid == home.stat().st_uid

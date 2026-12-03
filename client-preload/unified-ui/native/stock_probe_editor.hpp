@@ -13,41 +13,73 @@ namespace wmp_ui { namespace native {
 class StockProbeEditor {
  struct Control {void*node=nullptr;void*caption=nullptr;std::string action,step;bool enabled=false;};
  void*page_=nullptr,*panel_=nullptr,*body_=nullptr,*body_view_=nullptr;
- std::array<Control,17> controls_{};std::string rendered_;
- static void place(void*p,int x,int y,int w,int h){stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(p,w,h);stock_function<void(*)(void*,int,int,int)>(lv_obj_align)(p,1,x,y);}
+ std::array<Control,18> controls_{};std::string rendered_;
+ void*paper_diagram_=nullptr;bool paper_help_=false;
  static void label(void*p,const std::string&s){stock_function<void(*)(void*,const char*)>(lv_label_set_text)(p,s.c_str());stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(p,reinterpret_cast<void*>(MyriadPro_Regular_16),0);stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,0xffffffffU,0);}
 public:
  bool visible()const{
-  auto*p=page_;auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
-  for(unsigned i=0;p&&i<20;++i){if(!stock_object_valid(p)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(p,1))return false;if(p==screen)return true;p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);}return false;
+  return lv::on_active_screen(page_,20);
  }
 private:
- void clear(){auto*p=panel_;panel_=body_=body_view_=nullptr;controls_={};rendered_.clear();if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);}
+ void clear(){auto*p=panel_;panel_=body_=body_view_=paper_diagram_=nullptr;paper_help_=false;controls_={};rendered_.clear();if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);}
  void button(unsigned i,const char*text,const char*action,const std::string&step,int x,int y,int w,int h){
   auto&c=controls_[i];c.action=action;c.step=step;
-  c.node=stock_function<void*(*)(void*)>(lv_obj_create)(panel_);stock_dialog_backdrop(c.node);place(c.node,x,y,w,h);
+  c.node=stock_function<void*(*)(void*)>(lv_obj_create)(panel_);stock_dialog_backdrop(c.node);lv::place_aligned(c.node,x,y,w,h);
   c.caption=stock_function<void*(*)(void*)>(lv_label_create)(c.node);label(c.caption,text);center_button_caption(c.node,c.caption,text);
-  stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(c.node,&pressed,7,this);
+  lv::on_event<StockProbeEditor,&StockProbeEditor::pressed>(c.node,7,this);
+ }
+ void draw_paper_help(void*parent,int x){
+  paper_diagram_=stock_function<void*(*)(void*)>(lv_obj_create)(parent);
+  if(!stock_object_valid(paper_diagram_))return;
+  stock_dialog_backdrop(paper_diagram_);
+  stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(paper_diagram_,2);
+  lv::place_aligned(paper_diagram_,x,44,224,96);
+  const auto shape=[this](int left,int top,int width,int height,std::uint32_t colour){
+   auto*node=stock_function<void*(*)(void*)>(lv_obj_create)(paper_diagram_);
+   stock_dialog_backdrop(node);
+   stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(node,2);
+   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(node,colour,0);
+   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(node,255,0);
+   lv::place_aligned(node,left,top,width,height);
+  };
+  shape(39,5,45,16,0xffd1ad66U);
+  shape(47,21,29,10,0xffd1ad66U);
+  shape(55,31,13,10,0xffd1ad66U);
+  shape(12,41,91,4,0xfff8f3dcU);
+  shape(4,45,109,16,0xff84888bU);
+  const auto caption=[this](int y,const char*text){
+   auto*node=stock_function<void*(*)(void*)>(lv_label_create)(paper_diagram_);
+   label(node,text);lv::place_aligned(node,121,y,103,20);
+  };
+  caption(7,"Nozzle tip");caption(28,"Paper");caption(49,"Build plate");
+  stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(paper_diagram_,1);
+ }
+ void set_paper_help(bool visible){
+  if(!stock_object_valid(paper_diagram_))return;
+  stock_function<void(*)(void*,unsigned)>(visible&&paper_help_?lv_obj_clear_flag:lv_obj_add_flag)(paper_diagram_,1);
+  const auto text=paper_help_?"HIDE GUIDE":"WHERE THE PAPER GOES";
+  label(controls_[17].caption,text);
+  center_button_caption(controls_[17].node,controls_[17].caption,text);
  }
 public:
  std::function<void()> close;
  std::function<void(const std::string&,const std::string&)> submit;
  void dismiss(){page_=nullptr;clear();}
- void created(void*page){clear();page_=nullptr;if(stock_object_valid(page)&&stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(page,&deleted,33,this))page_=page;}
+ void created(void*page){clear();page_=nullptr;if(stock_object_valid(page)&&lv::on_event<StockProbeEditor,&StockProbeEditor::deleted>(page,33,this))page_=page;}
  void update(const Json&view){
   if(!visible())return;
   if(!stock_object_valid(panel_)){
    const int w=stock_function<int(*)(void*)>(lv_obj_get_width)(page_),h=stock_function<int(*)(void*)>(lv_obj_get_height)(page_);
    panel_=stock_function<void*(*)(void*)>(lv_obj_create)(page_);if(!panel_)return;
-   stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(panel_,&deleted,33,this);
-   stock_dialog_backdrop(panel_);place(panel_,0,0,w,h);
+   lv::on_event<StockProbeEditor,&StockProbeEditor::deleted>(panel_,33,this);
+   stock_dialog_backdrop(panel_);lv::place_aligned(panel_,0,0,w,h);
    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(panel_,0xff3c3f41U,0);
    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(panel_,255,0);
-   auto*t=stock_function<void*(*)(void*)>(lv_label_create)(panel_);label(t,"Probe calibration");place(t,12,8,w-470,28);
+   auto*t=stock_function<void*(*)(void*)>(lv_label_create)(panel_);label(t,"Probe calibration");lv::place_aligned(t,12,8,w-470,28);
    button(0,"CLOSE","CLOSE","",w-450,0,90,40);
    button(1,"ABORT","ABORT","",w-360,0,90,40);
    button(2,"ACCEPT","ACCEPT","",w-270,0,90,40);
-   auto*rule=stock_function<void*(*)(void*)>(lv_obj_create)(panel_);stock_dialog_backdrop(rule);place(rule,12,40,w-24,1);
+   auto*rule=stock_function<void*(*)(void*)>(lv_obj_create)(panel_);stock_dialog_backdrop(rule);lv::place_aligned(rule,12,40,w-24,1);
    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(rule,0xff606060U,0);
    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(rule,255,0);
    body_view_=stock_function<void*(*)(void*)>(lv_obj_create)(panel_);stock_dialog_backdrop(body_view_);
@@ -66,13 +98,15 @@ public:
    }
    button(15,"DISCARD","DISCARD","",w-180,0,90,40);
    button(16,"SAVE","SAVE","",w-90,0,90,40);
+   button(17,"WHERE THE PAPER GOES","PAPER_HELP","",w-248,52,224,42);
+   draw_paper_help(body_view_,w-260);
   }
   const auto signature=view.dump();if(signature==rendered_)return;
   const auto op=view.value("editor",Json::object()),actions=view.value("actions",Json::object());
   const auto phase_name=op.value("state","");
   const bool adjusting=phase_name=="editing"||phase_name=="jogging"||phase_name=="accepting";
   const int width=stock_function<int(*)(void*)>(lv_obj_get_width)(panel_),height=stock_function<int(*)(void*)>(lv_obj_get_height)(panel_);
-  place(body_view_,12,52,width-24,height-52-(adjusting?128:12));
+  lv::place_aligned(body_view_,12,52,width-24,height-52-(adjusting?128:12));
   for(unsigned i=3;i<15;++i)
    stock_function<void(*)(void*,unsigned)>(adjusting?lv_obj_clear_flag:lv_obj_add_flag)(controls_[i].node,1);
   std::string text;
@@ -134,6 +168,12 @@ public:
   const auto message=view.value("message","");if(!message.empty())text+="\n"+message;
   const auto stop_message=view.value("stop_message","");if(!stop_message.empty())text+="\n"+stop_message;
   label(body_,text);
+  const bool paper_available=adjusting&&view.value("fresh",false)&&op.value("available",false)
+      &&!save_hold&&width>=580&&stock_object_valid(paper_diagram_);
+  if(!paper_available)paper_help_=false;
+  stock_function<void(*)(void*,unsigned)>(paper_available?lv_obj_clear_flag:lv_obj_add_flag)(controls_[17].node,1);
+  stock_function<void(*)(void*,int)>(lv_obj_set_width)(body_,width-(paper_available?270:40));
+  set_paper_help(paper_available);
   const bool preparation=op.value("state","")=="preparing"||op.value("state","")=="stopping";
   controls_[1].action=preparation?"STOP":"ABORT";
   label(controls_[1].caption,controls_[1].action);center_button_caption(controls_[1].node,controls_[1].caption,controls_[1].action);
@@ -144,10 +184,12 @@ public:
   center_button_caption(controls_[2].node,controls_[2].caption,controls_[2].action);
   for(auto&c:controls_){c.enabled=c.action=="CLOSE"||(view.value("fresh",false)&&(!view.value("invalidated",true)||c.action=="REVIEW"||c.action=="START")&&actions.value(c.action,false));
    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_text_opa)(c.caption,c.enabled?255:100,0);}
+  controls_[17].enabled=paper_available;
+  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_text_opa)(controls_[17].caption,255,0);
   rendered_=signature;
  }
 private:
- static void deleted(void*e)noexcept{try{auto*o=static_cast<StockProbeEditor*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(!o)return;auto*p=stock_function<void*(*)(void*)>(lv_event_get_target)(e);if(p==o->page_)o->page_=nullptr;if(p==o->panel_){o->panel_=o->body_=o->body_view_=nullptr;o->controls_={};o->rendered_.clear();}}catch(...){} }
- static void pressed(void*e)noexcept{try{auto*o=static_cast<StockProbeEditor*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(!o||!o->visible()||!stock_object_valid(o->panel_))return;auto*p=stock_function<void*(*)(void*)>(lv_event_get_target)(e);for(const auto&c:o->controls_)if(c.node==p&&c.enabled&&!stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(c.node,1)){if(c.action=="CLOSE"){if(o->close)o->close();}else if(o->submit)o->submit(c.action,c.step);return;}}catch(...){} }
+ void deleted(void*e){auto*o=this;if(!o)return;auto*p=stock_function<void*(*)(void*)>(lv_event_get_target)(e);if(p==o->page_)o->page_=nullptr;if(p==o->panel_){o->panel_=o->body_=o->body_view_=o->paper_diagram_=nullptr;o->paper_help_=false;o->controls_={};o->rendered_.clear();}}
+ void pressed(void*e){auto*o=this;if(!o||!o->visible()||!stock_object_valid(o->panel_))return;auto*p=stock_function<void*(*)(void*)>(lv_event_get_target)(e);for(const auto&c:o->controls_)if(c.node==p&&c.enabled&&!stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(c.node,1)){if(c.action=="CLOSE"){if(o->close)o->close();}else if(c.action=="PAPER_HELP"){o->paper_help_=!o->paper_help_;o->set_paper_help(true);}else if(o->submit)o->submit(c.action,c.step);return;}}
 };
 }}

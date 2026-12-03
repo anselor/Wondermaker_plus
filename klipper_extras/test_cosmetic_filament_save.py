@@ -35,7 +35,7 @@ def test_cosmetic_save_preserves_cas_and_identification_exclusion(material):
     material.cmd_SET_FILAMENT(profile_command(material))
     old = profile_command(material)
     save_identity(material, color='#123456')
-    with pytest.raises(ValueError, match='changed'): material.cmd_SET_FILAMENT(old)
+    material.cmd_SET_FILAMENT(old)  # An older EXPECT is not compared; the entered values are saved.
     material._material_settings()._identification_pending = lambda now: True
     with pytest.raises(ValueError, match='identification'): save_identity(material, brand='new')
 
@@ -47,29 +47,6 @@ def test_saved_appearance_does_not_block_print_start(print_material, appearance)
     request['profile_revision'] = obj._profiles()[1]
     obj.cmd_START_PRINT(start_command(request))
     assert objects['gcode'].scripts[-1] == 'SDCARD_PRINT_FILE FILENAME="part.gcode"'
-
-
-@pytest.mark.parametrize('change,allowed', [({'color':'#112233'}, True), ({'brand':'new'}, True), ({'appearance':'translucent'}, True),
-                                           ({'material':'PLA'}, False), ({'nozzle_temp':230}, False)])
-def test_print_submission_pins_recipe_across_staging_yield(print_material, change, allowed):
-    obj, objects, request, path = print_material
-    original_pause = obj.printer.pause
-    modified = []
-    def pause(when):
-        if not modified:
-            # Model another admitted metadata command at a reactor yield.
-            save_identity(obj, **change)
-            modified.append(True)
-        return original_pause(when)
-    obj.printer.pause = pause
-    if allowed:
-        obj.cmd_START_PRINT(start_command(request))
-        assert objects['gcode'].scripts[-1] == 'SDCARD_PRINT_FILE FILENAME="part.gcode"'
-    else:
-        with pytest.raises(ValueError, match='recipe changed'):
-            obj.cmd_START_PRINT(start_command(request))
-        assert not any(script.startswith('SDCARD_PRINT_FILE') for script in objects['gcode'].scripts)
-    assert modified
 
 
 @pytest.mark.parametrize('change,allowed', [({'color':'#112233'}, True), ({'brand':'new'}, True), ({'appearance':'translucent'}, True),
@@ -99,34 +76,25 @@ from test_wm_material import (recovery_startup, committed_recovery, bound_recove
                               recovery_machine, execution_snapshot_machine)
 
 
-def test_cosmetic_change_preserves_checkpoint_capture_publication_and_saved_bytes(execution_snapshot_machine):
+def test_cosmetic_change_preserves_checkpoint_capture_publication(execution_snapshot_machine):
     from pathlib import Path
     obj, objects, states = execution_snapshot_machine
-    path = Path(obj._recovery_job_path())
-    original = path.read_bytes()
+    target = Path(obj._execution_evidence()._power_loss_checkpoint_path())
     save_identity(obj, color='#123456')
     assert obj._execution_evidence()._queue_recovery_execution()
     save_identity(obj, brand='new')
     objects['toolhead'].check_busy = lambda now: (100., 100., False)
     assert obj._execution_evidence()._publish_recovery_execution()
-    assert path.read_bytes() == original
-    assert not obj._retire_changed_print_recovery()
-
-
-def test_cosmetic_change_preserves_restart_recovery_evidence(committed_recovery):
-    from pathlib import Path
-    obj, _, _, path = committed_recovery
-    evidence = Path(obj._recovery_job_path())
-    original = evidence.read_bytes()
-    save_identity(obj, brand='new', color='#123456')
-    assert obj._recovery_material_evidence(path.name)
-    assert evidence.read_bytes() == original
+    assert target.exists()
 
 
 def test_cosmetic_change_between_mesh_and_commit_keeps_recovery(recovery_startup):
-    obj, _, _, _ = recovery_startup
+    from types import SimpleNamespace
+    obj, objects, _, _ = recovery_startup
+    objects['toolhead'] = SimpleNamespace(lookahead=SimpleNamespace(add_move=lambda move: None))
     obj.cmd_RECOVERY_JOB_BEGIN(FakeCommand())
     save_identity(obj, color='#123456')
     obj._print_mesh_persisted = True
     obj.cmd_RECOVERY_JOB_COMMIT(FakeCommand())
-    assert obj._read_recovery_job()['state'] == 'committed'
+    assert not obj._print_recovery_error
+    assert obj._execution_evidence()._checkpoint_capture is not None

@@ -94,6 +94,31 @@ STOCK_SHA256 = {
 }
 FILES = sorted(STOCK_SHA256)
 
+# Exact vendor System 1.1.13 copies of the six files, bundled for printers whose
+# ~/wmp-shaper-backport stock copies are gone. Used only when the vendor files
+# the backport builds on are the 1.1.13 ones (VENDOR_BASE_SHA256, LF-normalized).
+BUNDLED_STOCK = os.path.join(REPO, 'klipper_backport', 'input_shaper', 'stock-1.1.13')
+STOCK_RAW_SHA256 = {
+    'mathutil.py':
+        '93d260b0c348896e26877edf8c50202b87f7a187ab0ff9b838867bb20ebc0e89',
+    'chelper/kin_shaper.c':
+        '5879088fd9f297e5c6c4dac9c6aa7c43105436ab0b9bbab5564b77aa595c91a9',
+    'extras/input_shaper.py':
+        'e77bb456152765245368767c31c315c1b709e39d94f679473edef6e83f84be25',
+    'extras/resonance_tester.py':
+        '46f5560f409acdf4e71e8c38729f1521ae138d22e375f40601d821195f48f1c1',
+    'extras/shaper_calibrate.py':
+        '30f8d96d0654c77c8783b32ef2bdb89adddddd760ec4fef0ba270a72972d9353',
+    'extras/shaper_defs.py':
+        '025249a64a7ecc8a063bb7429c73dcaefdc04bab964298584fa7ceecf5b5dd89',
+}
+VENDOR_BASE_SHA256 = {
+    'toolhead.py':
+        '542c2605708daad855e6f55c00d84828ae8ffccd2faeaceb9c1325c44c4d09be',
+    'chelper/__init__.py':
+        '9278b8d783e657c20691663259bf8f4550eb20e531636d6f04d783b2f9cac7f4',
+}
+
 # Vendor-side interfaces the backport calls. Checked before installation so
 # a vendor Klipper rebase is detected instead of failing at runtime.
 REQUIRED_SYMBOLS = {
@@ -411,8 +436,48 @@ def stock_originals(printer, manifest):
     return originals
 
 
+def bundled_originals(printer, states):
+    """Stock bytes from the bundled 1.1.13 copies, when the printer has no copies.
+
+    Only for the backport WM+ installed (each file stock or exactly the backport)
+    on the vendor 1.1.13 Klipper base. Anything else is refused by name.
+    """
+    changed = sorted(rel for rel, value in states.items() if value not in ('stock', 'backport'))
+    if changed:
+        raise BackportError('No stock input shaper copies on the printer (~/%s is missing) '
+                            'and these files are not the WM+ backport: %s. Restore them from '
+                            'the vendor firmware package.' % (STATE_DIR, ', '.join(changed)))
+    other = sorted(rel for rel, digest in VENDOR_BASE_SHA256.items()
+                   if sha256(normalize(printer.read(printer.klippy(rel)) or b'')) != digest)
+    if other:
+        raise BackportError('No stock input shaper copies on the printer (~/%s is missing), '
+                            'and %s %s not the vendor 1.1.13 version that WM+ has stock copies '
+                            'for. Restore %s from the vendor firmware package.'
+                            % (STATE_DIR, ', '.join(other), 'is' if len(other) == 1 else 'are',
+                               ', '.join(FILES)))
+    originals = {}
+    for rel in FILES:
+        with open(os.path.join(BUNDLED_STOCK, rel), 'rb') as stream:
+            data = stream.read()
+        if sha256(data) != STOCK_RAW_SHA256[rel] or sha256(normalize(data)) != STOCK_SHA256[rel]:
+            raise BackportError('Bundled stock copy of %s is altered; use an unmodified checkout.' % rel)
+        originals[rel] = data
+    return originals
+
+
+def originals_for_removal(printer, states):
+    """The printer's recorded stock copies, else the bundled 1.1.13 copies."""
+    raw = printer.read(printer.state('manifest.json'))
+    if raw is None:
+        return bundled_originals(printer, states)
+    return stock_originals(printer, json.loads(raw.decode()))
+
+
 def restore(printer, manifest):
-    originals=stock_originals(printer,manifest)
+    restore_originals(printer, stock_originals(printer, manifest))
+
+
+def restore_originals(printer, originals):
     # Validate the complete factory set before replacing its first file.
     for rel,data in originals.items():
         printer.write(printer.klippy(rel), data)
@@ -529,15 +594,14 @@ def cmd_uninstall(printer, args):
         print('Stock input shaper files already in place.')
         return 0
     if 'unknown' in states.values() or 'missing' in states.values():
-        raise BackportError('Target files were changed by something else; '
-                            'no changes made.')
-    raw = printer.read(printer.state('manifest.json'))
-    if raw is None:
-        raise BackportError('No stock copies recorded on the printer.')
+        changed = sorted(rel for rel, value in states.items() if value in ('unknown', 'missing'))
+        raise BackportError('Target files were changed by something else: %s; '
+                            'no changes made.' % ', '.join(changed))
+    originals = originals_for_removal(printer, states)
     state = printer.klippy_state()
     if state == 'ready' and printer.print_state() in ('printing', 'paused'):
         raise BackportError('A print is active; no changes made.')
-    restore(printer, json.loads(raw.decode()))
+    restore_originals(printer, originals)
     clear_local_cache()
     if not restart_and_wait(printer):
         print('Stock files restored but Klipper is not ready. Check '

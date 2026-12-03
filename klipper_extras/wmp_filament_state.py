@@ -314,6 +314,13 @@ class FilamentState:
                 self._presence_adopted = True
         empty_since = getattr(self, "_filament_empty_since", {})
         self._filament_empty_since = empty_since
+        idle = []  # Evaluated once, only when a head needs it.
+        def at_idle():
+            if not idle:
+                idle.append(self.material._idle_for_filament_settings(eventtime)
+                            and not any(getattr(self.material, name, {}).get("state") in ("pending", "running", "unknown")
+                                        for name in ("filament_operation", "toolhead_operation")))
+            return idle[0]
         for head, record in records.items():
             present = record["state"] == "loaded"
             record["sensor_present"] = present if record["state"] != "unknown" else None
@@ -330,24 +337,31 @@ class FilamentState:
                     self._set_filament_loaded(head, False)
             else:
                 empty_since.pop(head, None)
-                if present and not self._load_filament_flags().get(head, False):
+                # Filament WM+ did not load (openACE, by hand) reads as loaded
+                # at idle, so Unload is offered. During a print or a filament
+                # or head operation, reinsertion never becomes a load.
+                if present and not self._load_filament_flags().get(head, False) and not at_idle():
                     record["state"] = "empty"
                     record.pop("identity", None)
                     record.pop("source", None)
+            if record["state"] == "loaded":
+                record["identity_known"] = bool(record.get("identity"))
         return records
 
 
     @_status_observation
-    def _sensor_filament_status(self, eventtime):
+    def _sensor_filament_status(self, eventtime, include_identity=True):
         """Physical presence is live evidence, independent of saved/operator state.
 
         enabled controls runout handling, not whether the switch is readable.
         Metadata describes the configured spool; it cannot prove its identity.
         """
-        try:
-            profiles, _ = self.material._profiles()
-        except (ValueError, OSError):
-            profiles = {}
+        profiles = {}
+        if include_identity:
+            try:
+                profiles, _ = self.material._profiles()
+            except (ValueError, OSError):
+                pass
         result = {}
         for i in range(4):
             sensor = self.material.printer.lookup_object("filament_switch_sensor filament%d" % i, None)
@@ -419,12 +433,13 @@ class FilamentState:
         if self.material.printer.lookup_object(heater, None) is None:
             raise gcmd.error("Physical head is not installed")
         state = gcmd.get("STATE")
-        if state not in ("loaded", "empty") or gcmd.get("SESSION") != self.material.session_id:
-            raise gcmd.error("Invalid filament check or stale printer session")
+        if state not in ("loaded", "empty"):
+            raise gcmd.error("Invalid filament check")
         try:
+            # EXPECT from older screens is accepted and not compared.
             profiles, revision = self.material._profiles()
-            if gcmd.get("EXPECT") != revision or key not in profiles:
-                raise ValueError("Filament settings changed or are missing; refresh before confirming")
+            if key not in profiles:
+                raise ValueError("Set the filament for Head %d first." % (head + 1))
         except (ValueError, OSError) as error:
             raise gcmd.error(str(error))
         sensor = self.material.printer.lookup_object("filament_switch_sensor filament%d" % head, None)

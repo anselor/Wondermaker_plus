@@ -4,7 +4,6 @@
 Owns sampler timers, cached execution state and deposition observation. The
 coordinator supplies live printer state and other PLR lifecycle services."""
 import copy
-import hashlib
 import json
 import logging
 import math
@@ -12,71 +11,66 @@ import os
 import re
 
 try:
-    from .wmp_plr_records import RecoveryDepositionEnvelope
+    from .wmp_plr_records import (PowerLossCheckpointWriter, RecoveryDepositionEnvelope,
+                                 validate_recovery_mesh, validate_recovery_motion_state)
+    from .wmp_plr_jobs import openace_recovery_job, validate_openace_recovery_map
 except ImportError:
-    from wmp_plr_records import RecoveryDepositionEnvelope
+    from wmp_plr_records import (PowerLossCheckpointWriter, RecoveryDepositionEnvelope,
+                                 validate_recovery_mesh, validate_recovery_motion_state)
+    from wmp_plr_jobs import openace_recovery_job, validate_openace_recovery_map
 
 class ExecutionEvidence:
     def __init__(self, material):
         self.material = material
+        self._checkpoint_writer = PowerLossCheckpointWriter(self._write_power_loss_checkpoint)
+        self._continued_checkpoint = None
+        self._checkpoint_capture = None
 
-    def _deposition_envelope_path(self, for_write=False):
-        return self.material._recovery_runtime_path("wmp_recovery_envelope.json", for_write)
+    def _arm_checkpoint_continuation(self, sd, checkpoint):
+        stream = sd.current_file
+        position = checkpoint["file_position"]
+        if (sd.is_active() or sd.is_cmd_from_sd() or stream is None or stream.closed
+                or sd.file_position != position or stream.tell() != position):
+            raise ValueError("Cannot arm checkpoint before the saved file is selected and positioned")
+        self._continued_checkpoint = (sd, stream, position)
 
+    def _retire_dispatched_checkpoint(self, boundary):
+        if self._continued_checkpoint is None:
+            return
+        sd, stream, position = self._continued_checkpoint
+        if boundary[0] is sd and boundary[1] is stream and boundary[2] >= position:
+            self._retire_power_loss_checkpoint(continuing=True)
+
+    def _retire_power_loss_checkpoint(self, *, continuing=False):
+        self.material._recovery_storage()._retire_power_loss_checkpoint()
+        self._continued_checkpoint = None
+        self._checkpoint_writer.reset()
+        if not continuing:
+            self._checkpoint_capture = None
+
+    def _power_loss_checkpoint_path(self):
+        return self.material._recovery_runtime_path("wmp_recovery_checkpoint.json", for_write=True)
+
+    def _write_power_loss_checkpoint(self, record):
+        self.material._write_recovery_json(self._power_loss_checkpoint_path(), record)
 
     def _disable_print_recovery(self, reason):
-        """Retire optional job evidence without taking ownership of the printer."""
+        """Stop saving a checkpoint for the current print and remove the saved one."""
         self._print_recovery_error = str(reason)[:512]
         self.material._pending_recovery_submission = None
         self._deposition_envelope = None
+        self._checkpoint_capture = None
+        self._checkpoint_writer.reset()
         self._pending_execution_snapshot = None
-        failures = []
         try:
-            self.material._write_recovery_job({"version": 1, "state": "invalidated",
-                                      "reason": self._print_recovery_error,
-                                      "session": self.material.session_id})
-        except (OSError, ValueError, AttributeError) as error:
-            failures.append(str(error))
-        # Delete and durably retire fallback bytes before removing runtime
-        # authority. If the job write also failed, reversing this order could
-        # expose an older legacy checkpoint after an unlink failure/power loss.
-        legacy_dir = os.path.dirname(self.material.profile_path)
-        runtime_dir = getattr(self.material, "recovery_checkpoint_dir", legacy_dir)
-        names = ("wmp_recovery_execution.json", "wmp_recovery_envelope.json")
-        def remove(path):
-            try:
-                os.unlink(path)
-                return True
-            except FileNotFoundError:
-                return True
-            except OSError as error:
-                failures.append(str(error))
-                return False
-        def sync(parent):
-            try:
-                directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-                return True
-            except OSError as error:
-                failures.append(str(error))
-                return False
-        if os.path.abspath(legacy_dir) != os.path.abspath(runtime_dir):
-            removed = {name: remove(os.path.join(legacy_dir, name)) for name in names}
-            legacy_synced = sync(legacy_dir)
-            for name in names:
-                if removed[name] and legacy_synced:
-                    remove(os.path.join(runtime_dir, name))
-        else:
-            for name in names:
-                remove(os.path.join(runtime_dir, name))
-        sync(runtime_dir)
-        self._recovery_invalidation_error = "; ".join(failures)[:512]
+            self.material._recovery_storage()._retire_power_loss_checkpoint()
+            self._recovery_invalidation_error = ""
+        except OSError as error:
+            self._recovery_invalidation_error = str(error)[:512]
         logging.warning("Power-loss recovery disabled for current job: %s%s",
                         self._print_recovery_error,
-                        "; evidence invalidation: " + self._recovery_invalidation_error if failures else "")
+                        "; checkpoint removal: " + self._recovery_invalidation_error
+                        if self._recovery_invalidation_error else "")
 
 
     def _install_deposition_observer(self):
@@ -95,9 +89,8 @@ class ExecutionEvidence:
             if envelope is not None:
                 try:
                     if (self.material.session_id != self._deposition_session
-                            or self.material.printer.lookup_object("openace", None) is not None
-                            or self.material.printer.lookup_object("AFC", None) is not None):
-                        raise ValueError("Deposition recording lost standalone ownership")
+                            or self._execution_owner() != self._deposition_owner):
+                        raise ValueError("Deposition recording lost its print owner")
                     envelope.observe(move)
                 except Exception as error:
                     # The vendor already advanced commanded_pos. Optional
@@ -122,17 +115,58 @@ class ExecutionEvidence:
             raise ValueError("Recovery deposition observer lost its admitted binding")
 
 
-    def _begin_deposition_envelope(self, record, restored=None):
-        if (not self._install_deposition_observer()
-                or self.material.printer.lookup_object("openace", None) is not None
-                or self.material.printer.lookup_object("AFC", None) is not None):
+    def _begin_deposition_envelope(self, record):
+        """Track the highest printed Z from print start; kept in memory only."""
+        owner = record.get("owner", "standalone")
+        if not self._install_deposition_observer() or self._execution_owner() != owner:
             self._deposition_envelope = None
             return False
-        self._deposition_envelope = RecoveryDepositionEnvelope(
-            lambda value: self.material._write_recovery_json(self._deposition_envelope_path(for_write=True), value),
-            record["id"], record["file"]["sha256"], restored)
+        self._checkpoint_writer.reset()
+        self._deposition_envelope = RecoveryDepositionEnvelope.from_checkpoint(
+            lambda value: self._checkpoint_writer.reserve_height(value["max_z"]), 0.)
         self._deposition_session = self.material.session_id
+        self._deposition_owner = owner
         return True
+
+    def _begin_print_capture(self, file, probe_head, owner):
+        """Save checkpoints for the current SD print from now on."""
+        envelope = getattr(self, "_deposition_envelope", None)
+        if envelope is None or envelope.failed or self._execution_owner() != owner:
+            raise ValueError("Print height tracking is unavailable")
+        sd = self.material.printer.lookup_object("virtual_sdcard")
+        self._pending_execution_snapshot = None
+        self._checkpoint_capture = {
+            "handle": sd.current_file,
+            "file": {key: file[key] for key in ("path", "size", "modified")},
+            "probe_head": probe_head,
+        }
+
+
+    def _begin_checkpoint_capture(self, file, probe_head, owner, height=0.):
+        """Record completed motion for the current SD stream."""
+        if self._execution_owner() != owner or not self._install_deposition_observer():
+            raise ValueError("Recovery requires a supported deposition observer")
+        sd = self.material.printer.lookup_object("virtual_sdcard")
+        self._print_recovery_error = ""
+        self._pending_execution_snapshot = None
+        self._checkpoint_capture = {
+            "handle": sd.current_file,
+            "file": {key: file[key] for key in ("path", "size", "modified")},
+            "probe_head": probe_head,
+        }
+        self._deposition_envelope = RecoveryDepositionEnvelope.from_checkpoint(
+            lambda value: self._checkpoint_writer.reserve_height(value["max_z"]), height)
+        self._deposition_session = self.material.session_id
+        self._deposition_owner = owner
+        return self._deposition_envelope
+
+    def _restore_checkpoint_clearance(self, checkpoint):
+        """Carry the saved ceiling into the replacement print checkpoint."""
+        envelope = self._begin_checkpoint_capture(
+            checkpoint["file"], checkpoint["probe_head"], checkpoint["route"]["owner"],
+            checkpoint["clearance_z"])
+        self._checkpoint_writer.adopt(checkpoint)
+        return envelope
 
 
     def _execution_ready(self):
@@ -186,12 +220,16 @@ class ExecutionEvidence:
     def _execution_command_completed(self, boundary):
         # run_script has returned successfully and released its mutex, but the
         # retained SD worker has not yet advanced file_position. No yield here.
-        if (getattr(self, "_execution_stopped", True)
-                or getattr(self, "_print_recovery_error", "")):
+        sampling_disabled = (getattr(self, "_execution_stopped", True)
+                             or bool(getattr(self, "_print_recovery_error", "")))
+        if sampling_disabled and self._continued_checkpoint is None:
             return
         try:
             if self._execution_sd_boundary() != boundary:
                 raise ValueError("Completed SD command binding changed")
+            self._retire_dispatched_checkpoint(boundary)
+            if sampling_disabled:
+                return
             now = self.material.printer.get_reactor().monotonic()
             if now < getattr(self, "_execution_next_capture_time", 0.):
                 return
@@ -204,6 +242,11 @@ class ExecutionEvidence:
             self._execution_error = str(error)
 
 
+    def _execution_owner(self):
+        if self.material.printer.lookup_object("AFC", None) is not None:
+            return "AFC"
+        return "openace" if self.material.printer.lookup_object("openace", None) is not None else "standalone"
+
     def _execution_tick(self, eventtime):
         reactor = self.material.printer.get_reactor()
         if self._execution_stopped:
@@ -215,9 +258,7 @@ class ExecutionEvidence:
             return eventtime + 1.
         try:
             sd = self.material.printer.lookup_object("virtual_sdcard", None)
-            if (sd is None or not sd.is_active()
-                    or self.material.printer.lookup_object("openace", None) is not None
-                    or self.material.printer.lookup_object("AFC", None) is not None):
+            if sd is None or not sd.is_active() or self._execution_owner() == "AFC":
                 self._pending_execution_snapshot = None
                 self._execution_state = "inactive"
                 return eventtime + 1.
@@ -240,32 +281,7 @@ class ExecutionEvidence:
 
     @staticmethod
     def _execution_boundary(snapshot):
-        return (snapshot["session"], snapshot["job_fingerprint"], snapshot["file_position"])
-
-
-    def _recovery_mesh_fingerprint(self):
-        """Bind the active interpolation grid, offsets and fade configuration."""
-        mesh = self.material.printer.lookup_object("bed_mesh")
-        status = mesh.get_status(self.material.printer.get_reactor().monotonic())
-        grid = status.get("mesh_matrix")
-        if (status.get("profile_name") != "wmp_print" or not isinstance(grid, (list, tuple))
-                or not 2 <= len(grid) <= 256 or not isinstance(grid[0], (list, tuple))
-                or not 2 <= len(grid[0]) <= 256
-                or any(not isinstance(row, (list, tuple)) or len(row) != len(grid[0]) for row in grid)):
-            raise ValueError("Recovery requires the active saved print mesh")
-        active = mesh.get_mesh()
-        parameters = [getattr(mesh, name, None) for name in
-                      ("fade_start", "fade_end", "fade_dist", "fade_target", "tool_offset")]
-        bounds = [status.get("mesh_min"), status.get("mesh_max"), getattr(active, "mesh_offsets", None)]
-        if (any(not isinstance(v, (list, tuple)) or len(v) != 2 for v in bounds)
-                or any(type(v) not in (int, float) or not math.isfinite(v)
-                       for v in parameters + [v for pair in bounds for v in pair] + [v for row in grid for v in row])
-                or any(bounds[0][i] >= bounds[1][i] for i in range(2))):
-            raise ValueError("Invalid recovery mesh transform")
-        canonical = [[[float(v) for v in row] for row in grid],
-                     [[float(v) for v in pair] for pair in bounds], [float(v) for v in parameters]]
-        payload = json.dumps(canonical, separators=(",", ":"), allow_nan=False).encode()
-        return hashlib.sha256(payload).hexdigest()
+        return (snapshot["session"], snapshot["file"]["path"], snapshot["file_position"])
 
 
     def _restore_recovery_mesh(self, execution, guard):
@@ -277,13 +293,11 @@ class ExecutionEvidence:
         if (not isinstance(offsets, list) or len(offsets) != 3
                 or any(type(v) not in (int, float) or not math.isfinite(v) for v in offsets)):
             raise ValueError("Invalid recovery mesh offsets")
-        gcode.run_script_from_command("BED_MESH_PROFILE_BASE LOAD=wmp_print")
+        mesh = self.material.printer.lookup_object("bed_mesh")
+        self._load_checkpoint_mesh(mesh, execution["mesh"])
         guard()
         gcode.run_script_from_command("BED_MESH_OFFSET X=%.17g Y=%.17g ZFADE=%.17g" % tuple(offsets))
         guard()
-        if self._recovery_mesh_fingerprint() != execution["mesh_fingerprint"]:
-            raise ValueError("Saved recovery mesh transform changed")
-        mesh = self.material.printer.lookup_object("bed_mesh")
         parser, machine = execution["parser_position"], execution["machine_position"]
         factor = mesh.get_z_factor(parser[2])
         correction = factor * mesh.get_mesh().calc_z(parser[0], parser[1]) + (1. - factor) * mesh.fade_target
@@ -293,6 +307,21 @@ class ExecutionEvidence:
                        for v, actual in zip(predicted, machine[:3]))):
             raise ValueError("Recovery mesh does not reproduce the saved machine position")
         return True
+
+
+    @staticmethod
+    def _load_checkpoint_mesh(mesh, saved):
+        validate_recovery_mesh(saved)
+        try:
+            from .bed_mesh import BedMeshError, ZMesh
+        except ImportError:
+            from bed_mesh import BedMeshError, ZMesh
+        try:
+            restored = ZMesh(dict(saved["mesh_params"]), "wmp_print")
+            restored.build_mesh(copy.deepcopy(saved["points"]))
+            mesh.set_mesh(restored)
+        except (BedMeshError, ArithmeticError, IndexError) as error:
+            raise ValueError("Unable to restore the saved bed mesh: " + str(error)) from error
 
 
     def _recovery_execution_snapshot(self, sd_boundary=None, queued_tail=None):
@@ -306,32 +335,37 @@ class ExecutionEvidence:
             raise ValueError("G-code command prevents checkpoint capture")
         now = self.material.printer.get_reactor().monotonic()
         sd = self.material.printer.lookup_object("virtual_sdcard")
-        if (self.material.printer.lookup_object("openace", None) is not None
-                or self.material.printer.lookup_object("AFC", None) is not None
-                or not sd.is_active()
+        owner = self._execution_owner()
+        if (owner == "AFC" or not sd.is_active()
                 or (sd.is_cmd_from_sd() if sd_boundary is None
                     else self._execution_sd_boundary() != sd_boundary)
                 or self.material.printer.lookup_object("print_stats").get_status(now).get("state") != "printing"
                 or self.material.printer.lookup_object("pause_resume").get_status(now).get("is_paused") is not False
                 or self.material.printer.lookup_object("gcode_macro START_PRINT").get_status(now).get("print_body_ready") is not True):
-            raise ValueError("No completed standalone print-command boundary")
+            raise ValueError("No completed print-command boundary")
         for name in ("filament_operation", "toolhead_operation"):
             if self.material._material_operation_active(name):
                 raise ValueError("Service operation prevents checkpoint capture")
-        job_bytes = self.material._recovery_read_bytes(self.material._recovery_job_path(), 65536)
-        record = json.loads(job_bytes)
-        if record.get("state") != "committed" or record.get("owner") != "standalone":
-            raise ValueError("No committed standalone job for checkpoint capture")
-        if self.material._retire_changed_print_recovery(record=record):
-            raise ValueError("Recovery evidence retired after print recipe changed")
+        capture = self._checkpoint_capture
+        if capture is not None and capture["handle"] is not sd.current_file:
+            self._checkpoint_capture = capture = None
+        if capture is None:
+            raise ValueError("No checkpoint capture for this print")
+        managed = owner == "openace"
+        active_tool = None
+        if managed:
+            try:
+                job_map, active_tool = openace_recovery_job(self.material.printer, now)
+            except (OSError, ValueError, KeyError, AttributeError, TypeError, self.material.printer.command_error):
+                return None
+            if active_tool is None:
+                return None
         variables = self.material.printer.lookup_object("save_variables").get_status(now)["variables"]
-        if (self.material._recovery_context(variables.get("wmp_print_context")) != self.material._recovery_context(record.get("context"))
-                or any(type(variables.get(key)) is not int or variables[key] != 0
-                       for key in ("fail_flag", "is_nozzle_setting"))
-                or any(variables.get("box_modify_t%d%s" % (tool, suffix)) != head
-                       for tool, head in enumerate(record["mapping"]) for suffix in ("", "_backup"))):
-            raise ValueError("Checkpoint job context, mapping or tool state changed")
-        file_info = {key: record["file"][key] for key in ("path", "size", "modified")}
+        mapping = [] if managed else [variables.get("box_modify_t%d" % tool) for tool in range(4)]
+        if any(type(head) is not int or head not in range(4) for head in mapping):
+            raise ValueError("Checkpoint tool mapping is unavailable")
+        file = capture["file"]
+        file_info = {key: file[key] for key in ("path", "size", "modified")}
         self.material._recovery_active_file(sd, file_info)
         # get_file_position() returns next_file_position, which can describe a
         # still-executing command. Public status is the completed file position.
@@ -340,7 +374,7 @@ class ExecutionEvidence:
         if type(position) is not int or not 0 < position < file_info["size"]:
             raise ValueError("No unfinished completed-file position")
         attachment = self.material._attachment(now)
-        if attachment.get("state") != "attached" or attachment.get("head") not in record["heads"]:
+        if attachment.get("state") != "attached" or attachment.get("head") not in ("h0", "h1", "h2", "h3"):
             raise ValueError("Checkpoint head attachment is not a required loaded source")
         head = int(attachment["head"][1:])
         toolhead_object = self.material.printer.lookup_object("toolhead")
@@ -353,10 +387,10 @@ class ExecutionEvidence:
         heater = "extruder" if head == 0 else "extruder%d" % head
         if toolhead.get("extruder") != heater or variables.get("current_extruder") != head:
             raise ValueError("Checkpoint active extruder and attachment disagree")
-        loaded = self.material._loaded_filament_status(now).get(attachment["head"], {})
-        saved = record["heads"][attachment["head"]]
-        if not self.material._loaded_source_matches(loaded, saved):
-            raise ValueError("Checkpoint loaded source changed")
+        if not managed:
+            observed = self.material._sensor_filament_status(now, include_identity=False)
+            if observed.get(attachment["head"], {}).get("state") == "empty":
+                raise ValueError("Checkpoint head has no filament")
         move = self.material.printer.lookup_object("gcode_move").get_status(now)
         coordinates = list(move.get("gcode_position", []))
         origin = list(move.get("homing_origin", []))
@@ -401,117 +435,24 @@ class ExecutionEvidence:
         accounting = {key: stats.get(key) for key in ("total_duration", "print_duration", "filament_used")}
         self.material._validate_recovery_accounting(accounting)
         mesh = self.material.printer.lookup_object("bed_mesh")
-        fingerprint = self._recovery_mesh_fingerprint()
-        mesh_offsets = list(mesh.get_mesh().mesh_offsets) + [mesh.tool_offset]
-        return {"version": 4, "mesh_fingerprint": fingerprint, "mesh_offsets": mesh_offsets,
-                "job_id": record["id"], "session": self.material.session_id,
-                "job_fingerprint": self.material._recovery_fingerprint(job_bytes),
-                "file": copy.deepcopy(record["file"]), "file_position": position,
-                "head": attachment["head"], "source": copy.deepcopy(saved),
-                "mapping": list(record["mapping"]), "gcode_position": coordinates,
+        active_mesh = mesh.get_mesh()
+        mesh_offsets = list(active_mesh.mesh_offsets) + [mesh.tool_offset]
+        snapshot = {"mesh_offsets": mesh_offsets, "session": self.material.session_id,
+                "file": copy.deepcopy(file), "file_position": position,
+                "head": attachment["head"], "source": None,
+                "mapping": list(mapping), "gcode_position": coordinates,
                 "parser_position": parser_position, "machine_position": machine_position,
                 "heater_targets": targets, "fans": fans, **accounting,
                 "homing_origin": origin, "scheduled_print_time": scheduled,
                 "observed_print_time": estimated, **{key: move[key] for key in
                     ("absolute_coordinates", "absolute_extrude", "speed", "speed_factor", "extrude_factor")}}
-
-
-    def _recovery_execution_path(self, for_write=False):
-        return self.material._recovery_runtime_path("wmp_recovery_execution.json", for_write)
-
-
-    def _recovery_execution_bytes(self):
-        try:
-            return self.material._recovery_read_bytes(self._recovery_execution_path(), 65536)
-        except FileNotFoundError as error:
-            raise ValueError("No managed execution checkpoint was saved for this print; recovery cannot continue") from error
-
-
-    @staticmethod
-    def _parse_recovery_execution_format(payload):
-        try:
-            value = json.loads(payload)
-        except (ValueError, UnicodeError) as error:
-            raise ValueError("Saved recovery record is unreadable; original records were not changed") from error
-        if isinstance(value, dict) and type(value.get("version")) is int and value["version"] != 4:
-            missing = {
-                1: "saved parser/machine coordinates, mesh transform and print accounting",
-                2: "saved mesh transform and print accounting",
-                3: "saved printing-time and filament-use accounting",
-            }.get(value["version"])
-            if missing is not None:
-                raise ValueError("Saved recovery format %d lacks %s. Recovery cannot continue; original records were not changed" % (value["version"], missing))
-            raise ValueError("Saved recovery format is not supported by this WM+ version; original records were not changed")
-        return value
-
-
-    def _read_completed_recovery_execution(self, selected_file):
-        self.material._require_recovery_not_retired()
-        payload = self._recovery_execution_bytes()
-        value = self._parse_recovery_execution_format(payload)
-        fields = {"version", "job_id", "session", "job_fingerprint", "file", "file_position",
-                  "head", "source", "mapping", "gcode_position", "homing_origin", "heater_targets",
-                  "fans", "total_duration", "print_duration", "filament_used", "scheduled_print_time", "observed_print_time",
-                  "completed_print_time", "absolute_coordinates", "absolute_extrude", "speed",
-                  "speed_factor", "extrude_factor", "state", "parser_position", "machine_position", "mesh_fingerprint", "mesh_offsets"}
-        if (not isinstance(value, dict) or set(value) != fields
-                or type(value["version"]) is not int or value["version"] != 4
-                or value["state"] != "completed"):
-            raise ValueError("Invalid completed execution record")
-        if not isinstance(value["mesh_fingerprint"], str) or not re.fullmatch(r"[0-9a-f]{64}", value["mesh_fingerprint"]):
-            raise ValueError("Invalid recovery mesh fingerprint")
-        if (not isinstance(value["mesh_offsets"], list) or len(value["mesh_offsets"]) != 3
-                or any(type(v) not in (int, float) or not math.isfinite(v) for v in value["mesh_offsets"])):
-            raise ValueError("Invalid recovery mesh offsets")
-        for key in ("job_id", "session"):
-            if not isinstance(value[key], str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value[key]):
-                raise ValueError("Invalid execution record identifier")
-        if (value["head"] not in ("h0", "h1", "h2", "h3")
-                or not isinstance(value["mapping"], list) or len(value["mapping"]) != 4
-                or any(type(head) is not int or head not in range(4) for head in value["mapping"])):
-            raise ValueError("Invalid execution head or mapping")
-        for key in ("gcode_position", "homing_origin", "parser_position", "machine_position"):
-            vector = value[key]
-            if (not isinstance(vector, list) or len(vector) != 4
-                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in vector)):
-                raise ValueError("Invalid execution coordinates or origin")
-        for key in ("absolute_coordinates", "absolute_extrude"):
-            if type(value[key]) is not bool:
-                raise ValueError("Invalid execution coordinate mode")
-        for key in ("total_duration", "scheduled_print_time", "observed_print_time", "completed_print_time",
-                    "speed", "speed_factor", "extrude_factor"):
-            number = value[key]
-            if (type(number) not in (int, float) or not math.isfinite(number) or number < 0
-                    or (key in ("speed", "speed_factor", "extrude_factor") and number == 0)):
-                raise ValueError("Invalid execution timing or motion factor")
-        self.material._validate_recovery_accounting(value)
-        if value["completed_print_time"] < max(value["scheduled_print_time"], value["observed_print_time"]):
-            raise ValueError("Execution record was published before scheduled completion")
-        targets, fans = value["heater_targets"], value["fans"]
-        if (not isinstance(targets, dict) or "heater_bed" not in targets
-                or set(targets) - {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"}
-                or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in targets.values())
-                or not isinstance(fans, dict) or "fan" not in fans
-                or set(fans) - {"fan", "fan_generic auxiliary_fan", "fan_generic air_fan"}
-                or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1 for v in fans.values())):
-            raise ValueError("Invalid execution heater/fan state")
-        job_bytes = self.material._recovery_read_bytes(self.material._recovery_job_path(), 65536)
-        if value["job_fingerprint"] != self.material._recovery_fingerprint(job_bytes):
-            raise ValueError("Execution record belongs to different job evidence")
-        record = self.material._recovery_material_evidence(selected_file)
-        if (value["job_id"] != record["id"] or value["file"] != record["file"]
-                or value["mapping"] != record["mapping"] or value["head"] not in record["heads"]
-                or value["source"] != record["heads"][value["head"]]
-                or type(value["file_position"]) is not int
-                or not 0 < value["file_position"] < record["file"]["size"]):
-            raise ValueError("Execution file, mapping or loaded head differs from committed job")
-        heater = "extruder" if value["head"] == "h0" else "extruder" + value["head"][1:]
-        if heater not in targets:
-            raise ValueError("Execution head has no captured heater target")
-        if (self.material._recovery_read_bytes(self._recovery_execution_path(), 65536) != payload
-                or self.material._recovery_read_bytes(self.material._recovery_job_path(), 65536) != job_bytes):
-            raise ValueError("Execution evidence changed during verification")
-        return copy.deepcopy(value)
+        mesh_state = {"points": active_mesh.get_probed_matrix(), "mesh_params": active_mesh.get_mesh_params()}
+        validate_recovery_mesh(mesh_state)
+        snapshot.update(mesh=copy.deepcopy(mesh_state), probe_head=capture["probe_head"])
+        if managed:
+            snapshot["openace_tool"] = active_tool
+            snapshot["openace_map"] = job_map
+        return snapshot
 
 
     def _queue_recovery_execution(self, sd_boundary=None):
@@ -523,7 +464,7 @@ class ExecutionEvidence:
         queue = getattr(toolhead, "lookahead", None)
         tail = queue.get_last() if queue is not None else None
         snapshot = self._recovery_execution_snapshot(sd_boundary, tail)
-        if self._execution_boundary(snapshot) == getattr(self, "_execution_last_boundary", None):
+        if snapshot is None or self._execution_boundary(snapshot) == getattr(self, "_execution_last_boundary", None):
             return False
         candidate = copy.deepcopy(snapshot)
         self._pending_execution_snapshot = candidate
@@ -576,8 +517,7 @@ class ExecutionEvidence:
             now = self.material.printer.get_reactor().monotonic()
             if (pending["session"] != self.material.session_id or self.material.printer.is_shutdown()
                     or self.material.printer.lookup_object("webhooks").get_status(now).get("state") != "ready"
-                    or self.material.printer.lookup_object("openace", None) is not None
-                    or self.material.printer.lookup_object("AFC", None) is not None):
+                    or self._execution_owner() != ("openace" if "openace_tool" in pending else "standalone")):
                 raise ValueError("Checkpoint session, readiness or owner changed")
             sd = self.material.printer.lookup_object("virtual_sdcard")
             if (not sd.is_active()
@@ -590,19 +530,9 @@ class ExecutionEvidence:
             for name in ("filament_operation", "toolhead_operation"):
                 if self.material._material_operation_active(name):
                     raise ValueError("Service operation interrupted checkpoint completion")
-            job_bytes = self.material._recovery_read_bytes(self.material._recovery_job_path(), 65536)
-            if self.material._recovery_fingerprint(job_bytes) != pending["job_fingerprint"]:
-                raise ValueError("Checkpoint job evidence changed")
-            record = json.loads(job_bytes)
-            variables = self.material.printer.lookup_object("save_variables").get_status(now)["variables"]
-            if (self.material._recovery_context(variables.get("wmp_print_context")) != self.material._recovery_context(record["context"])
-                    or any(type(variables.get(key)) is not int or variables[key] != 0
-                           for key in ("fail_flag", "is_nozzle_setting"))):
-                raise ValueError("Checkpoint context or fault state changed")
-            loaded = self.material._loaded_filament_status(now)
-            for key, saved in record["heads"].items():
-                if not self.material._loaded_source_matches(loaded.get(key, {}), saved):
-                    raise ValueError("Checkpoint loaded source changed")
+            capture = self._checkpoint_capture
+            if capture is None or capture["handle"] is not sd.current_file:
+                raise ValueError("The print ended before checkpoint completion")
             file_info = {key: pending["file"][key] for key in ("path", "size", "modified")}
             self.material._recovery_active_file(sd, file_info)
             scheduled, estimated, unused_empty = self.material.printer.lookup_object("toolhead").check_busy(now)
@@ -615,7 +545,11 @@ class ExecutionEvidence:
             # Later queued moves/head changes do not rewrite the captured parser
             # state. This receipt describes the earlier completed boundary.
             completed = dict(pending, state="completed", completed_print_time=estimated)
-            self.material._write_recovery_json(self._recovery_execution_path(for_write=True), completed)
+            envelope = self._deposition_envelope
+            if envelope is None or envelope.failed:
+                raise ValueError("Print clearance height is unavailable")
+            self._checkpoint_writer.publish(completed, pending["mesh"], pending["probe_head"],
+                                            envelope.record["max_z"], now)
             self._execution_last_boundary = self._execution_boundary(pending)
             self._pending_execution_snapshot = None
             return True

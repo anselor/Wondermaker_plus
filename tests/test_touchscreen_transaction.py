@@ -79,15 +79,16 @@ def test_api_lost_response_recovers_files_services_and_settings(tmp_path,path):
     assert (api.cameras,api.selected)==cameras and services.states==states
 
 
-def test_operator_file_edit_refuses_before_service_or_api_changes(tmp_path):
-    transaction,api,services,directory,*_=fixture(tmp_path,True)
+def test_operator_file_edit_is_kept_and_the_rest_is_restored(tmp_path, capsys):
+    transaction,api,services,directory,before,cameras,states=fixture(tmp_path,True)
     transaction.install()
     (directory/'screen.py').write_bytes(b'operator update')
-    services.events.clear(); api.writes.clear()
-    with pytest.raises(ValueError,match='Concurrent'):
-        transaction.restore()
+    transaction.restore()
     assert (directory/'screen.py').read_bytes()==b'operator update'
-    assert not services.events and not api.writes
+    after={p.name:tx.snapshot(p) for p in directory.iterdir()}
+    after.pop('screen.py'); before=dict(before); before.pop('screen.py',None)
+    assert after==before
+    assert 'Kept '+str(directory/'screen.py')+': it was changed after installation' in capsys.readouterr().out
 
 
 def test_process_loss_mid_file_publication_recovers_from_disk(tmp_path,monkeypatch):
@@ -150,7 +151,7 @@ def test_bridge_without_timelapse_preserves_or_disables_fixer_as_reviewed(tmp_pa
     assert services.states == before
 
 
-def test_operator_change_during_failed_install_retains_unresolved_journal(tmp_path):
+def test_operator_change_during_failed_install_is_kept_by_the_undo(tmp_path):
     transaction,api,services,directory,*_=fixture(tmp_path,True)
     service=services.__call__
     def edit_then_fail(action,unit):
@@ -160,12 +161,11 @@ def test_operator_change_during_failed_install_retains_unresolved_journal(tmp_pa
             raise OSError('health check failed')
         return result
     transaction.services=edit_then_fail
-    with pytest.raises(RuntimeError,match='recovery unconfirmed'):
+    with pytest.raises(OSError,match='health check failed'):
         transaction.install()
+    # The failed install is undone; the operator's file is kept as it is.
     assert (directory/'screen.py').read_bytes()==b'operator data'
-    # Conflict refuses restoration rather than starting the previous service
-    # over unconfirmed files. The journal preserves the unresolved transaction.
-    assert json.loads(transaction.path.read_text())['state']=='installing'
+    assert json.loads(transaction.path.read_text())['state']=='restored'
 
 
 def test_repeat_restore_does_not_override_later_service_changes(tmp_path):
@@ -178,40 +178,26 @@ def test_repeat_restore_does_not_override_later_service_changes(tmp_path):
 
 
 @pytest.mark.parametrize('existing',[False,True])
-@pytest.mark.parametrize('loss',['restore_reply','local_checkpoint'])
-def test_installer_retries_confirmed_remote_restore_without_repeating_mutations(tmp_path,monkeypatch,existing,loss):
+def test_recovery_retries_confirmed_remote_restore_without_repeating_mutations(tmp_path,monkeypatch,existing):
     from types import SimpleNamespace
-    from install_journal import Journal
     transaction,api,services,directory,before,cameras,states=fixture(tmp_path,existing)
     transaction.install()
-    journal=Journal(tmp_path/'installer.json')
-    journal.create('printer','user',['touchscreen']);journal.begin('touchscreen')
-    receipt={'kind':'touchscreen-transaction','journal':str(transaction.path)}
-    journal.prepare_component('touchscreen',receipt)
     ctx=SimpleNamespace(host='printer',user='user',printing_now=lambda:False)
     attempts=[]
     def rollback(ctx,receipt):
         tx.Transaction(Path(receipt['journal']),services,api).restore()
         attempts.append('restored')
-        if loss=='restore_reply' and len(attempts)==1:
+        if len(attempts)==1:
             raise OSError('lost remote reply after restore')
-    monkeypatch.setattr(deploy.REGISTRY['touchscreen'],'rollback',rollback)
-    save=Journal.save
-    def checkpoint(self):
-        if loss=='local_checkpoint' and self.value['restored']==['touchscreen']:
-            raise OSError('local checkpoint unavailable')
-        return save(self)
-    monkeypatch.setattr(Journal,'save',checkpoint)
-    with pytest.raises(OSError):deploy.recover_installation(ctx,journal.path)
+    component=deploy.REGISTRY['touchscreen']
+    monkeypatch.setattr(component,'rollback',rollback)
+    with pytest.raises(OSError):component.recover(ctx,str(transaction.path))
     assert {p.name:tx.snapshot(p) for p in directory.iterdir()}==before
     assert (api.cameras,api.selected)==cameras and services.states==states
-    assert Journal(journal.path).load('printer','user').value['inflight']=='touchscreen'
     events=len(services.events);writes=len(api.writes)
-    monkeypatch.setattr(Journal,'save',save)
-    deploy.recover_installation(ctx,journal.path)
+    component.recover(ctx,str(transaction.path))
     assert all(action=='state' for action,unit in services.events[events:])
     assert len(api.writes)==writes
-    assert Journal(journal.path).load('printer','user').value['state']=='restored'
     assert {p.name:tx.snapshot(p) for p in directory.iterdir()}==before
 
 

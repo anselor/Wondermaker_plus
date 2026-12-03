@@ -78,15 +78,10 @@ class Stage:
         self.base = None
 
     def _authority(self):
-        c, a = self.calibration, self.attempt
-        if (not c.active or c.executing is not a or c._current_attempt is not a
-                or a['state'] != 'pending' or self.tracker is None or c._heater_ownership is not self.tracker
-                or not self.tracker.enabled
-                or self.tracker.current_actor() is not self.actor
-                or self.tracker.contexts.get(self.actor) != a['request']
-                or self.printer.is_shutdown() or getattr(self.printer, 'quick_stop_flag', False)
+        # Only a stopped printer or another filament manager stops the save.
+        if (self.printer.is_shutdown() or getattr(self.printer, 'quick_stop_flag', False)
                 or any(self.printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC'))):
-            raise self.gcode.error('Calibration checkpoint command owner or printer state changed')
+            raise self.gcode.error('Calibration result was not saved: the printer was stopped')
 
     def _owned(self):
         return (self.tracker.current_actor() is self.actor
@@ -215,6 +210,26 @@ class Stage:
         self.config.status_save_pending = pending
         self.config.save_config_pending = dirty
 
+    def _clear_saved_pending(self, owned_values):
+        """The written, read-back values are in printer.cfg: they are not pending.
+
+        Only this section's owned options with exactly these values leave the
+        SAVE_CONFIG queue; other pending options and sections stay. The
+        autosave values are unchanged.
+        """
+        pending = dict(self.config.status_save_pending)
+        entry = pending.get(self.section)
+        if not isinstance(entry, dict):
+            return
+        remaining = {option: value for option, value in entry.items()
+                     if owned_values.get(option) != value}
+        if remaining:
+            pending[self.section] = remaining
+        else:
+            del pending[self.section]
+        self.config.status_save_pending = pending
+        self.config.save_config_pending = bool(pending)
+
     def _restore_shaping(self):
         if self.shaping is None:
             return
@@ -285,6 +300,7 @@ class Stage:
             digest = publish(self.config, self.gcode, self.path, values, expected=self.disk_before)
             self._authority()
             self.record.update(state='saved', sha256=digest)
+            self._clear_saved_pending(values[self.section])
             return False
         except Exception as failed:
             error = failed
@@ -322,11 +338,9 @@ def _read_regular(path):
 
 def publish(config, gcode, path, values, expected=None):
     """Merge only this completed result with the on-disk autosave, atomically."""
+    # The result is merged into printer.cfg as it is now; another write to
+    # it during a long measurement does not throw the result away.
     original, metadata = _read_regular(path)
-    if expected is not None and (original != expected[0] or any(
-            getattr(metadata, key) != getattr(expected[1], key)
-            for key in ('st_dev', 'st_ino', 'st_mtime_ns', 'st_ctime_ns'))):
-        raise ValueError('Printer configuration changed during calibration measurement')
     regular, old_autosave = config._find_autosave_data(original.decode('utf-8').replace('\r\n', '\n'))
     wrapper = config._build_config_wrapper(old_autosave, path)
     for section, options in values.items():
@@ -355,10 +369,6 @@ def publish(config, gcode, path, values, expected=None):
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        current, current_metadata = _read_regular(path)
-        if (current != original or any(getattr(current_metadata, key) != getattr(metadata, key)
-                for key in ('st_dev', 'st_ino', 'st_mtime_ns', 'st_ctime_ns'))):
-            raise ValueError('Printer configuration changed during calibration checkpoint')
         os.replace(temporary, path)
         directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:

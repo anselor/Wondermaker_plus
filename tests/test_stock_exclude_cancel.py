@@ -49,7 +49,7 @@ def test_profile_pins_safe_exclusion_entry_and_destructive_branch():
         assert word >> 26 == 0b100101 and call + immediate * 4 == target
 
 
-def test_built_arm_exclusion_consumes_last_object_without_runtime():
+def test_built_arm_exclusion_consumes_last_object_without_runtime(native_candidate):
     import hashlib
     import json
     import struct
@@ -59,7 +59,7 @@ def test_built_arm_exclusion_consumes_last_object_without_runtime():
     elf = pytest.importorskip('elftools.elf.elffile')
     from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X30, UC_ARM64_REG_SP, UC_ARM64_REG_PC
     root = Path(__file__).resolve().parents[1]
-    directory = root / 'analysis/unified-ui-native'
+    directory = native_candidate  # the packaged screen.so and its manifest
     manifest = json.loads((directory / 'manifest.json').read_text())
     for name, digest in manifest['source_inputs'].items():
         assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest

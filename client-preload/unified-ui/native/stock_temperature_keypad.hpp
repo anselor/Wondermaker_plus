@@ -13,22 +13,22 @@ namespace wmp_ui { namespace native {
 class StockTemperatureKeypad {
  struct Dialog;
  struct Key {Dialog*dialog;unsigned index;};
- struct Dialog {StockTemperatureKeypad*owner;void*modal;void*text;void*notice;std::array<Key,13>keys;std::function<bool(int)>commit;};
+ struct Dialog {StockTemperatureKeypad*owner;void*modal;void*text;void*notice;std::array<Key,13>keys;std::function<bool(int)>commit;unsigned digits=3;};
  std::list<Dialog>dialogs_;Dialog*current_=nullptr;
 public:
- bool open(void*parent,int initial,std::function<bool(int)>commit){
+ bool open(void*parent,int initial,std::function<bool(int)>commit,const std::string&caption="Target temperature (C)",unsigned digits=3){
 #if defined(__aarch64__)
   if(current_||!stock_object_valid(parent))return false;
   stock_function<void(*)(void*)>(draw_number_keyboard)(parent);
   auto read=[](std::uintptr_t a){return *reinterpret_cast<void*volatile*>(a);};
   std::array<void*,13>keys;for(unsigned i=0;i<13;++i)keys[i]=read(0x386e9e8+8*i);
-  return attach(read(0x386dc68),read(0x386dc70),keys,initial,std::move(commit));
+  return attach(read(0x386dc68),read(0x386dc70),keys,initial,std::move(commit),caption,digits);
 #else
-  (void)parent;(void)initial;(void)commit;return false;
+  (void)parent;(void)initial;(void)commit;(void)caption;(void)digits;return false;
 #endif
  }
- bool attach(void*modal,void*text,const std::array<void*,13>&keys,int initial,std::function<bool(int)>commit){
-  if(current_||!stock_object_valid(modal))return false;
+ bool attach(void*modal,void*text,const std::array<void*,13>&keys,int initial,std::function<bool(int)>commit,const std::string&caption="Target temperature (C)",unsigned digits=3){
+  if(current_||!stock_object_valid(modal)||digits<1||digits>4)return false;
   // Fail closed: a malformed new keypad must not retain the vendor heating path.
   if(!inside(text,modal)){erase(modal);return false;}
   for(unsigned i=0;i<13;++i){
@@ -38,7 +38,7 @@ public:
   bool detached=detach(text,number_text_event);
   for(auto*key:keys)detached=detach(key,number_key_event)&&detached;
   if(!detached){erase(modal);return false;}
-  dialogs_.emplace_back();auto*d=&dialogs_.back();d->owner=this;d->modal=modal;d->text=text;d->commit=std::move(commit);
+  dialogs_.emplace_back();auto*d=&dialogs_.back();d->owner=this;d->modal=modal;d->text=text;d->commit=std::move(commit);d->digits=digits;
   if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(modal,&deleted,33,d)){
    dialogs_.pop_back();erase(modal);return false;
   }
@@ -47,7 +47,7 @@ public:
   stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(d->notice,reinterpret_cast<void*>(MyriadPro_Regular_16),0);
   stock_function<void(*)(void*,int,int)>(lv_obj_set_pos)(d->notice,89,8);
   stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(d->notice,696,24);
-  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(d->notice,"Target temperature (C)");
+  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(d->notice,caption.c_str());
   for(unsigned i=0;i<13;++i){d->keys[i]={d,i};
    if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(keys[i],&pressed,7,&d->keys[i])){erase(modal);return false;}
   }
@@ -62,26 +62,20 @@ private:
   bool found=false;while(stock_function<bool(*)(void*,void(*)(void*))>(lv_obj_remove_event_cb)(p,reinterpret_cast<void(*)(void*)>(handler)))found=true;
   return found;
  }
- static bool inside(void*p,void*modal){for(unsigned i=0;p&&i<16;++i){if(!stock_object_valid(p))return false;if(p==modal)return true;p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);}return false;}
- // Stock action captions are baked into image buttons. Cover only their
- // decoration; keep the already-rebound key as the sole touch target.
+ static bool inside(void*p,void*modal){return lv::inside(p,modal,16);}
+ // Keep the stock key's geometry and click binding. Hide the baked caption
+ // through the image style and attach the replacement text to the key itself.
  static bool action_caption(void*key,const char*text){
-  stock_function<void(*)(void*)>(lv_obj_update_layout)(key);
-  const int w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(key),h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(key);
-  auto*cover=stock_function<void*(*)(void*)>(lv_obj_create)(key);if(!cover)return false;
-  stock_function<void(*)(void*,void*,unsigned)>(lv_obj_remove_style)(cover,nullptr,0);
-  for(unsigned flag:{2U,16U})stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(cover,flag);
-  stock_function<void(*)(void*,int,int)>(lv_obj_set_pos)(cover,0,0);
-  stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(cover,w,h);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(cover,0xff5a5b5dU,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(cover,255,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_radius)(cover,5,0);
-  auto*label=stock_function<void*(*)(void*)>(lv_label_create)(cover);if(!label)return false;
+  auto*label=stock_function<void*(*)(void*)>(lv_label_create)(key);if(!label)return false;
+  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_img_opa)(key,0,0);
+  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(key,0xff5a5b5dU,0);
+  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(key,255,0);
+  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_radius)(key,5,0);
   stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(label,2);
   stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(label,reinterpret_cast<void*>(MyriadPro_Bold_20),0);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(label,0xffeeeeeeU,0);
+  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(label,lv::theme::text,0);
   stock_function<void(*)(void*,const char*)>(lv_label_set_text)(label,text);
-  center_button_caption(cover,label,text);return true;
+  center_button_caption(key,label,text);return true;
  }
  static void erase(void*p){stock_function<void(*)(void*)>(lv_obj_del)(p);}
  static void set(void*p,const std::string&s){stock_function<void(*)(void*,const char*)>(lv_textarea_set_text)(p,s.c_str());}
@@ -96,15 +90,15 @@ private:
   if(index<10){
    // The displayed zero is a value, not a digit the user must erase first.
    if(value=="0")value.clear();
-   if(value.size()<3)value+=index==9?'0':char('1'+index);
+   if(value.size()<d->digits)value+=index==9?'0':char('1'+index);
    set(d->text,value);return;
   }
-  if(index!=11||value.empty()||value.size()>3)return;
+  if(index!=11||value.empty()||value.size()>d->digits)return;
   int number=0;for(char c:value){if(c<'0'||c>'9')return;number=number*10+c-'0';}
   // Runtime validates the captured head/context and heater limits. A successful
   // commit submits the requested heater target through the typed backend.
   if(d->commit&&d->commit(number)){erase(modal);return;}
-  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(d->notice,"Target not accepted. Check limits or close and reopen.");
+  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(d->notice,"Enter a value within the heater limits.");
  }catch(...){} }
  static void deleted(void*event)noexcept{try{
   auto*d=static_cast<Dialog*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));if(!d)return;

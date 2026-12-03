@@ -96,6 +96,6 @@ private:
   std::vector<StockTextKeyboard::Widget>keys;if(!capture(created,keys)||!keyboard_.replace_keys(keys))return false;
   layout_=next;return true;
  }
- static bool inside(void*p,void*root){if(!stock_object_valid(root)||p==root)return false;for(unsigned i=0;p&&i<32;++i){if(!stock_object_valid(p))return false;if(p==root)return true;p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);}return false;}
+ static bool inside(void*p,void*root){return stock_object_valid(root)&&p!=root&&lv::inside(p,root);}
 };
 }}

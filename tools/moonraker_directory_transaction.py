@@ -14,12 +14,15 @@ import stat
 import tempfile
 
 from moonraker_directory_patch import candidate, legacy_candidate
+from moonraker_subscription_patch import candidate as subscription_candidate
 from moonraker_http_error_patch import candidate as http_error_candidate
 
 
 def reviewed_candidate(target, source):
     # Select from code-owned recipes, never executable data in a receipt.
     # Existing directory receipts retain their original schema and validation.
+    if Path(target).name == "klippy_connection.py":
+        return subscription_candidate(source)
     if Path(target).name == "application.py":
         return http_error_candidate(source)
     return candidate(source)
@@ -99,7 +102,7 @@ def load_record(target, directory):
                              ('installed.py', digest(installed), record['new'])) if actual != expected))
     # A receipt is data, not permission to install arbitrary Python source.
     wanted = reviewed_candidate(target, original.decode()).encode()
-    legacy = legacy_candidate(original.decode()).encode() if Path(target).name != 'application.py' else None
+    legacy = legacy_candidate(original.decode()).encode() if Path(target).name not in ('application.py', 'klippy_connection.py') else None
     if record['version'] == 2:
         previous, _ = read_regular(directory / 'installed.py')
         if installed != wanted or previous != legacy or digest(previous) != record['previous']:
@@ -225,11 +228,6 @@ def publish(target, directory, restore=False, previous=False):
     if read_regular(target)[0] != wanted:
         raise ValueError('Moonraker publication readback mismatch')
     return True
-
-
-def transition(target, directory, restore=False):
-    with locked(target, directory) as (target, directory):
-        return publish(target, directory, restore)
 
 
 def status(target, directory):

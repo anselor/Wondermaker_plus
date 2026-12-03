@@ -69,6 +69,11 @@ def prepare(request, target='camera'):
                 selection_note='' if manage_selection else note)
 
 
+def config_owned(current, receipt):
+    """A Touchscreen webcam from moonraker.conf that is not the recorded original."""
+    return current is not None and current != receipt['before'] and current.get('source') != 'database'
+
+
 def _owned(current, receipt):
     if current is None:
         return False
@@ -92,7 +97,7 @@ def apply(request, receipt, checkpoint):
         raise ValueError('Camera changes require a prepared receipt')
     managed = receipt.get('selection_managed', True)
     if _camera(request) != receipt['before'] or (managed and _selected(request) != receipt['selected_before']):
-        raise ValueError('Camera settings changed since review')
+        raise ValueError('Camera settings changed during installation; run the install again')
     _save(receipt, checkpoint, 'publishing-camera')
     payload = {k: v for k, v in receipt['after'].items() if k != 'source'}
     request('POST', ITEM, payload)
@@ -121,6 +126,12 @@ def restore(request, receipt, checkpoint):
     current = _camera(request)
     selected = _selected(request) if managed else receipt['selected_before']
     before = receipt['before']
+    if config_owned(current, receipt):
+        # WM+ only edits webcams stored in Moonraker's database; a Touchscreen
+        # webcam now defined in moonraker.conf belongs to the owner.
+        if receipt['state'] != 'restored':
+            print('The Touchscreen webcam is defined in moonraker.conf; left as found.')
+        before = current
     if receipt['state'] == 'restored':
         if current != before or selected != receipt['selected_before']:
             raise ValueError('Settings changed after completed camera restoration')

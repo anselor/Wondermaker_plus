@@ -132,9 +132,11 @@ class Transaction:
         return snapshot(path)
 
     def validate_restore(self):
-        for row in self.receipt['files']:
-            if self.current(row) not in (row['before'], row['after']):
-                raise ValueError('Concurrent touchscreen file edit: ' + row['path'])
+        """Files changed after installation are kept as they are (see restore)."""
+
+    def edited(self, row):
+        """True for a file someone changed after WM+ wrote it."""
+        return self.current(row) not in (row['before'], row['after'])
 
     def checkpoint_camera(self, camera):
         self.receipt['camera'] = camera
@@ -197,7 +199,9 @@ class Transaction:
             raise ValueError('Unsupported touchscreen recovery state')
         self.validate_restore()
         if self.receipt['state'] == 'restored':
-            if any(self.current(row) != row['before'] for row in self.receipt['files']):
+            kept = set(self.receipt.get('kept', []))
+            if any(self.current(row) != row['before'] for row in self.receipt['files']
+                   if row['path'] not in kept):
                 raise ValueError('Files changed after completed touchscreen restoration')
             for unit, state in self.receipt['services'].items():
                 if unit not in self.managed_services():
@@ -211,6 +215,11 @@ class Transaction:
                 expected = self.installed_service_state(unit)
                 if self.services('state', unit) != expected:
                     raise ValueError('Touchscreen service changed after installation: ' + unit)
+        # A file changed after installation is the operator's: keep it, finish
+        # the rest of the restoration, and say which file was kept.
+        kept = set(self.receipt.get('kept', []))
+        kept.update(row['path'] for row in self.receipt['files'] if self.edited(row))
+        self.receipt['kept'] = sorted(kept)
         self.receipt['state'] = 'restoring'
         self.save()
         # Prevent the boot-time fixer from changing the selection during undo.
@@ -220,13 +229,16 @@ class Transaction:
         settings.restore(self.request, self.receipt['camera'], self.checkpoint_camera)
         for row in reversed(self.receipt['files']):
             current = self.current(row)
-            if current == row['before']:
+            if current == row['before'] or row['path'] in kept:
                 continue
             if current != row['after']:
                 raise ValueError('Touchscreen file changed during restoration')
             replace(row['path'], row['before'])
-        if any(self.current(row) != row['before'] for row in self.receipt['files']):
+        if any(self.current(row) != row['before'] for row in self.receipt['files']
+               if row['path'] not in kept):
             raise ValueError('Touchscreen restoration readback mismatch')
+        for path in sorted(kept):
+            print('Kept ' + path + ': it was changed after installation, so it was left as it is.')
         self.services('check', 'nginx')
         self.services('reload', 'daemon')
         for unit, state in self.receipt['services'].items():

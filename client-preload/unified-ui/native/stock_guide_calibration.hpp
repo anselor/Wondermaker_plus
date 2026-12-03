@@ -28,13 +28,7 @@ inline int stock_guide_calibration_action(void*event){
  const auto action=reinterpret_cast<std::uintptr_t>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));
  if(action>5)return -1;
  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(event);
- auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
- for(unsigned depth=0;target&&depth<20;++depth){
-  if(!stock_object_valid(target)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(target,128))return -1;
-  if(target==screen)return int(action);
-  target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
- }
- return -1;
+ return lv::usable_under(target,lv::active_screen(),20)?int(action):-1;
 }
 inline bool stock_guide_calibration_sender(std::uintptr_t caller){
  for(auto address:calibration_senders)if(address>=0x509ef0&&address<0x50b3e4&&caller==address)return true;

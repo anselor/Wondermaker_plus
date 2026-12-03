@@ -73,8 +73,10 @@ def test_ace_and_calibration_and_recovery_guards():
     printer = Printer()
     read = observer(printer)
     assert read()['idle'] and read()['recovery_ready']
-    printer.objects['openace'] = object()
-    assert not read()['idle']
+    printer.objects['openace'] = SimpleNamespace(operation='load', job_active=False)
+    assert not read()['idle']  # openACE is busy
+    printer.objects['openace'] = SimpleNamespace(operation=None, job_active=False)
+    assert read()['idle']
     del printer.objects['openace']
     read.calibration.active = True
     assert not read()['idle']

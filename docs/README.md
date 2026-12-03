@@ -9,7 +9,9 @@ and installation.
 |---|---|
 | [Printer configuration](../config/README.md) | Install config, preserve calibration, or understand changed macros |
 | [Troubleshooting](troubleshooting.md) | Recover from an MCU reset failure during setup |
-| [Installation recovery](installation-recovery.md) | Restore components after an interrupted installation |
+| [Installation recovery](installation-recovery.md) | Understand how an interrupted install or uninstall is recovered |
+| [Installation lifecycle](installation-lifecycle.md) | See what installs, updates and uninstall keep and remove |
+| [R5 release notes](release-notes-r5.md) | See what changed compared with R4 |
 | [Touchscreen in Fluidd](touchscreen.md) | View and control the physical screen from your browser |
 | [Touchscreen patches](../client-preload/README.md) | Check Wi-Fi, fan, recovery, head-configuration protection, or light behavior |
 | [Power-loss recovery](print-mesh-recovery.md) | Understand what recovery restores and what it cannot guarantee |
@@ -26,8 +28,15 @@ dates shown; they are not current installation instructions.
 
 ## Design and test records
 
+- [WM+ software design for openACE](ui/wmplus-openace-software-design.md):
+  shared printer operations, encapsulated integration, reuse and migration.
+- [openACE integration and release readiness](ui/openace-release-readiness.md):
+  the three directions of UI/ACE/printer communication, action-specific interfaces,
+  WM+ backlog, shared contracts and joint release acceptance. This is the active openACE integration inventory. The
+  [contract and delivery plan](ui/openace-contract-plan.md) specifies remaining
+  exchanges, ownership, sequencing and acceptance criteria.
 - [Unified physical-screen plan](ui-plan.md): stock feature inventory, current
-  WM+/openACE status, screen dispositions, new workflows and delivery gates.
+  WM+/openACE status, screen dispositions and new workflows.
   [Open the interactive review](ui/review.html) for capability-mode comparisons
   and the historical mockup gallery. Review the [clickable screen mockups](ui/mockups.html)
   or [screen image gallery](ui/mockups/index.html) for the proposed layouts.
@@ -39,7 +48,9 @@ dates shown; they are not current installation instructions.
 - [Cooling experiment](cooling-assist.md): measurements that led to its removal.
 - [Earlier design ideas](design-ideas.md): implemented, deferred, and removed proposals.
 
-Some records link evidence under `analysis/`. Those files are local and are not
+Design and test records describe the state on their dates; features they
+mention may since have changed or been removed (for example review tickets and
+migration planners, removed in R5). Some records link evidence under `analysis/`. Those files are local and are not
 included in a normal checkout.
 
 [Documentation and message audit](communications-audit.md) records the October 2026
@@ -48,4 +59,4 @@ wording changes, checks, and protocol text that must stay exact.
 - [Upstream command and caller audit](upstream-command-audit.md): stock/WM+
   macro inventories, hidden side effects, screen worker triggers and evidence gaps.
 
-- [Unified screen implementation and local preview](../client-preload/unified-ui/README.md) — C++ screens, backend stubs, and remaining native integration work.
+- [Unified screen implementation](../client-preload/unified-ui/README.md) — C++ screens and native integration.

@@ -156,19 +156,106 @@ def test_unsupported_failure_keeps_existing_error_path(job, change):
     job.material._begin_print_cancel = lambda *args: job.events.append(('cancel',))
     job.stats.filename = 'body.gcode'
     job.sd.work_handler(1.)
-    assert job.stats.state == 'error'
-    assert not getattr(job.material, '_toolchange_pause', None)
-    assert not job.pause.is_paused
+    if change in ('shutdown', 'quick_stop'):
+        assert job.stats.state == 'error'
+        assert not getattr(job.material, '_toolchange_pause', None)
+        assert not job.pause.is_paused
+    else:
+        assert job.stats.state == 'paused'
+        assert job.material._toolchange_pause['state'] == 'inspect'
+        assert job.pause.is_paused
 
-@pytest.mark.parametrize('change', ['mapping', 'homing', 'owner', 'active'])
+
+@pytest.mark.parametrize('change', ['homing', 'owner', 'active'])
 def test_retry_refuses_changed_current_context_before_motion(job, change):
     paused(job)
-    if change == 'mapping': job.saved['box_modify_t3'] = 2
     if change == 'homing': job.states['toolhead']['homed_axes'] = 'xy'
     if change == 'owner': job.objects['openace'] = object()
     if change == 'active': job.sd.work_timer = object()
     with pytest.raises(job.gcode.error): job.gcode.run_script('RESUME')
     assert not any(event[0] == 'retry' for event in job.events)
+
+
+def test_retry_uses_current_mapping_for_pending_selection(job):
+    paused(job)
+    job.saved['box_modify_t3'] = 2
+    job.gcode.register_command('_CHANGING_TOOL', None)
+
+    def change_head(command):
+        assert command.get_int('T') == 2
+        job.material._material_status()._attachment = lambda now: {'state': 'attached', 'head': 'h2'}
+
+    job.gcode.register_command('_CHANGING_TOOL', change_head)
+    job.gcode.run_script('RESUME')
+    assert job.sd.is_active()
+
+
+@pytest.mark.parametrize("condition", ["clearance", "lost_xy", "lost_z", "unknown_head", "wrong_extruder"])
+def test_dock_rehome_preflight_keeps_print_paused_without_motion(job, condition):
+    job.gcode.register_command("T3", None)
+    job.gcode.register_command("T3", lambda cmd: job.gcode.run_script_from_command(
+        "_WMP_TOOLCHANGE_FAULT REASON=dock_sensor"))
+    paused(job)
+    if condition == "lost_xy":
+        job.states["toolhead"]["homed_axes"] = "z"
+    elif condition == "lost_z":
+        job.states["toolhead"]["homed_axes"] = "xy"
+    elif condition == "unknown_head":
+        job.material._material_status()._attachment = lambda now: {"state": "unknown"}
+    elif condition == "wrong_extruder":
+        job.states["toolhead"]["extruder"] = "extruder"
+    before = list(job.events)
+    status = job.material._toolchange_pause_status()["dock_rehome"]
+    assert status["state"] == ("needs_clearance" if condition in ("clearance", "lost_xy") else "blocked")
+    assert job.events == before and job.pause.is_paused and not job.sd.is_active()
+
+
+@pytest.mark.parametrize("condition", ["ready", "old_parameters", "stale_parameters", "lost_z",
+                                       "wrong_extruder", "no_fault", "home_failed"])
+def test_dock_rehome_command_acts_on_the_current_fault_and_does_not_resume(job, condition):
+    job.gcode.register_command("T3", None)
+    job.gcode.register_command("T3", lambda cmd: job.gcode.run_script_from_command(
+        "_WMP_TOOLCHANGE_FAULT REASON=dock_sensor"))
+    if condition != "no_fault":
+        paused(job)
+    before = list(job.events)
+
+    def home(cmd):
+        job.events.append(("xy_home",))
+        if condition == "home_failed":
+            raise job.gcode.error("Failed to establish Y reference")
+        job.states["toolhead"]["homed_axes"] = "xyz"
+
+    job.gcode.register_command("_WMP_HOME_XY", home)
+    request = "a" * 32  # what an older screen sent; ignored
+    if condition == "lost_z":
+        job.states["wmp_recovery"]["z_reference_valid"] = False
+    if condition == "wrong_extruder":
+        job.states["toolhead"]["extruder"] = "extruder"
+    command = "_WMP_DOCK_REHOME_XY"
+    if condition == "old_parameters":  # The current screen still sends these; they are ignored.
+        command += " REQUEST=%s HEAD=h3 CLEAR=1" % request
+    elif condition == "stale_parameters":
+        command += " REQUEST=%s HEAD=h1 CLEAR=0" % ("0" * 32)
+    moves = condition in ("ready", "old_parameters", "stale_parameters", "home_failed")
+    if moves and condition != "home_failed":
+        job.gcode.run_script(command)
+        assert job.material._toolchange_pause_status()["retry_available"]
+    else:
+        with pytest.raises(job.gcode.error):
+            job.gcode.run_script(command)
+    if condition != "no_fault":
+        result = job.material._toolchange_pause_status()["dock_rehome_result"]
+        assert result == ({"state": "failed" if condition == "home_failed" else "complete"}
+                          if moves else {})
+    if condition == "home_failed":
+        assert not job.material._toolchange_pause_status()["retry_available"]
+        with pytest.raises(job.gcode.error, match="Complete XY rehoming"):
+            job.gcode.run_script("RESUME")
+    movement = [event for event in job.events[len(before):] if event[0] in ("xy_home", "retry", "extrusion")]
+    assert movement == ([("xy_home",)] if moves else [])
+    if condition != "no_fault":
+        assert job.pause.is_paused and not job.sd.is_active() and job.sd.file_position == 0
 
 
 def test_direct_sd_resume_cannot_skip_retry(job):
@@ -253,11 +340,9 @@ def test_changed_position_after_scheduling_failure_has_explicit_retry_exit(job):
     with pytest.raises(job.gcode.error): job.gcode.run_script('RESUME')
     job.states['gcode_move']['gcode_position'][0] += 10
     job.sd.reactor.register_timer = original
-    with pytest.raises(job.gcode.error, match='Resume again'):
-        job.gcode.run_script('RESUME')
-    assert job.material._toolchange_pause['state'] == 'paused'
-    assert job.sd.file_position == 0
+    returns_before = job.events.count(('retry', '_WMP_TOOL_RETURN_FINISH'))
     job.gcode.run_script('RESUME')
+    assert job.events.count(('retry', '_WMP_TOOL_RETURN_FINISH')) == returns_before + 1
     assert job.sd.is_active()
     assert sum(event == ('retry', 'WIPE_NOZZLE') for event in job.events) == 1
 
@@ -482,14 +567,14 @@ def test_fault_service_unload_requires_present_reload_then_resumes(job):
     paused(job)
     record = job.material._toolchange_pause
     record['service_required'].add('h3')
-    job.material._loaded_filament_status = lambda now: {'h3': {'state': 'empty'}}
+    job.material._filament_state()._sensor_filament_status = lambda now, include_identity=True: {'h3': {'state': 'empty'}}
     with pytest.raises(job.gcode.error, match='Load or check filament in Head 4'):
         job.gcode.run_script('RESUME')
     assert job.sd.file_position == 0 and job.pause.is_paused
     # An explicit load/check can resolve physical evidence even if an old
     # interrupted receipt remains unknown; no restart/secret reset is needed.
     job.material.filament_operation = {'state': 'unknown'}
-    job.material._loaded_filament_status = lambda now: {'h3': {'state': 'loaded'}}
+    job.material._filament_state()._sensor_filament_status = lambda now, include_identity=True: {'h3': {'state': 'loaded'}}
     job.gcode.run_script('RESUME')
     assert job.sd.is_active()
 

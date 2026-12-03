@@ -1,0 +1,716 @@
+{
+  "printing": {
+    "session_id": "b99dd9ce127f41cb8f73146797f250a8",
+    "legacy_session_id": 100,
+    "loaded": {
+      "h0": {
+        "state": "loaded",
+        "destination": {
+          "head": "h0",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 210,
+          "bed_temp": 0,
+          "name": "ActualOldSpool",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "toolhead",
+        "verified": true
+      },
+      "h1": {
+        "state": "loaded",
+        "destination": {
+          "head": "h1",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 211,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h2": {
+        "state": "loaded",
+        "destination": {
+          "head": "h2",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 212,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h3": {
+        "state": "loaded",
+        "destination": {
+          "head": "h3",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 213,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      }
+    },
+    "active_tool_map": {
+      "0": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "1": {
+        "head": "h1",
+        "unit": null,
+        "slot": null
+      },
+      "2": {
+        "head": "h2",
+        "unit": null,
+        "slot": null
+      },
+      "3": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "4": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      }
+    },
+    "blocked_tools": {},
+    "job": {
+      "source": "override",
+      "file": "/tmp/pytest-of-anselor/pytest-3472/test_public_prompt_preserves_a0/declared-m600.gcode",
+      "config_revision": 10,
+      "pairs": [
+        [
+          3,
+          4
+        ]
+      ],
+      "active": true,
+      "state": "established",
+      "restored_from": "none",
+      "staged": "none",
+      "staged_reason": ""
+    },
+    "filament_repair": [],
+    "manual_flow": {
+      "version": 1,
+      "available": false,
+      "reason": "no captured paused direct-tool context",
+      "context": null,
+      "tool": null,
+      "head": null,
+      "source": null,
+      "change_id": null,
+      "identity": null,
+      "loaded": null,
+      "temperature": {
+        "print_c": null,
+        "procedure_c": null
+      },
+      "target_prime_mm": null,
+      "presence": null,
+      "mounted": null,
+      "operation": "idle",
+      "correction_required": false,
+      "correction_reason": "",
+      "purge": {
+        "declared_mm": null,
+        "completed_mm": 0.0,
+        "remaining_mm": null,
+        "state": "undeclared",
+        "receipt_write_pending": false,
+        "known_partial_continuation": false
+      },
+      "prepare_completion": "not_recorded"
+    }
+  },
+  "paused": {
+    "session_id": "b99dd9ce127f41cb8f73146797f250a8",
+    "legacy_session_id": 100,
+    "loaded": {
+      "h0": {
+        "state": "loaded",
+        "destination": {
+          "head": "h0",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 210,
+          "bed_temp": 0,
+          "name": "ActualOldSpool",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "toolhead",
+        "verified": true
+      },
+      "h1": {
+        "state": "loaded",
+        "destination": {
+          "head": "h1",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 211,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h2": {
+        "state": "loaded",
+        "destination": {
+          "head": "h2",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 212,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h3": {
+        "state": "loaded",
+        "destination": {
+          "head": "h3",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 213,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      }
+    },
+    "active_tool_map": {
+      "0": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "1": {
+        "head": "h1",
+        "unit": null,
+        "slot": null
+      },
+      "2": {
+        "head": "h2",
+        "unit": null,
+        "slot": null
+      },
+      "3": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "4": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      }
+    },
+    "blocked_tools": {},
+    "job": {
+      "source": "override",
+      "file": "/tmp/pytest-of-anselor/pytest-3472/test_public_prompt_preserves_a0/declared-m600.gcode",
+      "config_revision": 10,
+      "pairs": [
+        [
+          3,
+          4
+        ]
+      ],
+      "active": true,
+      "state": "established",
+      "restored_from": "none",
+      "staged": "none",
+      "staged_reason": ""
+    },
+    "filament_repair": [],
+    "manual_flow": {
+      "version": 1,
+      "available": true,
+      "reason": "",
+      "context": "b1629dc9940d6d5ca8899158109aae1d674495adcb89f2fe2ce823c342aa7970",
+      "tool": 3,
+      "head": "h0",
+      "source": "h0",
+      "change_id": "21c150a76a084e08b58868c69b9202bf",
+      "identity": {
+        "material": "PLA",
+        "color": "#112233",
+        "name": "ActualOldSpool"
+      },
+      "loaded": {
+        "state": "loaded",
+        "verified": true,
+        "material": "PLA",
+        "color": "#112233"
+      },
+      "temperature": {
+        "print_c": 210.0,
+        "procedure_c": 210.0
+      },
+      "target_prime_mm": 80,
+      "presence": true,
+      "mounted": true,
+      "operation": "idle",
+      "correction_required": false,
+      "correction_reason": "",
+      "purge": {
+        "declared_mm": null,
+        "completed_mm": 0.0,
+        "remaining_mm": null,
+        "state": "undeclared",
+        "receipt_write_pending": false,
+        "known_partial_continuation": false
+      },
+      "prepare_completion": "not_recorded"
+    }
+  },
+  "replacement_loaded": {
+    "session_id": "b99dd9ce127f41cb8f73146797f250a8",
+    "legacy_session_id": 100,
+    "loaded": {
+      "h0": {
+        "state": "loaded",
+        "destination": {
+          "head": "h0",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA+",
+          "color": "#445566",
+          "nozzle_temp": 210,
+          "bed_temp": 0,
+          "name": "NewLoadedSpool",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "toolhead",
+        "verified": true
+      },
+      "h1": {
+        "state": "loaded",
+        "destination": {
+          "head": "h1",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 211,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h2": {
+        "state": "loaded",
+        "destination": {
+          "head": "h2",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 212,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h3": {
+        "state": "loaded",
+        "destination": {
+          "head": "h3",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 213,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      }
+    },
+    "active_tool_map": {
+      "0": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "1": {
+        "head": "h1",
+        "unit": null,
+        "slot": null
+      },
+      "2": {
+        "head": "h2",
+        "unit": null,
+        "slot": null
+      },
+      "3": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "4": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      }
+    },
+    "blocked_tools": {},
+    "job": {
+      "source": "override",
+      "file": "/tmp/pytest-of-anselor/pytest-3472/test_public_prompt_preserves_a0/declared-m600.gcode",
+      "config_revision": 10,
+      "pairs": [
+        [
+          3,
+          4
+        ]
+      ],
+      "active": true,
+      "state": "established",
+      "restored_from": "none",
+      "staged": "none",
+      "staged_reason": ""
+    },
+    "filament_repair": [],
+    "manual_flow": {
+      "version": 1,
+      "available": true,
+      "reason": "",
+      "context": "9e20d0d3db120667d7ebb08903e2c44605d9d4f6f9dc4dd5dc6d62f87da4cb7b",
+      "tool": 3,
+      "head": "h0",
+      "source": "h0",
+      "change_id": "79e7fdb4982d467580b96a944951bd40",
+      "identity": {
+        "material": "PLA+",
+        "color": "#445566",
+        "name": "NewLoadedSpool"
+      },
+      "loaded": {
+        "state": "loaded",
+        "verified": true,
+        "material": "PLA+",
+        "color": "#445566"
+      },
+      "temperature": {
+        "print_c": 210.0,
+        "procedure_c": 210.0
+      },
+      "target_prime_mm": 80,
+      "presence": true,
+      "mounted": true,
+      "operation": "idle",
+      "correction_required": false,
+      "correction_reason": "",
+      "purge": {
+        "declared_mm": 20.0,
+        "completed_mm": 20.0,
+        "remaining_mm": 0.0,
+        "state": "complete",
+        "receipt_write_pending": false,
+        "known_partial_continuation": false
+      },
+      "prepare_completion": "not_recorded"
+    }
+  },
+  "resumed": {
+    "session_id": "b99dd9ce127f41cb8f73146797f250a8",
+    "legacy_session_id": 100,
+    "loaded": {
+      "h0": {
+        "state": "loaded",
+        "destination": {
+          "head": "h0",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA+",
+          "color": "#445566",
+          "nozzle_temp": 210,
+          "bed_temp": 0,
+          "name": "NewLoadedSpool",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "toolhead",
+        "verified": true
+      },
+      "h1": {
+        "state": "loaded",
+        "destination": {
+          "head": "h1",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 211,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h2": {
+        "state": "loaded",
+        "destination": {
+          "head": "h2",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 212,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      },
+      "h3": {
+        "state": "loaded",
+        "destination": {
+          "head": "h3",
+          "unit": null,
+          "slot": null
+        },
+        "identity": {
+          "material": "PLA",
+          "color": "#112233",
+          "nozzle_temp": 213,
+          "bed_temp": 0,
+          "name": "",
+          "vendor": "",
+          "line": "",
+          "color_name": "",
+          "spool_id": null,
+          "weight": null,
+          "source": "user"
+        },
+        "evidence": "user_confirmed",
+        "verified": true
+      }
+    },
+    "active_tool_map": {
+      "0": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "1": {
+        "head": "h1",
+        "unit": null,
+        "slot": null
+      },
+      "2": {
+        "head": "h2",
+        "unit": null,
+        "slot": null
+      },
+      "3": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      },
+      "4": {
+        "head": "h0",
+        "unit": null,
+        "slot": null
+      }
+    },
+    "blocked_tools": {},
+    "job": {
+      "source": "override",
+      "file": "/tmp/pytest-of-anselor/pytest-3472/test_public_prompt_preserves_a0/declared-m600.gcode",
+      "config_revision": 10,
+      "pairs": [
+        [
+          3,
+          4
+        ]
+      ],
+      "active": true,
+      "state": "established",
+      "restored_from": "none",
+      "staged": "none",
+      "staged_reason": ""
+    },
+    "filament_repair": [],
+    "manual_flow": {
+      "version": 1,
+      "available": false,
+      "reason": "no captured paused direct-tool context",
+      "context": null,
+      "tool": null,
+      "head": null,
+      "source": null,
+      "change_id": null,
+      "identity": null,
+      "loaded": null,
+      "temperature": {
+        "print_c": null,
+        "procedure_c": null
+      },
+      "target_prime_mm": null,
+      "presence": null,
+      "mounted": null,
+      "operation": "idle",
+      "correction_required": false,
+      "correction_reason": "",
+      "purge": {
+        "declared_mm": null,
+        "completed_mm": 0.0,
+        "remaining_mm": null,
+        "state": "undeclared",
+        "receipt_write_pending": false,
+        "known_partial_continuation": false
+      },
+      "prepare_completion": "not_recorded"
+    }
+  }
+}

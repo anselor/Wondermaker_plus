@@ -7,6 +7,7 @@
 #include "stock_toolhead_view.hpp"
 #include "stock_ace_filaments.hpp"
 #include "stock_profile_import.hpp"
+#include "ui/notice_bar.hpp"
 #include <list>
 #include <cstdint>
 #include <functional>
@@ -21,7 +22,7 @@ namespace wmp_ui { namespace native {
 class StockFilamentNative : public StockGeometryPort {
 public:
  StockFilamentNative(){ace_.focus_head=[this](unsigned head){tool_head_=head;ace_filter_=true;if(select_tool)select_tool(head);};tools_.select_head=[this](unsigned head){
-  if(tool_mode_&&!blocked_&&!import_view_.active()&&visible()&&fresh_&&head<count_&&select_tool){message_.clear();select_tool(head);}
+  if(tool_mode_&&!blocked_&&!import_view_.active()&&visible()&&fresh_&&head<count_&&select_tool){notice_.clear();select_tool(head);}
  };import_view_.dismissed=[this](){ace_.interaction_blocked(false);};}
  bool import_active()const{return import_view_.active();}
  StockProfileImport& import_controls(){return import_view_;}
@@ -29,11 +30,15 @@ public:
  void interaction_blocked(bool value){blocked_=value;}
  void* page()const{return lifecycle_.active()&&valid(page_)?page_:nullptr;}
  StockAceFilaments& ace_controls(){return ace_;}
+ // Opening the Filament page shows every slot; tapping a head filters to it.
+ void clear_ace_filter(){ace_filter_=false;}
  void ace_mode(bool enabled,unsigned head=0){ace_mode_=enabled;tool_head_=head;if(enabled){tool_mode_=false;identity_head_=-1;}}
  StockToolheadView& tool_controls(){return tools_;}
  void tool_mode(bool enabled,unsigned head=0){tool_mode_=enabled;ace_mode_=false;tool_head_=head;if(enabled)identity_head_=-1;}
- void identity_head(int head){message_.clear();identity_head_=head;if(head>=0&&head<4)tool_head_=unsigned(head);}
+ void identity_head(int head){notice_.clear();identity_head_=head;if(head>=0&&head<4)tool_head_=unsigned(head);}
  void tool_data(const Json&data,int step,int target){
+  // A message answers one press; it ends once live state moves on.
+  if(!notice_.empty())notice_.observe(live_signature(data));
   tool_data_=data;tool_step_=step;tool_target_=target;import_view_.update(data);
 #ifndef WMP_NATIVE_TEST
   // Read-only display adapter, verified against stock 1.1.13 update_common_status.
@@ -43,7 +48,7 @@ public:
    const auto id=h.value("id","");if(id.size()!=2||id[0]!='h'||id[1]<'0'||id[1]>'3')continue;
    unsigned i=id[1]-'0';const auto*record=reinterpret_cast<const unsigned char*>(0x384d078)+8*i;
    float diameter=0;std::memcpy(&diameter,record+4,sizeof(diameter));
-   const bool nozzle_owned=data.value("owner","")=="standalone"&&data.value("capabilities",Json::object()).value("save_nozzle",false);
+   const bool nozzle_owned=mode_of(data).standalone()&&data.value("capabilities",Json::object()).value("save_nozzle",false);
    if(!nozzle_owned&&std::isfinite(diameter)&&diameter>0&&diameter<=2){char text[24];std::snprintf(text,sizeof(text),"%.1f mm",double(diameter));h["nozzle"]["diameter"]=text;}
    if(!nozzle_owned&&record[2]<2){
     const auto&name=reinterpret_cast<const std::string*>(0x386db68)[record[2]];
@@ -71,7 +76,36 @@ public:
  // Return false to withhold entry; true allows the stock picker constructor.
  void material_entry(std::function<bool(unsigned)> callback){material_entry_=std::move(callback);}
  void colour_entry(std::function<bool(unsigned)> callback){colour_entry_=std::move(callback);}
- void message(std::string value){message_=std::move(value);}
+ void message(std::string value){ace_.unit_message(value);notice_.show(std::move(value),live_signature(tool_data_));}
+ // What is running right now, from live status, for the Tools banner.
+ static std::string live_activity(const Json&d,unsigned selected){
+  auto head_name=[](const std::string&h){return h.size()==2&&h[0]=='h'&&h[1]>='0'&&h[1]<='3'?head_label(h):std::string("the head");};
+  auto object=[&d](const char*key){const auto it=d.find(key);return it!=d.end()&&it->is_object()?*it:Json::object();};
+  auto running=[](const Json&op){const auto state=op.value("state","");return state=="pending"||state=="running"||state=="waiting";};
+  for(const auto*key:{"filament_service","filament_operation"}){
+   const auto op=object(key);if(!running(op))continue;
+   if(op.value("cancel_requested",false))return "Stopping...";
+   const auto action=op.value("action","");const auto head=head_name(op.value("head",""));
+   return action=="unload"?"Unloading filament from "+head+"...":action=="load"?"Loading filament into "+head+"...":"Changing filament...";
+  }
+  const auto tool=object("toolhead_operation");
+  if(running(tool)){
+   if(tool.value("cancel_requested",false))return "Stopping...";
+   return (tool.value("action","")=="dock"?"Docking ":"Mounting ")+head_name(tool.value("head",""))+"...";
+  }
+  const auto step=object("extruder_service");
+  if(running(step))return step.value("cancel_requested",false)?"Stopping...":"Moving filament...";
+  if(object("tool_ui_busy").value("pending",false))return "Wait for the current operation to finish.";
+  const auto heads=d.find("heads");
+  if(heads!=d.end()&&heads->is_array())for(const auto&h:*heads){
+   if(!h.is_object()||h.value("id","")!="h"+std::to_string(selected))continue;
+   const auto t=h.value("target",Json(0)),a=h.value("actual",Json(0));
+   if(!t.is_number()||!a.is_number())continue;
+   const int target=t.get<int>(),actual=a.get<int>();
+   if(target>0&&actual<target-2)return head_label(unsigned(selected))+" heating to "+std::to_string(target)+" °C.";
+  }
+  return {};
+ }
  void material_labels(const std::array<std::string,4>&values){materials_=values;}
  void colour_sources(const std::array<const char*,4>&values){colours_=values;}
  // Recolour the stock white circle for arbitrary RGB values, preserving its
@@ -113,7 +147,7 @@ public:
   if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(view.content,&on_delete,33,binding)){
    lifecycle_.deleted(generation);bindings_.pop_back();return;
   }
-  page_=page;content_=view.content;actions_=actions;tips_=tips;fresh_=false;slots_=view.slots;count_=view.count;tool_labels_.fill(nullptr);finish_=nullptr;finish_notice_=nullptr;import_button_=nullptr;navigation_binding_=binding;
+  page_=page;content_=view.content;actions_=actions;tips_=tips;fresh_=false;slots_=view.slots;count_=view.count;finish_=nullptr;finish_notice_=nullptr;import_button_=nullptr;navigation_binding_=binding;
   if(tool_head_>=count_)tool_head_=0;
   // Capture the verified first decorative child before vendor layout runs.
   rule_=nullptr;
@@ -157,16 +191,17 @@ public:
      stock_function<void(*)(void*,unsigned)>(chosen?lv_obj_clear_flag:lv_obj_add_flag)(s.card,1);
      if(chosen){
       place(s.card,{12,80,180,height-182});
-      place(s.colour,{4,0,83,83});place(s.material,{92,36,80,38});place(s.material_label,{0,5,80,28});
+      place(s.colour,{4,0,83,83});
+      place(s.material,{8,height-231,164,22});
+      place(s.material_label,{0,0,164,22});
       stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(s.material_label,reinterpret_cast<void*>(MyriadPro_Regular_16),0);
       stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(s.number,1);
-      for(auto*child:{s.colour,s.material})stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(child,1);
-      if(valid(tool_labels_[i]))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(tool_labels_[i],1);
+      stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(s.colour,1);
       const auto identity=StockToolheadView::identity_for(tool_data_,i);
       bool loaded=false;for(const auto&head:tool_data_.value("heads",Json::array()))if(head.value("id","")=="h"+std::to_string(i))loaded=head.value("loaded",Json::object()).value("state","")=="loaded";
-      const auto material=identity.value("material","");
-      stock_function<void(*)(void*,const char*)>(lv_label_set_text)(s.material_label,(loaded&&material.empty()?std::string("Unknown"):material).c_str());
-      stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(s.material,1);
+      const auto material=identity.value("material","Unknown");
+      stock_function<void(*)(void*,const char*)>(lv_label_set_text)(s.material_label,material.c_str());
+      stock_function<void(*)(void*,unsigned)>(loaded?lv_obj_clear_flag:lv_obj_add_flag)(s.material,1);
       std::uint32_t tint=0;const bool known=stock_rgb(identity_display_text(identity,"color",""),tint);
       stock_function<void(*)(void*,unsigned)>(known?lv_obj_clear_flag:lv_obj_add_flag)(s.colour,1);
 #if defined(__aarch64__) || defined(WMP_NATIVE_TEST)
@@ -184,11 +219,12 @@ public:
     for(auto style:{std::uintptr_t(0x463c908),std::uintptr_t(0x463c918)})
      stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_remove_style)(s.card,reinterpret_cast<void*>(style),0);
     stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(s.card,reinterpret_cast<void*>(ace_filter_&&i==tool_head_?0x463c918:0x463c908),0);
-    for(auto*child:{s.number,s.colour,s.material})if(valid(child))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(child,1);
-    if(!tool_labels_[i]){tool_labels_[i]=stock_function<void*(*)(void*)>(lv_label_create)(s.card);
-     stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(tool_labels_[i],reinterpret_cast<void*>(MyriadPro_Bold_20),0);}
-    const auto title="Head "+std::to_string(i+1);
-    stock_function<void(*)(void*,const char*)>(lv_label_set_text)(tool_labels_[i],title.c_str());place(tool_labels_[i],{8,8,(width-24)/4-24,26});center_button_caption(s.card,tool_labels_[i],title);
+    for(auto*child:{s.colour,s.material})
+     if(valid(child))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(child,1);
+    // The stock head number image is the caption for the compact tab.
+    const int tab_width=(width-24)/4-8;
+    place(s.number,{(tab_width-35)/2,2,35,35});
+    stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(s.number,1);
    }
    if(ace_mode_){
     if(valid(tips_))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(tips_,1);
@@ -205,9 +241,22 @@ public:
    if(valid(tips_)){
     stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(tips_,1);
     const auto mounting=StockToolheadView::mounting_for(tool_data_,tool_head_);
-    const auto title=message_.empty()?"Toolhead management - "+mounting:mounting+" - "+message_;
+    std::string notice;
+    if(notice_.empty()){
+     notice=live_activity(tool_data_,tool_head_);
+     if(notice.empty()&&tool_data_.value("capabilities",Json::object()).value("step",false))
+      for(const auto&head:tool_data_.value("heads",Json::array())){
+       if(head.value("id","")!="h"+std::to_string(tool_head_)||head.value("can_extrude",false))continue;
+       const auto temperature=head.value("min_extrude_temp",Json());
+       notice=temperature.is_number()?
+        "Heat the nozzle to "+std::to_string(int(std::ceil(temperature.get<double>())))+" °C to extrude or retract.":
+        "Heat the nozzle to extrude or retract.";
+       break;
+      }
+    }
+    const auto title=notice.empty()?"Toolhead management - "+mounting:notice;
     place(tips_,{12,0,width-24,28});
-    stock_function<void(*)(void*,const char*)>(lv_label_set_text)(tips_,fresh_?title.c_str():"Printer status unavailable");
+    if(fresh_)notice_.render(tips_,title);else lv::text(tips_,"Printer status unavailable");
    }
    tools_.update(tool_data_,tool_head_,tool_step_,tool_target_,width,height);return;
   }
@@ -228,7 +277,10 @@ public:
    // Hide the actual stock action container; no invisible covering widget.
    // The scoped callback guard below is a second barrier against queued clicks.
    if(valid(actions_)&&parent(actions_)==content_)stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(actions_,1);
-   if(valid(tips_)&&parent(tips_)==content_)stock_function<void(*)(void*,const char*)>(lv_label_set_text)(tips_,fresh_?(message_.empty()?(identity_head_>=0?("Head "+std::to_string(identity_head_+1)+" - filament settings").c_str():"Filament settings"):message_.c_str()):"Printer status unavailable");
+   if(valid(tips_)&&parent(tips_)==content_){
+    if(fresh_)notice_.render(tips_,identity_head_>=0?head_label(unsigned(identity_head_))+" - filament settings":"Filament settings");
+    else lv::text(tips_,"Printer status unavailable");
+   }
    if(fresh_)for(unsigned i=0;i<count_;++i){const auto&s=slots_[i];
     if(!materials_[i].empty()&&valid(s.material_label)&&parent(s.material_label)==s.material)
      stock_function<void(*)(void*,const char*)>(lv_label_set_text)(s.material_label,materials_[i].c_str());
@@ -278,11 +330,21 @@ public:
  }
 private:
  void*rule_=nullptr;bool blocked_=false;int identity_head_=-1;
- StockAceFilaments ace_;bool ace_mode_=false;bool ace_filter_=true;StockToolheadView tools_;bool tool_mode_=false;unsigned tool_head_=0;int tool_step_=10,tool_target_=220;Json tool_data_;
- std::array<void*,4>tool_labels_{{nullptr,nullptr,nullptr,nullptr}};
+ StockAceFilaments ace_;bool ace_mode_=false;bool ace_filter_=false;StockToolheadView tools_;bool tool_mode_=false;unsigned tool_head_=0;int tool_step_=10,tool_target_=220;Json tool_data_;
  StockBrandControls brand_controls_;std::array<std::string,4> brands_;std::vector<std::string>brand_catalogue_;
  struct Binding{StockFilamentNative*owner;std::uint64_t generation;};
- std::function<bool(unsigned)> material_entry_,colour_entry_;std::string message_;
+ std::function<bool(unsigned)> material_entry_,colour_entry_;NoticeBar notice_;
+ static std::string live_signature(const Json&d){
+  Json signature=Json::array();
+  if(!d.is_object())return {};
+  for(const auto*key:{"filament_service","filament_operation","toolhead_operation","extruder_service"}){
+   const auto it=d.find(key);if(it==d.end()||!it->is_object()){signature.push_back(nullptr);continue;}
+   signature.push_back({it->value("id",Json()),it->value("state",Json()),it->value("cancel_requested",Json())});
+  }
+  const auto heads=d.find("heads");
+  if(heads!=d.end()&&heads->is_array())for(const auto&h:*heads)if(h.is_object())signature.push_back({h.value("id",Json()),h.value("target",Json())});
+  return signature.dump();
+ }
  std::array<std::string,4> materials_;std::array<StockSlotWidgets,4> slots_;unsigned count_=0;
  std::array<const char*,4> colours_{{nullptr,nullptr,nullptr,nullptr}};
  std::array<std::uint32_t,4> tints_{{0,0,0,0}};
@@ -305,12 +367,12 @@ private:
    place(finish_,{12,height-44,176,38});
    stock_function<void(*)(void*,unsigned)>(fresh_&&!blocked_?lv_obj_clear_state:lv_obj_add_state)(finish_,128);
   }
-  if(onboarding_&&!message_.empty()&&!finish_notice_)finish_notice_=stock_function<void*(*)(void*)>(lv_label_create)(content_);
+  if(onboarding_&&!notice_.empty()&&!finish_notice_)finish_notice_=stock_function<void*(*)(void*)>(lv_label_create)(content_);
   if(valid(finish_notice_)){
    place(finish_notice_,{198,height-44,270,38});
    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(finish_notice_,reinterpret_cast<void*>(lv_font_montserrat_14),0);
-   stock_function<void(*)(void*,const char*)>(lv_label_set_text)(finish_notice_,message_.c_str());
-   stock_function<void(*)(void*,unsigned)>(onboarding_&&!message_.empty()?lv_obj_clear_flag:lv_obj_add_flag)(finish_notice_,1);
+   stock_function<void(*)(void*,const char*)>(lv_label_set_text)(finish_notice_,notice_.text().c_str());
+   stock_function<void(*)(void*,unsigned)>(onboarding_&&!notice_.empty()?lv_obj_clear_flag:lv_obj_add_flag)(finish_notice_,1);
   }
 
  }

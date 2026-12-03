@@ -119,35 +119,6 @@ def test_stopped_backend_repair_verifies_moonraker_returned():
     service.verify(service.inspect())
 
 
-def test_http_cli_uses_independent_target_and_refuses_directory_receipt(tmp_path):
-    from moonraker_directory_install import main
-    home = tmp_path / 'printer'
-    components = home / 'moonraker/moonraker/components'
-    components.mkdir(parents=True)
-    fixtures = Path(__file__).parent / 'fixtures'
-    app = components / 'application.py'
-    app.write_bytes((fixtures / 'moonraker_http_error_compat.py').read_bytes())
-    manager = components / 'file_manager/file_manager.py'
-    manager.parent.mkdir()
-    manager.write_bytes((fixtures / 'moonraker_directory_compat.py').read_bytes())
-    python = home / 'moonraker-env/bin/python'
-    python.parent.mkdir(parents=True)
-    python.symlink_to(sys.executable)
-    directory_state, http_state = tmp_path / 'directory', tmp_path / 'http'
-    main(['prepare', '--home', str(home), '--state', str(directory_state)])
-    main(['prepare', '--patch', 'http-error', '--home', str(home), '--state', str(http_state)])
-    import json
-    assert json.loads((http_state / 'receipt.json').read_text())['target'] == str(app)
-    assert json.loads((directory_state / 'receipt.json').read_text())['target'] == str(manager)
-    # A caller cannot accidentally use the existing directory undo plan for HTTP.
-    with pytest.raises(SystemExit) as error:
-        main(['prepare', '--patch', 'http-error', '--home', str(home), '--state', str(directory_state)])
-    assert error.value.code == 1
-    assert app.read_bytes() == (fixtures / 'moonraker_http_error_compat.py').read_bytes()
-    assert manager.read_bytes() == (fixtures / 'moonraker_directory_compat.py').read_bytes()
-
-
-
 def test_legacy_restart_receipt_does_not_require_old_filament_metadata():
     service = MoonrakerService(request=request)
     baseline = service.inspect()

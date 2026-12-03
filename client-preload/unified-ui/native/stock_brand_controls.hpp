@@ -29,7 +29,7 @@ public:
    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(row->object,reinterpret_cast<void*>(0x463c8e8),0);
    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(row->object,reinterpret_cast<void*>(0x463c8f8),0x20);
    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(row->object,reinterpret_cast<void*>(lv_font_montserrat_14),0);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(row->object,0xffeeeeeeU,0);
+   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(row->object,lv::theme::text,0);
    if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(row->object,&event,0,row)){
     stock_function<void(*)(void*)>(lv_obj_del)(row->object);current_[head]=nullptr;rows_.pop_back();return;
    }
@@ -75,9 +75,9 @@ private:
     if(list){
      stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(list,reinterpret_cast<void*>(MyriadPro_Regular_16),0);
      stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(list,reinterpret_cast<void*>(0x463c908),0);
-     stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(list,0xff3c3e42U,0);
+     stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(list,lv::theme::panel,0);
      stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(list,255,0);
-     stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(list,0xffeeeeeeU,0);
+     stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(list,lv::theme::text,0);
     }
    }else if(code==28&&row->armed){ // VALUE_CHANGED, verified in stock dropdown.
     row->armed=false;unsigned index=stock_function<unsigned(*)(void*)>(lv_dropdown_get_selected)(row->object);

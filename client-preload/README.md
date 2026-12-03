@@ -37,9 +37,13 @@ uv run --with paramiko python tools/deploy.py status preload
 uv run --with paramiko python tools/deploy.py uninstall preload
 ```
 
-Installation requires SSH and sudo. It uploads C sources to `~/wmp/src/`, compiles
-libraries in `~/wmp/lib/`, and sets `LD_PRELOAD` in
-`/etc/systemd/system/makerbase-client.service.d/wmp-preload.conf`.
+Installation requires SSH and sudo. It compiles the C sources on the printer,
+installs the libraries in `~/wmp/lib/`, and adds
+`/etc/systemd/system/makerbase-client.service.d/wmp-preload.conf`. That drop-in
+runs `~/wmp/client_gate.py` before each screen start. The gate writes
+`LD_PRELOAD` and the `WMP_*` variables to `/run/wmp-client.env` only when
+`~/TM_T1/bin/client` still has the SHA-256 recorded at install
+(`~/wmp/client-gate.json`); otherwise it writes an empty file.
 Libraries and the service override are replaced atomically. When config or
 material is selected too, those uploads finish before the screen restarts.
 Installation refuses running or paused prints, including a print started while
@@ -52,8 +56,11 @@ backend to finish starting without issuing another reset; error/shutdown states
 still allow configuration repair. The guard is checked again before the final
 Klipper restart. `--no-restart` defers that final restart, not screen activation.
 
-After a vendor update, an unsupported screen client will remain stopped until
-matching patches are installed or the `preload` component is removed.
+After a vendor firmware update that changes the screen client, the gate leaves
+the environment empty and the stock screen starts without any WM+ library. The
+journal (`journalctl -u makerbase-client`) has one line saying WM+ needs
+updating for this firmware. Install a WM+ release for that firmware, or remove
+the `preload` component.
 
 Status shows the installed service override, library files, running client, loaded
 libraries, and the latest patch log entries for that client process. Read those
@@ -153,6 +160,12 @@ marker before motion and checks the cached selected record again when Continue i
 pressed. A missing, stale, or malformed marker blocks recovery and reports why.
 The fingerprint detects changed files; it is not protection against deliberate
 tampering.
+
+When the WM+ screen is installed and ready, Continue goes to it and stock
+preparation never runs. Without it (not installed, not yet ready, or a client WM+
+does not drive) the stock screen continues from a verified checkpoint. Markers
+written by earlier builds as `WMP-GCODE-XYZ-MATERIAL-2` still verify; the job
+fingerprint they carry is ignored.
 
 Checkpoint data is synced before the marker is published. Power loss between those
 steps can leave an unverified checkpoint, which is rejected. The patch does not

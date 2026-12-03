@@ -392,7 +392,6 @@ def test_reinstall_after_firmware_update_keeps_valid_stock_copies(printer):
 # ---------------------------------------------------------------- component
 
 from components import shaper as component  # noqa: E402
-import install_journal  # noqa: E402
 
 
 class Ctx:
@@ -479,22 +478,9 @@ def test_component_rollback_rejects_invalid_receipts(ctx, receipt):
         component.rollback(ctx, receipt)
 
 
-def test_component_is_registered_last_and_journal_accepts_its_receipt(tmp_path):
+def test_component_is_registered_last():
     from components import ORDER, REGISTRY
     assert ORDER[-1] == 'shaper' and REGISTRY['shaper'] is component
-    assert 'shaper' in install_journal.COMPONENTS
-    journal = install_journal.Journal(tmp_path / 'journal.json')
-    journal.acquire()
-    try:
-        journal.create('printer', 'user', ['shaper'])
-        journal.begin('shaper')
-        receipt = {'kind': 'shaper-backport', 'version': 1, 'before': 'stock'}
-        journal.prepare_component('shaper', receipt)
-        assert journal.recovery_receipts() == [('shaper', receipt)]
-        with pytest.raises(ValueError):
-            journal.prepare_component('shaper', dict(receipt, before='x'))
-    finally:
-        journal.release()
 
 
 @pytest.mark.parametrize('state', ['error', 'shutdown'])
@@ -553,3 +539,99 @@ def test_self_consistent_nonfactory_backup_cannot_be_restored(printer):
     with pytest.raises(tool.BackportError,match='missing or altered'):
         tool.cmd_uninstall(printer,ARGS)
     assert klippy_files(printer)==before
+
+
+# ------------------------------------------- missing stock copies on the printer
+
+CRLF = ('chelper/kin_shaper.c', 'extras/shaper_defs.py')
+
+
+@pytest.fixture
+def bundled(printer, monkeypatch, tmp_path):
+    """Bundled stock copies and vendor-base hashes matching the fake printer."""
+    for rel in tool.FILES:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(stock_bytes(rel, rel in CRLF))
+    monkeypatch.setattr(tool, 'BUNDLED_STOCK', str(tmp_path))
+    monkeypatch.setattr(tool, 'STOCK_RAW_SHA256', {
+        rel: hashlib.sha256(stock_bytes(rel, rel in CRLF)).hexdigest() for rel in tool.FILES})
+    monkeypatch.setattr(tool, 'VENDOR_BASE_SHA256', {
+        rel: hashlib.sha256(printer.files[printer.klippy(rel)]).hexdigest()
+        for rel in ('toolhead.py', 'chelper/__init__.py')})
+    return tmp_path
+
+
+def lose_stock_copies(printer):
+    for path in [p for p in printer.files if p.startswith(printer.state())]:
+        del printer.files[path]
+
+
+def test_uninstall_without_stock_copies_uses_bundled_stock(printer, bundled):
+    before = klippy_files(printer)
+    tool.cmd_install(printer, ARGS)
+    lose_stock_copies(printer)
+    assert tool.cmd_uninstall(printer, ARGS) == 0
+    assert klippy_files(printer) == before
+
+
+def test_component_uninstall_without_stock_copies(ctx, printer, bundled):
+    before = klippy_files(printer)
+    component.install(ctx)
+    lose_stock_copies(printer)
+    component.preflight_uninstall(ctx)
+    component.uninstall(ctx)
+    assert klippy_files(printer) == before
+
+
+def test_missing_stock_copies_and_other_firmware_refuses_naming_files(ctx, printer, bundled):
+    component.install(ctx)
+    lose_stock_copies(printer)
+    printer.files[printer.klippy('toolhead.py')] += b'# other firmware\n'
+    installed = klippy_files(printer)
+    with pytest.raises(Ctx.DeployError) as error:
+        component.preflight_uninstall(ctx)
+    message = str(error.value)
+    assert 'toolhead.py' in message and 'extras/shaper_defs.py' in message
+    with pytest.raises(Ctx.DeployError):
+        component.uninstall(ctx)
+    assert klippy_files(printer) == installed
+
+
+def test_missing_stock_copies_and_changed_backport_refuses(printer, bundled):
+    tool.cmd_install(printer, ARGS)
+    lose_stock_copies(printer)
+    printer.files[printer.klippy('extras/input_shaper.py')] += b'# edited\n'
+    with pytest.raises(tool.BackportError, match='extras/input_shaper.py'):
+        tool.cmd_uninstall(printer, ARGS)
+
+
+def test_bundled_stock_matches_the_recorded_hashes():
+    for rel in tool.FILES:
+        data = (Path(tool.BUNDLED_STOCK) / rel).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == tool.STOCK_RAW_SHA256[rel], rel
+        assert hashlib.sha256(tool.normalize(data)).hexdigest() == tool.STOCK_SHA256[rel], rel
+
+
+def test_vendor_base_hashes_match_the_1_1_13_payload():
+    payload = REPO / 'analysis/fw_1.1.13_payload/root/home/t13dp/klipper/klippy'
+    if not payload.is_dir():
+        pytest.skip('vendor 1.1.13 payload not extracted')
+    for rel, digest in tool.VENDOR_BASE_SHA256.items():
+        assert hashlib.sha256(tool.normalize((payload / rel).read_bytes())).hexdigest() == digest
+    for rel in tool.FILES:
+        assert (payload / rel).read_bytes() == (Path(tool.BUNDLED_STOCK) / rel).read_bytes()
+
+
+@pytest.mark.parametrize('installed', [False, True])
+def test_cleanup_after_a_failed_run_removes_a_stock_only_state_directory(ctx, printer, monkeypatch, installed):
+    """Preflight stages stock copies; if the files are still stock afterwards
+    (another component failed first), the whole ~/wmp-shaper-backport goes."""
+    import printer_cleanup
+    calls = []
+    monkeypatch.setattr(printer_cleanup, 'run', lambda c, name, action: calls.append((name, action)) or [])
+    component.preflight(ctx)
+    if installed:
+        component.install(ctx)
+    component.cleanup(ctx, 'install')
+    assert calls == [('shaper', 'install' if installed else 'uninstall')]

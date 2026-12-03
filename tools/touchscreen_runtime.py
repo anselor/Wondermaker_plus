@@ -4,7 +4,6 @@ import copy
 import hashlib
 import os
 from pathlib import Path
-import re
 import subprocess
 import time
 from urllib.parse import urlencode
@@ -207,25 +206,7 @@ def pending(directory, ports=None):
             reconcile_pending(path, ports)
 
 
-def legacy_stamp_refresh(expected, observed):
-    """Recognize only a timestamp rewrite by the old touchscreen installer."""
-    if expected is None or observed is None:
-        return False
-    if {k: v for k, v in expected.items() if k != 'data'} != {
-            k: v for k, v in observed.items() if k != 'data'}:
-        return False
-
-    def firmware(snapshot):
-        match = re.fullmatch(rb'([^\r\n]*)\ninstalled [0-9]{4}-[0-9]{2}-[0-9]{2}T'
-                             rb'[0-9]{2}:[0-9]{2}:[0-9]{2}Z\n',
-                             bytes.fromhex(snapshot['data']))
-        return match.group(1) if match else None
-
-    version = firmware(expected)
-    return version is not None and version == firmware(observed)
-
-
-def factory_candidate(previous, receipt, generation, migration=False, legacy_stamp=None):
+def factory_candidate(previous, receipt, generation):
     """Carry original snapshots forward; replace only the installed generation."""
     candidate = copy.deepcopy(receipt)
     candidate['state'] = 'applied'
@@ -240,16 +221,13 @@ def factory_candidate(previous, receipt, generation, migration=False, legacy_sta
     for name, old in rows.items():
         expected = old['before'] if previous['state']=='restored' else old['after']
         current=transaction.snapshot(name) if name not in incoming else None
-        if name not in incoming and current != expected and not (migration and current==old['before']):
+        if name not in incoming and current != expected:
             raise ValueError('Retired touchscreen resource changed: ' + name)
     for row in receipt['files']:
         if row['path'] in rows:
             old = rows[row['path']]
             expected = old['before'] if previous['state']=='restored' else old['after']
-            if row['before'] != expected and not (
-                    migration and row['path'] == legacy_stamp
-                    and row['resolved'] == old['resolved']
-                    and legacy_stamp_refresh(expected, row['before'])):
+            if row['before'] != expected:
                 raise ValueError('Touchscreen resource changed between updates: ' + row['path'])
             rows[row['path']]['after'] = copy.deepcopy(row['after'])
         else:
@@ -318,111 +296,6 @@ def settle_factory(directory, ports):
     pending_path.unlink()
 
 
-def adopt_legacy_factory(directory, ports, root=Path('/'), dry_run=False):
-    """Migrate receipted updates, or the reviewed legacy reserved namespace.
-
-    An nginx original is used only if reinserting our exact line explains the
-    current file. API errors and unknown layouts are fatal, never successful
-    best-effort removal. Legacy camera selection is retained as a user setting.
-    """
-    baseline_path=directory/'factory-baseline'
-    if baseline_path.exists():
-        return _factory_read(baseline_path)
-    prefix=root/'opt/wondermaker_plus'
-    site=root/'etc/nginx/sites-available/fluidd'
-    legacy_stamp=str(prefix/'installed-against.txt')
-    line=b'    include /opt/wondermaker_plus/nginx-screen.conf; # wondermaker_plus'
-    def original_site(snapshot):
-        data=bytes.fromhex(snapshot['data'])
-        if b'# wondermaker_plus' not in data:
-            return snapshot
-        backup=transaction.snapshot(prefix/'backup/fluidd.orig')
-        if backup is None or b'# wondermaker_plus' in bytes.fromhex(backup['data']):
-            raise ValueError('Missing verified original nginx configuration')
-        original=bytes.fromhex(backup['data'])
-        if data.replace(line+b'\n',b'')!=original:
-            raise ValueError('Legacy nginx backup does not explain current configuration')
-        return dict(snapshot,data=original.hex())
-    histories=[]
-    for path in sorted(directory.glob('*.json'),key=lambda p:(p.stat().st_mtime_ns,p.name)):
-        receipt=_factory_read(path)
-        if receipt.get('state')=='applied':
-            histories.append((path,receipt))
-    baseline=None
-    for path,receipt in histories:
-        if baseline is None:
-            if receipt.get('factory_before') is not None:
-                baseline=factory_candidate(receipt['factory_before'],receipt,path.name,migration=True,
-                                           legacy_stamp=legacy_stamp)
-                continue
-            baseline=copy.deepcopy(receipt)
-            baseline['state']='applied';baseline['generation']=path.name
-            baseline.pop('factory_before',None)
-            if 'factory_before' in receipt:
-                continue
-            # Legacy payload/service names are WM+-reserved, not factory files.
-            for row in baseline['files']:
-                target=Path(row['path'])
-                if prefix==target or prefix in target.parents:
-                    row['before']=None
-                elif target==site:
-                    row['before']=original_site(row['before'])
-                elif target.parent==root/'etc/systemd/system' and target.name in (transaction.SCREEN,transaction.FIXER):
-                    if row['before'] and b'/opt/wondermaker_plus/' not in bytes.fromhex(row['before']['data']):
-                        raise ValueError('Unknown legacy touchscreen service original')
-                    row['before']=None
-            baseline['services']={unit:{'active':False,'enabled':False} for unit in (transaction.SCREEN,transaction.FIXER)}
-        else:
-            baseline=factory_candidate(baseline,receipt,path.name,migration=True,legacy_stamp=legacy_stamp)
-    if baseline is None:
-        files=[]
-        if prefix.is_symlink():
-            raise ValueError('Linked legacy touchscreen prefix')
-        for path in sorted(prefix.rglob('*')):
-            if path.is_symlink():
-                raise ValueError('Linked legacy touchscreen payload')
-            if path.is_file():
-                files.append(dict(path=str(path),resolved=str(path.resolve()),before=None,after=transaction.snapshot(path)))
-        for unit in (transaction.SCREEN,transaction.FIXER):
-            path=root/'etc/systemd/system'/unit
-            after=transaction.snapshot(path)
-            if after:
-                if b'/opt/wondermaker_plus/' not in bytes.fromhex(after['data']):
-                    raise ValueError('Unknown legacy touchscreen service')
-                files.append(dict(path=str(path),resolved=str(path.resolve()),before=None,after=after))
-        snapshot=transaction.snapshot(site)
-        if snapshot and b'# wondermaker_plus' in bytes.fromhex(snapshot['data']):
-            files.append(dict(path=str(site),resolved=str(site.resolve()),before=original_site(snapshot),after=snapshot))
-        baseline={'version':1,'state':'applied','generation':'legacy-adoption','files':files,
-                  'services':{unit:{'active':False,'enabled':False} for unit in (transaction.SCREEN,transaction.FIXER)}}
-        before=settings._camera(ports.request)
-        baseline['camera']={'version':1,'state':'applied','before':before,'after':copy.deepcopy(before),
-                            'selected_before':None,'selected_after':None,'selection_managed':False,
-                            'fixer_policy':'enable' if ports.services('state',transaction.FIXER)['enabled'] else 'disable'}
-    # A legacy script can refresh this marker without writing a transaction.
-    for row in baseline['files']:
-        if row['path'] == legacy_stamp:
-            current = transaction.snapshot(legacy_stamp)
-            if legacy_stamp_refresh(row['after'], current):
-                row['after'] = current
-            break
-    camera=baseline['camera']
-    before=camera['before']
-    if before and before.get('stream_url')=='/wmp-screen/':
-        camera['before']=None
-    # Legacy installation did not record the user's original timelapse choice.
-    # Do not fabricate one or overwrite their present selection during migration.
-    if histories and 'factory_before' not in histories[0][1]:
-        camera['selection_managed']=False
-    if not baseline['files'] and camera['after'] is None:
-        baseline['state']='restored'
-    validate_factory_removal(baseline,ports)
-    if dry_run:
-        return baseline
-    transaction.atomic(baseline_path,json.dumps(baseline,sort_keys=True).encode())
-    return baseline
-
-
 def validate_factory_removal(receipt,ports):
     """Read-only conflict checks shared by preflight and explicit uninstall."""
     if receipt.get('state') not in ('applied','restoring','restored'):
@@ -434,10 +307,9 @@ def validate_factory_removal(receipt,ports):
         if any(view.current(row)!=row['before'] for row in receipt['files']):
             raise ValueError('Touchscreen files changed after completed removal')
     camera=receipt['camera'];current=settings._camera(ports.request)
-    if current!=camera['before'] and not settings._owned(current,camera):
+    # A moonraker.conf webcam is left as found by the restoration itself.
+    if current!=camera['before'] and not settings._owned(current,camera) and not settings.config_owned(current,camera):
         raise ValueError('Concurrent webcam edit; factory restoration refused')
-    if current!=camera['before'] and current is not None and current.get('source')!='database':
-        raise ValueError('Configuration-owned webcam requires explicit config migration')
     if camera.get('selection_managed',True):
         selected=settings._selected(ports.request)
         if selected not in (camera['selected_before'],camera['selected_after']):
@@ -454,14 +326,16 @@ def execute(action, source, journal):
     if action=='check-uninstall':
         if directory.is_symlink():
             raise ValueError('Linked touchscreen transaction directory')
-        if (directory/'factory-pending').exists():
-            raise ValueError('Pending touchscreen inventory update requires recovery')
-        pending(directory)
+        # An interrupted update (factory-pending or unresolved journals) is
+        # settled under the lock by the uninstall itself before it restores.
+        if (directory/'factory-pending').exists() or any(
+                _factory_read(path) is None or _factory_read(path).get('state') not in ('applied', 'restored')
+                for path in directory.glob('*.json')):
+            return {'state':'checked','journal':str(journal)}
         ports=Ports()
         receipt=_factory_read(directory/'factory-baseline')
-        if receipt is None:
-            receipt=adopt_legacy_factory(directory,ports,dry_run=True)
-        validate_factory_removal(receipt,ports)
+        if receipt is not None:  # No baseline: the touchscreen was never installed.
+            validate_factory_removal(receipt,ports)
         return {'state':'checked','journal':str(journal)}
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -476,8 +350,6 @@ def execute(action, source, journal):
         tx = transaction.Transaction(journal, ports.services, ports.request)
         if action == 'install':
             pending(directory, ports)
-            if not (directory/'factory-baseline').exists() and Path('/opt/wondermaker_plus').exists():
-                adopt_legacy_factory(directory,ports)
             if not ports.state('nginx')['active']:
                 raise ValueError('Nginx must be running before touchscreen installation')
             tx.prepare(file_plan(source))
@@ -505,8 +377,9 @@ def execute(action, source, journal):
         elif action == 'uninstall':
             baseline_path = directory/'factory-baseline'
             if not baseline_path.exists():
+                # Never installed (every R4 or later install keeps a baseline).
                 pending(directory,ports)
-                adopt_legacy_factory(directory,ports)
+                return {'state': 'restored', 'journal': str(journal)}
             tx = transaction.Transaction(baseline_path, ports.services, ports.request)
             tx.load()
             validate_factory_removal(tx.receipt,ports)

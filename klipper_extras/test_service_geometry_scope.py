@@ -96,23 +96,6 @@ def test_paused_plan_passes_origin_offset_into_geometry_validation(service_mater
         obj._filament_plan(2, 'load', 1)
 
 
-def test_consumed_geometry_in_place_change_during_home_cannot_rewrite_snapshot(service_material):
-    obj, objects, state = service_material
-    state['toolhead']['homed_axes'] = ''
-    context = obj._service_context(2, 1, allow_homing=True)
-    scripts = []
-    def run(script):
-        scripts.append(script)
-        if script.startswith('G28'):
-            state['toolhead']['homed_axes'] = 'xy'
-            state['save_variables']['variables']['t2_offset'][0] = 1.
-    objects['gcode'] = SimpleNamespace(run_script_from_command=run)
-    with pytest.raises(ValueError, match='calibration changed during homing'):
-        obj._prepare_service(2, context)
-    assert context['offsets'][2] == [0, 0, 0]
-    assert scripts == ['G28 X Y\nM400']
-
-
 def test_service_context_is_shared_only_inside_one_status_publication(service_material, monkeypatch):
     obj, objects, state = service_material
     original = objects['save_variables'].get_status
@@ -133,3 +116,25 @@ def test_service_context_is_shared_only_inside_one_status_publication(service_ma
     state['save_variables']['variables']['t2_offset'][0] = 0.123
     assert obj._service_context(2, 1)['offsets'][2][0] == 0.123
     assert len(reads) == 2  # Command admission never reuses a display observation.
+
+
+def test_service_travels_to_saved_purge_position(service_material):
+    obj, objects, state = service_material
+    state['save_variables']['variables']['purge_position'] = [5.5, 60.0]
+    scripts = []
+    objects['gcode'] = SimpleNamespace(run_script_from_command=scripts.append)
+    context = obj._service_context(2, 1)
+    # A later SAVE_VARIABLE does not move a service that was already planned.
+    state['save_variables']['variables']['purge_position'] = [-13.0, 80.0]
+    obj._prepare_service(2, context)
+    assert '_WMP_XY_TRAVEL X=5.5 HOT=1\n_WMP_XY_TRAVEL Y=60 HOT=1\nM400' in scripts
+    assert not any('X=-13' in script for script in scripts)
+
+
+@pytest.mark.parametrize('value,message', [([999.0, 80.0], 'outside travel limits'),
+                                           ([-13.0], 'purge_position')])
+def test_service_refuses_unreachable_or_malformed_purge_position(service_material, value, message):
+    obj, _, state = service_material
+    state['save_variables']['variables']['purge_position'] = value
+    with pytest.raises(ValueError, match=message):
+        obj._service_context(2, 1)

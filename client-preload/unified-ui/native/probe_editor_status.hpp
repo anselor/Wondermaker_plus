@@ -117,7 +117,7 @@ inline Json probe_editor_status(const Json&raw,const std::string&session,bool st
    out["stop_requested"]=raw["stop_requested"];
   }
   if(raw.contains("token")){
-   if(!raw["token"].is_string()||!hex(raw["token"].get<std::string>()))return unavailable("Invalid probe editor token.");
+   if(!raw["token"].is_string()||!hex(raw["token"].get<std::string>()))return unavailable("The probe result is not ready. Try again in a moment.");
    out["token"]=raw["token"];
   }
   if(raw.contains("receipt_state")){

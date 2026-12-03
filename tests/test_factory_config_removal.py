@@ -192,3 +192,81 @@ def test_unpublished_inline_behavior_is_not_blessed_by_candidate_sources(printer
     assert plan['retained_dependencies']
     change = next(c for c in plan['changes'] if c['file'] == 'macros.cfg')
     assert b'unpublished behavior' in change['after']
+
+
+def _inline_wmp_start_print(stock_text):
+    """A development build's inline START_PRINT edit: only guarded WM+ calls added."""
+    lines = stock_text.split('\n')
+    start = next(i for i, line in enumerate(lines) if line.startswith('[gcode_macro START_PRINT]'))
+    body = next(i for i in range(start, len(lines)) if lines[i].startswith('gcode:'))
+    lines[body + 1:body + 1] = [
+        '    {% set report_preparation = printer.wm_material is defined and printer.AFC is not defined %}',
+        '    {% if report_preparation %}', '        _WMP_PRINT_PREPARE_BEGIN CHAMBER=0', '    {% endif %}']
+    bed = next(i for i in range(body, len(lines)) if lines[i].strip().startswith('M190 S{BED}'))
+    lines[bed:bed + 1] = ['    {% if report_preparation %}', '        _WMP_WAIT_START_BED TARGET={BED}',
+                          '    {% else %}', '        M190 S{BED}', '    {% endif %}']
+    return '\n'.join(lines)
+
+
+def test_inline_wmp_only_edit_of_a_vendor_macro_returns_to_stock(printer):
+    stock = (ROOT/'config/stock/macros.cfg').read_text(encoding='utf-8')
+    (printer/'macros.cfg').write_text(_inline_wmp_start_print(stock), encoding='utf-8')
+    apply_plan(printer, reconcile.plan(ROOT, printer))
+    planned = reconcile.removal_plan(ROOT, printer)
+    assert planned['retained_dependencies'] == []
+    reconcile.publish(printer, planned)
+    active = bundle.read_active_config(printer/'printer.cfg')
+    reference = bundle.read_active_config(ROOT/'config/stock/printer.cfg')
+    assert active.get('gcode_macro START_PRINT', 'gcode') == reference.get('gcode_macro START_PRINT', 'gcode')
+
+
+def test_inline_edit_with_an_operator_command_is_retained(printer):
+    stock = (ROOT/'config/stock/macros.cfg').read_text(encoding='utf-8')
+    text = _inline_wmp_start_print(stock).replace('_WMP_PRINT_PREPARE_BEGIN CHAMBER=0',
+                                                  '_WMP_PRINT_PREPARE_BEGIN CHAMBER=0\n        RESPOND MSG="mine"')
+    (printer/'macros.cfg').write_text(text, encoding='utf-8')
+    planned = reconcile.removal_plan(ROOT, printer)
+    assert 'gcode_macro START_PRINT' in planned['retained_dependencies']
+
+
+def test_unproven_private_wmp_macro_in_the_managed_file_is_disabled(printer):
+    apply_plan(printer, reconcile.plan(ROOT, printer))
+    managed = printer/reconcile.FILENAME
+    text = managed.read_text(encoding='utf-8')
+    # An older WM+ body the installer kept as "unproven" on a later update.
+    text = text.replace('[gcode_macro _WMP_RECOVERY_BEGIN]\n', '[gcode_macro _WMP_RECOVERY_BEGIN]\n', 1)
+    head, sep, rest = text.partition('[gcode_macro _WMP_RECOVERY_BEGIN]\ngcode = \n')
+    assert sep
+    managed.write_text(head + sep + '\tRESPOND MSG="older WM+ body"\n' + rest, encoding='utf-8')
+    planned = reconcile.removal_plan(ROOT, printer)
+    assert planned['retained_dependencies'] == []
+    after = next(c['after'] for c in planned['changes'] if c['file'] == reconcile.FILENAME)
+    assert after is None or b'older WM+ body' not in after.replace(b'# \tRESPOND', b'')
+
+
+def test_commented_out_include_is_not_scanned_for_dependencies(printer):
+    (printer/'openace.cfg').write_text('[gcode_macro _OPENACE_ZRU_PARK]\ngcode:\n    _WMP_XY_TRAVEL X=1 Y=2\n'
+                                       '[openace]\nunits: 1\n')
+    with (printer/'printer.cfg').open('r+', encoding='utf-8') as stream:
+        text = stream.read()
+        body, marker, saved = text.partition(reconcile.SAVE_MARKER.decode())
+        stream.seek(0)
+        stream.write(body + '# [include openace.cfg]  # detached\n' + marker + saved)
+        stream.truncate()
+    apply_plan(printer, reconcile.plan(ROOT, printer))
+    planned = reconcile.removal_plan(ROOT, printer)
+    assert planned['retained_dependencies'] == []
+    assert 'openace.cfg' not in planned['read_hashes']
+
+
+def test_stock_dynamic_tool_call_does_not_retain_every_definition(printer):
+    stock = (ROOT/'config/stock/macros.cfg').read_text(encoding='utf-8')
+    text = stock.replace('[gcode_macro START_PRINT]', '[gcode_macro START_PRINT]', 1)
+    lines = text.split('\n')
+    start = next(i for i, line in enumerate(lines) if line.startswith('[gcode_macro START_PRINT]'))
+    body = next(i for i in range(start, len(lines)) if lines[i].startswith('gcode:'))
+    lines.insert(body + 1, '    RESPOND MSG="operator start"')
+    (printer/'macros.cfg').write_text('\n'.join(lines), encoding='utf-8')
+    apply_plan(printer, reconcile.plan(ROOT, printer))
+    planned = reconcile.removal_plan(ROOT, printer)
+    assert not any('dynamic command target' in d for d in planned['retained_dependencies'])

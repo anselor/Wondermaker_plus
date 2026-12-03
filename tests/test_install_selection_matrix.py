@@ -15,12 +15,11 @@ def test_selected_install_checks_full_dependency_closure_before_mutation(monkeyp
         preflight=lambda ctx,name=name:events.append(('check',name)),
         install=lambda ctx,name=name:events.append(('install',name))) for name in NAMES}
     monkeypatch.setattr(deploy,'ORDER',list(NAMES));monkeypatch.setattr(deploy,'REGISTRY',registry)
-    monkeypatch.setattr(deploy,'create_install_journal',lambda *args:None)
     monkeypatch.setattr(deploy.Context,'printing_now',lambda _:False)
     monkeypatch.setattr(sys,'argv',['deploy.py','install',*selected])
     assert deploy.main()==0
     closure=set(selected)
-    if closure & {'config','material','preload'}:closure.update(('config','material','preload','moonraker'))
+    if closure & {'config','material','preload'}:closure.update(('config','material','preload','moonraker','touchscreen'))
     expected=[name for name in NAMES if name in closure]
     assert events==[('check',name) for name in expected]+[('install',name) for name in expected]
 
@@ -36,7 +35,10 @@ def test_uninstall_preflight_does_not_remove_or_restart_any_component(monkeypatc
     monkeypatch.setattr(sys,'argv',['deploy.py','uninstall',*selected,'--preflight-only'])
     assert deploy.main()==0
     order=('touchscreen','shaper','config','material','preload','moonraker')
-    assert events==[('check',name) for name in order if name in selected]
+    closure=set(selected)
+    if 'material' in closure:closure.add('config')
+    if 'config' in closure:closure.add('preload')  # Dependents are removed with what they use.
+    assert events==[('check',name) for name in order if name in closure]
 
 
 def test_late_removal_conflict_prevents_earlier_consumer_removal(monkeypatch):

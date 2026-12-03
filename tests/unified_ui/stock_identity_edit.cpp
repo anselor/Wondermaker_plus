@@ -68,6 +68,20 @@ int main(){
  // Several ACE slots feed the same physical head. Picker edits must retain
  // the selected source, never resolve it from the head or current loaded lane.
  auto ace=s;ace["owner"]="openace";
+ {
+  auto external=ace;
+  external["sources"][0]["identity"]=Json::object();
+  external["sources"][0]["last_used_identity"]={{"brand","Previous spool"},{"material","PLA"},{"color","#336699"}};
+  Capture saved;
+  assert(edit.begin_source(external,"external:h1","color"));
+  assert(edit.draft()["identity"]["brand"]=="Previous spool");
+  assert(edit.choose(external,"#12abef",saved).state=="pending");
+  const auto identity=saved.request.arguments["draft"]["identity"];
+  assert(identity["material"]=="PLA"&&identity["color"]=="#12ABEF");
+  external["sources"][0]["last_used_identity"]=identity;
+  assert(filament_edit_identity(external["sources"][0])==identity);
+ }
+
  auto first=source;first["id"]="ace0:0";first["kind"]="ace";first["unit"]="ace0";first["slot"]=0;
  auto second=first;second["id"]="ace0:1";second["slot"]=1;second["identity"]["color"]="#445566";
  ace["sources"]=Json::array({first,second,source});
@@ -77,6 +91,19 @@ int main(){
  assert(backend.request.owner=="openace"&&backend.request.arguments["draft"]["slot"]==1);
  assert(backend.request.arguments["draft"]["unit"]=="ace0"&&backend.request.arguments["draft"]["head"]=="h1");
  assert(ace["sources"][0]["identity"]["color"]=="#123456"&&ace["sources"][1]["identity"]["color"]=="#445566");
+ // ACE temperature edits remain bound to the exact selected slot.
+ ace["sources"][1]["identity"]["nozzle_temp"]=210;
+ ace["sources"][1]["identity"]["nozzle_temp_min"]=190;
+ ace["sources"][1]["identity"]["nozzle_temp_max"]=220;
+ assert(edit.begin_source(ace,"ace0:1","brand"));
+ assert(edit.choose_fields(ace,{{"brand","Generic"},{"material","PLA"},{"color","#445566"},{"nozzle_temp",215}},backend).state=="pending");
+ assert(backend.request.arguments["draft"]["slot"]==1);
+ assert(backend.request.arguments["draft"]["identity"]["nozzle_temp"]==215);
+ assert(backend.request.arguments["draft"]["identity"]["nozzle_temp_min"]==190);
+ assert(edit.begin_source(ace,"ace0:1","material"));
+ assert(edit.choose_fields(ace,{{"material","PETG"},{"nozzle_temp",245}},backend).state=="pending");
+ assert(!backend.request.arguments["draft"]["identity"].contains("nozzle_temp_min"));
+ assert(backend.request.arguments["draft"]["identity"]["nozzle_temp"]==245);
  const auto prior=backend.count;
  for(const auto&field:{"session","revision","identity_revision","owner"}){
   assert(edit.begin_source(ace,"ace0:1","brand"));auto changed=ace;changed[field]="changed";

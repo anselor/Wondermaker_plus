@@ -36,7 +36,7 @@ class ToolchangeRepair:
         raise error
 
 
-    def _fault_pause_context(self, now, allow_filament=False, allow_toolhead=False):
+    def _fault_pause_context(self, now, allow_filament=False, allow_toolhead=False, *, require_xy=True):
         """Current stopped SD ownership, never a historical failure receipt."""
         record = getattr(self, "_toolchange_pause", None)
         if not record or record.get("state") not in ("paused", "ready"):
@@ -52,13 +52,16 @@ class ToolchangeRepair:
                 or sd.is_cmd_from_sd() or not pause.is_paused
                 or self.material.printer.lookup_object("print_stats").get_status(now).get("state") != "paused"):
             raise ValueError("Wait for the same print to finish pausing")
+        toolhead = self.material.printer.lookup_object("toolhead").get_status(now)
+        axes = toolhead.get("homed_axes", "")
         if (self.material._print_cancel_active() or self.material.printer.is_shutdown()
-                or self.material.printer.lookup_object("toolhead").get_status(now).get("homed_axes") != "xyz"
+                or getattr(self.material.printer, "quick_stop_flag", False)):
+            raise ValueError("Paused repair needs a ready printer with no stop or cancellation")
+        if ("z" not in axes
                 or not self.material.printer.lookup_object("wmp_recovery").get_status(now).get("z_reference_valid")):
-            raise ValueError("Paused repair needs valid XYZ reference and no cancellation")
-        saved = self.material.printer.lookup_object("save_variables").get_status(now)["variables"]
-        if [saved.get("box_modify_t%d" % i) for i in range(4)] != record["mapping"]:
-            raise ValueError("Tool mapping changed during the paused print")
+            raise ValueError("Paused repair needs a valid Z reference")
+        if require_xy and axes != "xyz":
+            raise ValueError("Paused repair needs a valid X/Y reference")
         if not allow_filament and self.material._material_operation_active("filament_operation"):
             raise ValueError("Wait for the running filament operation")
         if not allow_toolhead and self.material._material_operation_active("toolhead_operation"):
@@ -115,11 +118,63 @@ class ToolchangeRepair:
         self._fault_pause_context(now)
         required = set(record.get("service_required", set())) | self.material._job_filament_losses(record["handle"])
         if required:
-            loaded = self.material._loaded_filament_status(now)
+            loaded = self.material._sensor_filament_status(now, include_identity=False)
             for head in sorted(required):
                 if loaded.get(head, {}).get("state") != "loaded":
                     raise ValueError("Load or check filament in Head %d before resuming" % (int(head[1:]) + 1))
 
+
+    def _dock_rehome_preflight(self, record, now):
+        if record.get("fault_reason") != "dock_sensor" or record.get("state") != "paused":
+            return {}
+        try:
+            self._fault_pause_context(now, require_xy=False)
+            attachment = self.material._attachment(now)
+            head = attachment.get("head")
+            if attachment.get("state") != "attached" or head not in ("h0", "h1", "h2", "h3"):
+                raise ValueError("Confirm which head is attached before rehoming")
+            toolhead = self.material.printer.lookup_object("toolhead").get_status(now)
+            extruder = "extruder" if head == "h0" else "extruder" + head[1:]
+            if toolhead.get("extruder") != extruder:
+                raise ValueError("Attached head and active extruder disagree")
+        except (KeyError, AttributeError, TypeError, ValueError) as error:
+            return {"state": "blocked", "reason": str(error)}
+        return {"state": "needs_clearance", "head": head,
+                "reason": "Confirm the head is clear of the dock and the X/Y travel path is clear"}
+
+    def cmd_DOCK_REHOME_XY(self, gcmd):
+        """Rehome XY for the current paused dock fault; leave the job paused.
+
+        Takes no parameters. REQUEST, HEAD and CLEAR from older screens are
+        ignored; the screen asks the person to check the head is clear.
+        """
+        self.material._require_no_recovery_attempt()
+        now = self.material.printer.get_reactor().monotonic()
+        record = getattr(self, "_toolchange_pause", None)
+        preflight = self._dock_rehome_preflight(record or {}, now)
+        if preflight.get("state") != "needs_clearance":
+            raise gcmd.error(preflight.get("reason", "No paused dock fault to rehome"))
+        # A failed or interrupted homing attempt must not leave ordinary retry
+        # enabled just because the previous homing flags still happen to exist.
+        record["dock_rehome_required"] = True
+        record["dock_rehome_complete"] = False
+        gcode = self.material.printer.lookup_object("gcode")
+        record["dock_rehome_result"] = {"state": "running"}
+        try:
+            gcode.run_script_from_command("_WMP_HOME_XY")
+            now = self.material.printer.get_reactor().monotonic()
+            observed = self._dock_rehome_preflight(record, now)
+            axes = self.material.printer.lookup_object("toolhead").get_status(now).get("homed_axes")
+            if (getattr(self, "_toolchange_pause", None) is not record or axes != "xyz"
+                    or observed.get("state") != "needs_clearance"
+                    or observed.get("head") != preflight["head"]):
+                raise gcmd.error("XY rehome could not be confirmed. The print is still paused.")
+            record["dock_rehome_required"] = False
+            record["dock_rehome_complete"] = True
+        finally:
+            record["dock_rehome_result"] = {"state":
+                                             "complete" if record["dock_rehome_complete"] else "failed"}
+        gcmd.respond_info("X and Y rehomed. Choose Resume to retry the tool change.")
 
     def _toolchange_pause_status(self):
         record = getattr(self, "_toolchange_pause", None)
@@ -129,25 +184,61 @@ class ToolchangeRepair:
         if (record["session"] != self.material.session_id or sd is None
                 or sd.current_file is not record["handle"] or record["handle"].closed):
             return {}
-        available, reason = self._fault_manual_toolhead(self.material.printer.get_reactor().monotonic())
+        if record["state"] == "inspect":
+            return {"state": "inspect", "message": record["message"],
+                    "manual_toolhead_available": False, "manual_toolhead_reason": record["message"],
+                    "retry_available": True}
+        now = self.material.printer.get_reactor().monotonic()
+        available, reason = self._fault_manual_toolhead(now)
+        dock_rehome = ({"state": "complete"} if record.get("dock_rehome_complete")
+                       else self._dock_rehome_preflight(record, now))
         return {"state": record["state"], "message": record["message"],
                 "manual_toolhead_available": available, "manual_toolhead_reason": reason,
-                "target_head": "h%d" % record["target"], "retry_available": record["state"] in ("paused", "ready")}
+                "target_head": "h%d" % record["target"],
+                "retry_available": record["state"] in ("paused", "ready") and not record.get("dock_rehome_required"),
+                "dock_rehome": dock_rehome, "dock_rehome_result": record.get("dock_rehome_result", {})}
 
 
     def _capture_toolchange_pause(self, boundary, commands, error):
+        if boundary is None or len(commands) != 1 or not re.fullmatch(r"T[0-3]", commands[0]):
+            return False
+        sd, handle, start, end, session = boundary
+        if (self.material.printer.is_shutdown() or getattr(self.material.printer, "quick_stop_flag", False)
+                or self.material._print_cancel_active() or session != self.material.session_id
+                or sd.current_file is not handle or handle.closed):
+            return False
+        try:
+            if self._retain_toolchange_retry(boundary, commands, error):
+                return True
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # Missing retry data cannot justify resuming the failed command.
+            pass
+        message = "Print paused after a tool-change failure: %s. The return position or tool state could not be verified. Check the head, then press Resume to retry." % error
+        self.material._pause_origin = None
+        self._toolchange_pause = {"state": "inspect", "message": message, "session": session,
+                                  "handle": handle, "start": start, "end": end, "logical": commands[0]}
+        self._pause_sd_toolchange(sd, start)
+        self.material.printer.lookup_object("gcode").respond_info(message)
+        return True
+
+    def _pause_sd_toolchange(self, sd, start):
+        # Stock PAUSE can park or retract at the faulted dock.
+        pause = self.material.printer.lookup_object("pause_resume")
+        sd.must_pause_work = True
+        sd.next_file_position = start
+        pause.is_paused = pause.sd_paused = pause.pause_command_sent = True
+
+    def _retain_toolchange_retry(self, boundary, commands, error, *, resuming=False):
         fault = getattr(error, "wmp_toolchange_fault", None)
         stage = getattr(error, "wmp_toolchange_clearance", None)
-        if ((stage not in ("begin", "return") and (not fault or fault[0] not in (-1, -2, -3, -4, -5))) or boundary is None
-                or len(commands) != 1 or not re.fullmatch(r"T[0-3]", commands[0])):
+        if (not resuming and stage not in ("begin", "return")
+                and (not fault or fault[0] not in (-1, -2, -3, -4, -5))):
             return False
         sd, handle, start, end, session = boundary
         now = self.material.printer.get_reactor().monotonic()
         gcode = self.material.printer.lookup_object("gcode")
-        if (self.material.printer.is_shutdown() or getattr(self.material.printer, "quick_stop_flag", False)
-                or self.material._print_cancel_active() or session != self.material.session_id
-                or sd.current_file is not handle or handle.closed
-                or self.material.printer.lookup_object("print_stats").get_status(now).get("state") != "printing"
+        expected_state = "paused" if resuming else "printing"
+        if (self.material.printer.lookup_object("print_stats").get_status(now).get("state") != expected_state
                 or not self.material.printer.lookup_object("gcode_macro START_PRINT").get_status(now).get("print_body_ready")
                 or self.material.printer.lookup_object("toolhead").get_status(now).get("homed_axes") != "xyz"
                 or not self.material.printer.lookup_object("wmp_recovery").get_status(now).get("z_reference_valid")):
@@ -160,6 +251,9 @@ class ToolchangeRepair:
                            acceleration=th["max_accel"], feedrate=gm["speed"], override=gm["speed_factor"],
                            absolute=gm["absolute_coordinates"], absolute_e=gm["absolute_extrude"])
         elif not context.get("pending"):
+            return False
+        position = context.get("position", ())
+        if len(position) != 3 or not all(type(v) in (int, float) and math.isfinite(v) for v in position):
             return False
         saved = self.material.printer.lookup_object("save_variables").get_status(now)["variables"]
         target = saved.get("box_modify_t" + commands[0][1])
@@ -193,7 +287,6 @@ class ToolchangeRepair:
             gcode.respond_info("Cannot retain tool-change retry: active extruder, target saved flow or extrusion coordinate is invalid. Correct the reported printer configuration before retrying.")
             return False
         expected_e = logical_e if completed_activation or active_extruder == target_extruder else 0.
-        pause = self.material.printer.lookup_object("pause_resume")
         self.material._pause_origin = None
         self._toolchange_pause = {"logical_e": expected_e, "extrude_factor": factor,
             "active_extruder": active_extruder, "captured_logical_e": logical_e,
@@ -201,27 +294,65 @@ class ToolchangeRepair:
             "handle": handle, "start": start, "end": end, "target": target,
             "logical": commands[0], "context": context, "temperatures": temperatures,
             "stage": stage or "coupling", "wipe_complete": stage == "return",
+            "fault_reason": fault[1] if fault else "",
             "lift": copy.deepcopy(self.material.printer.lookup_object("gcode_macro _descend_z").get_status(now))}
         if stage == "begin":
             self._toolchange_pause["lift"]["need_descend"] = 0
-        # No PAUSE macro: it parks/retracts, which is not justified at a faulted dock.
-        # Returning normally lets the retained worker note_pause instead of note_error.
-        sd.must_pause_work = True
-        sd.next_file_position = start
-        pause.is_paused = pause.sd_paused = pause.pause_command_sent = True
+        self._pause_sd_toolchange(sd, start)
         instruction = ("Resolve the clearance condition, then Resume to retry the pending stage."
                        if stage else "Correct the head problem, then Resume to retry the tool change.")
         gcode.respond_info("Print paused: %s. %s" % (error, instruction))
         return True
 
 
+    def _retry_sd_toolchange(self, gcmd, record):
+        printer = self.material.printer
+        now = printer.get_reactor().monotonic()
+        sd = printer.lookup_object("virtual_sdcard")
+        pause = printer.lookup_object("pause_resume")
+        if (printer.is_shutdown() or self.material._print_cancel_active()
+                or any(printer.lookup_object(owner, None) is not None for owner in ("openace", "AFC"))
+                or sd.is_active() or sd.is_cmd_from_sd() or sd.file_position != record["start"]
+                or not pause.is_paused or printer.lookup_object("print_stats").get_status(now).get("state") != "paused"):
+            raise gcmd.error("Wait for this print to finish pausing before retrying the tool change")
+        if (printer.lookup_object("toolhead").get_status(now).get("homed_axes") != "xyz"
+                or not printer.lookup_object("wmp_recovery").get_status(now).get("z_reference_valid")):
+            raise gcmd.error("Tool change remains paused. Check the head and use XYZ Homing if the bed and travel path are clear, then retry.")
+        if self.material._attachment(now).get("state") not in ("attached", "empty"):
+            raise gcmd.error("Tool change remains paused. Check the head coupling before retrying.")
+        context = printer.lookup_object("gcode_macro _WMP_TOOL_RETURN_BEGIN").get_status(now)
+        if context.get("pending"):
+            boundary = (sd, record["handle"], record["start"], record["end"], record["session"])
+            try:
+                retained = self._retain_toolchange_retry(boundary, [record["logical"]],
+                                                         ValueError(record["message"]), resuming=True)
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                raise gcmd.error("The saved return could not be checked: %s. Check the head, then retry." % error) from error
+            if not retained:
+                raise gcmd.error("The saved tool return is incomplete. Check the tool mapping and head setup, then press Resume again.")
+            return self._retry_paused_toolchange(gcmd)
+        # Retry through the owned SD reader so another T failure takes the
+        # same pause path and the command is never skipped.
+        self._toolchange_pause = None
+        try:
+            sd.do_resume()
+        except Exception as error:
+            self._toolchange_pause = record
+            raise gcmd.error("Tool change remains paused: %s" % error) from error
+        pause.is_paused = pause.sd_paused = pause.pause_command_sent = False
+        return True
+
+
     def _retry_paused_toolchange(self, gcmd):
+        printer = self.material.printer
         record = getattr(self, "_toolchange_pause", None)
         if not self._toolchange_pause_status():
             self._toolchange_pause = None
             if getattr(self.material, "_pause_origin", None) and self.material._pause_origin.get("kind") == "toolchange":
                 self.material._pause_origin = None
             return False
+        if record["state"] == "inspect":
+            return self._retry_sd_toolchange(gcmd, record)
         sd = self.material.printer.lookup_object("virtual_sdcard")
         pause = self.material.printer.lookup_object("pause_resume")
         gcode = self.material.printer.lookup_object("gcode")
@@ -233,15 +364,46 @@ class ToolchangeRepair:
                 or self.material.printer.lookup_object("toolhead").get_status(now).get("homed_axes") != "xyz"
                 or not self.material.printer.lookup_object("wmp_recovery").get_status(now).get("z_reference_valid")):
             raise gcmd.error("Tool change retry needs the stopped paused job with homed XYZ; no movement started")
+        if record.get("dock_rehome_required"):
+            raise gcmd.error("Complete XY rehoming before retrying the tool change")
         saved = self.material.printer.lookup_object("save_variables").get_status(now)["variables"]
-        if saved.get("box_modify_t" + record["logical"][1]) != record["target"]:
-            raise gcmd.error("Tool mapping changed during the pause; restore the selected mapping before Resume")
+        target = saved.get("box_modify_t" + record["logical"][1])
+        if type(target) is not int or target not in range(4):
+            raise gcmd.error("Select a physical head for the pending tool change before resuming")
         try:
             self._check_fault_service_complete(record, now)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise gcmd.error("Print remains paused: " + str(error))
+        if target != record["target"]:
+            old_heater = "extruder" if record["target"] == 0 else "extruder%d" % record["target"]
+            heater = "extruder" if target == 0 else "extruder%d" % target
+            same_head = heater == record["active_extruder"]
+            flow = saved.get("t%d_flow_extruder" % target) if same_head else 100.
+            if type(flow) not in (int, float) or not math.isfinite(flow) or flow <= 0:
+                raise gcmd.error("Set a valid flow factor for the newly mapped head before resuming")
+            temperatures = dict(record["temperatures"])
+            temperatures[heater] = temperatures.get(heater) or temperatures.get(old_heater, 0.)
+            stage = "begin" if record["stage"] == "begin" else "coupling"
+            record.update(target=target, stage=stage, wipe_complete=False,
+                          logical_e=record["captured_logical_e"] if same_head else 0.,
+                          extrude_factor=flow / 100., temperatures=temperatures)
+            record["context"]["success"] = 0
+            if record["state"] == "ready":
+                record["state"] = "paused"
+                sd.file_position = sd.next_file_position = record["start"]
         if record["state"] == "ready":
-            return self._resume_completed_toolchange(gcmd, record)
+            attachment = self.material._attachment(now)
+            position = list(printer.lookup_object("gcode_move").get_status(now)["gcode_position"])[:3]
+            if attachment == {"state": "attached", "head": "h%d" % target}:
+                if position == record["return_position"]:
+                    return self._resume_completed_toolchange(gcmd, record)
+            else:
+                record.update(stage="coupling", wipe_complete=False)
+                record["context"]["success"] = 0
+            # The checked return or coupling path handles live displacement;
+            # a changed pose is not a prerequisite the user must recreate.
+            record["state"] = "paused"
+            sd.file_position = sd.next_file_position = record["start"]
         stage = record.get("stage", "coupling")
         starting = stage == "begin"
         try:
@@ -326,14 +488,6 @@ class ToolchangeRepair:
         sd = self.material.printer.lookup_object("virtual_sdcard")
         pause = self.material.printer.lookup_object("pause_resume")
         now = self.material.printer.get_reactor().monotonic()
-        position = list(self.material.printer.lookup_object("gcode_move").get_status(now)["gcode_position"])[:3]
-        if (self.material._attachment(now) != {"state": "attached", "head": "h%d" % record["target"]}
-                or any(abs(a-b) > .00001 for a, b in zip(position, record["return_position"]))):
-            # An intervening manual change requires a fresh explicit retry,
-            # not a permanent completion latch or a blind worker release.
-            record["state"] = "paused"
-            sd.file_position = sd.next_file_position = record["start"]
-            raise gcmd.error("Print remains paused: attachment or print return position changed. Resume again to recheck the head and restore the print position")
         gm = self.material.printer.lookup_object("gcode_move").get_status(now)
         run = self.material.printer.lookup_object("gcode").run_script_from_command
         if gm["extrude_factor"] != record["extrude_factor"]:

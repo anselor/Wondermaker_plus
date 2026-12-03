@@ -89,15 +89,16 @@ def test_clear_cancelled_uses_vendor_sd_reset_and_print_stats(file_machine):
     objects['gcode'].get_mutex = nullcontext
     objects['gcode'].run_script_from_command = dispatch
     replies = []
-    request = NS(get_str={'session': 'wm', 'id': 'cancel1'}.__getitem__,
+    fields = {'session': 'wm', 'id': 'cancel1'}
+    request = NS(get_str=lambda key, default=None: fields.get(key, default),
                  error=ValueError, send=replies.append)
 
     cancellation._handle_clear_cancelled(request)
     assert (stats.state, stats.filename) == ('standby', '')
     assert (sd.file_position, sd.file_size) == (0, 0)
     assert path.is_file()
-    assert replies == [dict(state='complete', id='cancel1')]
-    with pytest.raises(ValueError, match='job changed'):
+    assert replies == [dict(state='complete')]
+    with pytest.raises(ValueError, match='No cancelled print'):
         cancellation._handle_clear_cancelled(request)
     assert events == ['virtual_sdcard:reset_file']
 
@@ -135,6 +136,39 @@ def test_recovery_silences_only_internal_selection_announcements(file_machine):
     assert ('response', 'File selected') in events
     assert any(x[0] == 'response' and x[1].startswith('File opened:')
                for x in events if isinstance(x, tuple))
+
+
+def test_single_checkpoint_handoff_checks_identity_without_rescanning(file_machine):
+    material, sd, _, _, reactor, make = file_machine
+    execution, _ = make('models/Grün.gcode')
+    del execution['file']['sha256']
+    reactor.pause = lambda _: pytest.fail('single-checkpoint handoff must not scan the file')
+    material._recovery_select_file(execution, lambda: None)
+    assert sd.current_file.readline() == 'G1 X1\n'
+    assert sd.work_timer is None
+
+
+def test_checkpoint_retires_after_the_bound_file_dispatches(file_machine):
+    material, sd, _, _, _, make = file_machine
+    execution, _ = make()
+    material._recovery_select_file(execution, lambda: None)
+    evidence = material._execution_evidence()
+    evidence._execution_stopped = False
+    evidence._execution_next_capture_time = 10.
+    position = execution['file_position']
+    evidence._arm_checkpoint_continuation(sd, dict(execution, clearance_z=3.))
+    retired = []
+    material._recovery_storage()._retire_power_loss_checkpoint = lambda: retired.append(True)
+    foreign = (sd, object(), position, position + 6, '')
+    evidence._execution_sd_boundary = lambda: foreign
+    evidence._execution_command_completed(foreign)
+    assert retired == []
+
+    boundary = (sd, sd.current_file, position, position + 6, '')
+    evidence._execution_sd_boundary = lambda: boundary
+    evidence._execution_command_completed(boundary)
+    evidence._execution_command_completed(boundary)
+    assert retired == [True]
 
 
 @pytest.mark.parametrize('offset', [0, -1, True, 2, 999])
@@ -313,9 +347,14 @@ def worker_machine(accounting_machine, tmp_path, monkeypatch):
         stats.state = 'complete'
         return reactor.NEVER
     sd.work_handler = body
-    request = dict(id='recover', session='current', file=execution['file']['path'], execution_hash='a' * 16)
-    review = {'machine': {'session': 'current'}, 'execution_hash': 'a' * 16, 'execution': execution}
-    stages = [('start_file', lambda: material._recovery_queue_worker(execution, lambda: None),
+    request = dict(id='recover', session='current', file=execution['file']['path'])
+    review = {'machine': {'session': 'current'}, 'execution': execution}
+    checkpoint = {"file_position": execution["file_position"], "clearance_z": 12.,
+                  "route": {"owner": "standalone"}, "file": execution["file"], "probe_head": 2}
+    # No real lookahead queue here: accept the deposition observer as installed.
+    material._execution_evidence()._install_deposition_observer = lambda: True
+    material._execution_evidence()._verify_deposition_observer = lambda envelope, record: None
+    stages = [('start_file', lambda: material._recovery_queue_worker(execution, lambda: None, checkpoint=checkpoint),
                lambda: sd.work_timer is not None)]
     return material, sd, reactor, timers, events, mutex, request, review, stages
 
@@ -369,15 +408,6 @@ def test_recovery_worker_handoff_failure_never_executes_body(worker_machine, fai
     assert material._recovery_pending_worker is None
 
 
-def test_recovery_worker_checks_durable_receipt_not_only_memory(worker_machine):
-    material, sd, reactor, timers, events, mutex, request, review, stages = worker_machine
-    original = material._recovery_attempt.persist
-    material._recovery_attempt.persist = lambda receipt: original(receipt) if receipt['state'] != 'complete' else None
-    with pytest.raises(ValueError, match='not persisted'):
-        material._run_recovery_stages(request, review, stages)
-    assert 'activated' not in events and sd.work_timer is None
-
-
 def test_recovery_worker_stop_after_final_stage_prevents_activation(worker_machine):
     material, sd, reactor, timers, events, mutex, request, review, stages = worker_machine
     checks = iter([False, True])
@@ -408,3 +438,30 @@ def test_recovery_duplicate_request_does_not_disarm_accepted_worker(worker_machi
     mutex[0] = False
     timers[0].callback(2.)
     assert events.count('body') == 1
+
+
+def test_single_checkpoint_worker_arms_the_selected_file_without_a_fingerprint(worker_machine):
+    material, sd, reactor, timers, events, mutex, request, review, _stages = worker_machine
+    execution = dict(review["execution"])
+    execution.pop("job_fingerprint", None)
+    position = execution["file_position"]
+    checkpoint = {"file_position": position, "clearance_z": 12., "route": {"owner": "standalone"},
+                  "file": execution["file"], "probe_head": 2}
+    evidence = material._execution_evidence()
+    evidence._install_deposition_observer = lambda: True
+    evidence._write_power_loss_checkpoint(checkpoint)
+    path = Path(evidence._power_loss_checkpoint_path())
+    stages = [("start_file", lambda: material._recovery_queue_worker(
+        execution, lambda: None, checkpoint=checkpoint), lambda: sd.work_timer is not None)]
+    receipt = material._run_recovery_stages(request, review, stages)
+    assert receipt["state"] == "complete" and "checkpoint" not in receipt
+    assert material._execution_evidence()._continued_checkpoint == (sd, sd.current_file, position)
+    assert events == ["registered", "activated"]
+    assert timers[0].callback(1.) == 1.001
+    assert evidence._continued_checkpoint is not None and path.exists()
+    assert evidence._deposition_envelope.record == {"max_z": 12.}
+    evidence._print_recovery_error = "sampling unavailable"
+    boundary = (sd, sd.current_file, position, position + 1, material.session_id)
+    evidence._execution_sd_boundary = lambda: boundary
+    evidence._execution_command_completed(boundary)
+    assert evidence._continued_checkpoint is None and not path.exists()

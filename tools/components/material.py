@@ -16,14 +16,28 @@ SRC = os.path.join(ROOT, "klipper_extras")
 EXTRA_DST = "klipper/klippy/extras/wm_material.py"      # relative to the printer user's home
 CFG_DST = "printer_data/config/wm_material.cfg"
 
+# Helpers earlier releases installed and recorded in the ownership inventory.
+# printer_cleanup.RETIRED_HELPERS deletes the ones nothing imports any more.
+RETIRED_HELPERS = {'wmp_openace_unit_removal_service.py', 'wmp_openace_feed_position.py',
+                   'wmp_calibration_records.py'}
+
 HELPERS = (
     'wmp_xy_homing.py',
     'wmp_raw_homing.py',
+    'wmp_extruder_service.py',
+    'wmp_printer_motion.py',
+    'wmp_request_store.py',
+    'wmp_openace_adapter.py',
+    'wmp_openace_filament_service.py',
+    'wmp_openace_tool_map_service.py',
+    'wmp_openace_dryer_service.py',
+    'wmp_openace_print_cancel.py',
     'wmp_orca_profiles.py',
     'wmp_orca_mapping.py',
     'wmp_nozzles.py',
     'wmp_nozzle_runtime.py',
     'wmp_saved_variables.py',
+    'wmp_bed_mesh_discard.py',
     'wmp_recovery_retirement.py',
     'wmp_recovery_file_envelope.py',
     'wmp_plr_records.py',
@@ -35,6 +49,8 @@ HELPERS = (
     'wmp_resonance_stop.py',
     'wmp_component.py',
     'wmp_toolhead_service.py',
+    'wmp_pickup_checks.py',
+    'wmp_filament_recipes.py',
     'wmp_coupling_region.py',
     'wmp_plr_execution.py',
     'wmp_plr_motion.py',
@@ -56,9 +72,11 @@ HELPERS = (
     'wmp_filament_state.py',
     'wmp_config_save.py',
     'wmp_material_status.py',
+    'wmp_screen_state.py',
+    'wmp_screen_files.py',
+    'wmp_screen_features.py',
     'wmp_command_routing.py',
     'wmp_material_owners.py',
-    'wmp_calibration_records.py',
     'wmp_probe_state.py',
     'wmp_probe_editor.py',
     'wmp_calibration_outcome.py',
@@ -69,6 +87,9 @@ HELPERS = (
     'wmp_offset_snapshot.py',
     'wmp_calibration_checkpoint.py',
     'wmp_calibration.py',
+    'wmp_calibration_cleanup.py',
+    'wmp_bed_level.py',
+    'wmp_bed_level_measurements.py',
     'wm_material.py',
 )
 
@@ -106,6 +127,17 @@ def _paths(ctx):
 def preflight(ctx):
     import preflight as checks
     checks.material(ctx)
+    extra, _ = _paths(ctx)
+    inventory_path = posixpath.join(posixpath.dirname(extra), file_ownership.FILENAME)
+    _load_inventory(ctx.sftp(), inventory_path)
+
+
+def _load_inventory(sftp, path):
+    raw = _read(sftp, path)
+    with open(os.path.join(ROOT, 'config/provenance/legacy-behavior.json'), encoding='utf-8') as stream:
+        catalog = json.load(stream)['helpers']
+    allowed = set(catalog) | set(HELPERS) | {'wmp_identification.py', 'wmp_recovery.py', 'wmp_case_light.py'}
+    return raw, catalog, allowed, file_ownership.load(raw, allowed | RETIRED_HELPERS)
 
 
 def _read(sftp, path):
@@ -176,7 +208,7 @@ def rollback(ctx, changes):
         raise RuntimeError('Helper rollback needs inspection: ' + str(error)) from error
 
 
-def install(ctx, include_recovery=False, install_config=True, prepare=None, owner='material'):
+def install(ctx, include_recovery=False, install_config=True, owner='material'):
     sftp = ctx.sftp()
     extra, cfg = _paths(ctx)
     token = uuid.uuid4().hex
@@ -185,11 +217,7 @@ def install(ctx, include_recovery=False, install_config=True, prepare=None, owne
     temporary = []
     try:
         inventory_path = posixpath.join(posixpath.dirname(extra), file_ownership.FILENAME)
-        inventory_before = _read(sftp, inventory_path)
-        with open(os.path.join(ROOT, 'config/provenance/legacy-behavior.json'), encoding='utf-8') as stream:
-            catalog = json.load(stream)['helpers']
-        allowed = set(catalog) | set(HELPERS) | {'wmp_identification.py', 'wmp_recovery.py', 'wmp_case_light.py'}
-        inventory = file_ownership.load(inventory_before, allowed)
+        inventory_before, catalog, _, inventory = _load_inventory(sftp, inventory_path)
         # Read every destination before publishing anything. Existing user
         # configuration is authoritative; defaults are only for first install.
         destinations = [(name, posixpath.join(posixpath.dirname(extra), name))
@@ -238,13 +266,6 @@ def install(ctx, include_recovery=False, install_config=True, prepare=None, owne
             info=sftp.stat(inventory_path) if inventory_before is not None and hasattr(sftp,'stat') else None
             metadata={'mode':info.st_mode & 0o777,'uid':info.st_uid,'gid':info.st_gid} if info else None
             changes.insert(0, (inventory_path, staged, backup, inventory_before, inventory_content, metadata))
-        # The top-level installer can recover a lost process using this complete
-        # undo plan, even if a rename committed without returning a response.
-        journal = getattr(getattr(ctx, 'rollback_backend', None), 'journal', None)
-        if prepare is not None:
-            prepare(changes)
-        elif journal is not None and journal.value['inflight'] == NAME:
-            journal.prepare_component(NAME, changes)
         for change in changes:
             destination, staged, _, previous, content = change[:5]
             if _read(sftp, destination) != previous:
@@ -295,23 +316,8 @@ def release_helpers(ctx, owner, dry_run=False):
     extra, _ = _paths(ctx)
     directory = posixpath.dirname(extra)
     inventory_path = posixpath.join(directory, file_ownership.FILENAME)
-    raw = _read(sftp, inventory_path)
-    with open(os.path.join(ROOT, 'config/provenance/legacy-behavior.json'), encoding='utf-8') as stream:
-        known = json.load(stream)['helpers']
-    allowed = set(known) | set(HELPERS) | {'wmp_identification.py', 'wmp_recovery.py', 'wmp_case_light.py'}
+    raw, _, _, inventory = _load_inventory(sftp, inventory_path)
     current = lambda name: _read(sftp, posixpath.join(directory, name))
-    inventory = file_ownership.load(raw, allowed)
-    if raw is None:
-        # Older installations have no inventory. Only exact published helper
-        # bytes establish ownership; unknown originals require explicit review.
-        names = allowed if owner == 'material' else {'wmp_identification.py', 'wmp_recovery.py', 'wmp_case_light.py'}
-        for name in names:
-            data = current(name)
-            if data is None:
-                continue
-            if file_ownership.digest(data) not in known.get(name, []):
-                raise ctx.DeployError('Cannot establish original helper provenance: ' + name)
-            file_ownership.install(inventory, name, data, data, owner, known)
     updated, changes = file_ownership.removal(inventory, owner, current)
     if dry_run:
         # Check the final consumer's restore before any component is removed.
@@ -359,14 +365,6 @@ def release_helpers(ctx, owner, dry_run=False):
 
 def preflight_uninstall(ctx):
     ctx.ssh()
-    if 'config' not in getattr(ctx,'removing_components',set()):
-        import preflight as checks
-        import reconcile_screen_config
-        directory='/home/'+ctx.user+'/printer_data/config'
-        planned=json.loads(checks.remote(ctx,reconcile_screen_config.remote_script(
-            ROOT,directory,action='material-remove-plan'),quiet=True))['plan']
-        if planned['retained_dependencies']:
-            raise ctx.DeployError('Remove the dependent config component before removing material helpers')
     release_helpers(ctx,'material',dry_run=True)
 
 
@@ -380,3 +378,9 @@ def status(ctx):
         print("Running helper:     %s" % ("present" if '"available"' in q else "not loaded; restart Klipper after installation"))
     except Exception as e:
         print("Running helper:     could not check Moonraker: %s" % e)
+
+
+def cleanup(ctx, action):
+    """Remove this component's attempt state and WM+ leftovers ('install'), or its baseline ('uninstall')."""
+    import printer_cleanup
+    return printer_cleanup.run(ctx, NAME, action)

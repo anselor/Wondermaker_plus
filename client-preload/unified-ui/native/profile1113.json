@@ -142,6 +142,11 @@
       "bytes": "fd7bbea9fd030091e00f00f9e15f0039e22b0079e327007902008052e15f4039"
     },
     {
+      "name": "lv_obj_align_to",
+      "address": "0x6a4020",
+      "bytes": "fd7bbaa9fd030091f30b00f9e01f00f9e11b00f9e2bf0039e35b0079e4570079"
+    },
+    {
       "name": "lv_obj_get_coords",
       "address": "0x6a496c",
       "bytes": "fd7bbea9fd030091e00f00f9e10b00f9e00f40f900a00091e10300aae00b40f9"
@@ -245,6 +250,11 @@
       "name": "lv_obj_set_style_outline_width",
       "address": "0x6ae378",
       "bytes": "fd7bbda9fd030091e00f00f9e12f0079e21300b9ff1700f9e02fc079e02b00b9"
+    },
+    {
+      "name": "lv_obj_set_style_img_opa",
+      "address": "0x6ae5f8",
+      "bytes": "fd7bbda9fd030091e00f00f9e15f0039e21300b9ff1700f9e05f4039e02b00b9"
     },
     {
       "name": "lv_obj_set_style_img_recolor",
@@ -355,6 +365,16 @@
       "name": "lv_async_call",
       "address": "0x6c7ce8",
       "bytes": "fd7bbda9fd030091e00f00f9e10b00f9000280d2560d0094e01700f9e01740f9"
+    },
+    {
+      "name": "lv_bar_set_value",
+      "address": "0x6d366c",
+      "bytes": "fd7bbda9fd030091e00f00f9e11700b9e21300b9e00f40f9e01700f9e01740f9"
+    },
+    {
+      "name": "lv_bar_get_value",
+      "address": "0x6d397c",
+      "bytes": "ff8300d1e00700f9e00740f9e00f00f9e00f40f9006040b91f04003180000054"
     },
     {
       "name": "lv_btn_create",
@@ -1012,6 +1032,11 @@
       "bytes": "fd7ba5a9fd030091f30b00f9e01700f9e01740f99ec40594e0af01b9e01740f9"
     },
     {
+      "name": "stock_control_refresh",
+      "address": "0x53ed60",
+      "bytes": "fd7bbea9fd030091f30b00f9200807f000b02091000040391f00007101050054"
+    },
+    {
       "name": "main_refresh",
       "address": "0x51ebf8",
       "bytes": "fd7bbfa9fd03009127fcff975cfdff9724ffff977deaff97011c0012609a01d0"
@@ -1075,6 +1100,11 @@
       "name": "stock_refresh_udisk",
       "address": "0x52583c",
       "bytes": "fd7bbea9fd030091f35301a9409a01900080209100fcdf08001c001200000012"
+    },
+    {
+      "name": "stock_statusbar_refresh",
+      "address": "0x542b9c",
+      "bytes": "ff4304d1fd7b01a9fd430091f31300f9e01f00f9800702f00040199155020094"
     }
   ],
   "data": [
@@ -1107,6 +1137,11 @@
       "name": "auto_checking_status",
       "address": "0x385fc18",
       "symbol": "auto_checking_status"
+    },
+    {
+      "name": "stock_warning_label",
+      "address": "0x386f7f8",
+      "symbol": "_ZL13warning_label"
     }
   ],
   "sender_returns": [

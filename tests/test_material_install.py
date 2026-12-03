@@ -71,6 +71,22 @@ def snapshot(root):
             if p.is_file() and '.wmp-backup-' not in p.name}
 
 
+def test_preflight_checks_helper_inventory_without_publishing(tmp_path, monkeypatch):
+    import preflight
+    ctx, sftp, extra, _ = setup(tmp_path)
+    monkeypatch.setattr(preflight, 'material', lambda ctx: None)
+    material.preflight(ctx)
+    inventory = sftp.path(extra).with_name(material.file_ownership.FILENAME)
+    inventory.write_text('invalid inventory')
+    before = snapshot(tmp_path)
+
+    with pytest.raises(ValueError):
+        material.preflight(ctx)
+
+    assert snapshot(tmp_path) == before
+    assert sftp.publications == 0
+
+
 def test_upgrade_preserves_custom_settings_and_filament_data(tmp_path):
     ctx, sftp, extra, cfg = setup(tmp_path)
     before = snapshot(sftp.path(cfg).parent)
@@ -88,6 +104,35 @@ def test_fresh_install_creates_defaults(tmp_path):
     ctx, sftp, _, cfg = setup(tmp_path, existing=False)
     material.install(ctx)
     assert sftp.path(cfg).read_bytes() == (Path(material.SRC) / 'wm_material.cfg').read_bytes()
+
+
+@pytest.mark.parametrize('existing', [False, True])
+@pytest.mark.parametrize('failure', [None, 3])
+def test_helper_publication_preserves_other_manager_files_and_include_order(tmp_path, existing, failure):
+    """This qualifies helper publication only, not top-level owner admission."""
+    ctx, sftp, extra, cfg = setup(tmp_path, existing=existing, fail_publish=failure)
+    config_dir = sftp.path(cfg).parent
+    manager_dir = sftp.path(extra).parent / 'openace'
+    manager_dir.mkdir()
+    owned = {
+        manager_dir / '__init__.py': b'# installed manager package\n',
+        config_dir / 'printer.cfg': b'[include machine.cfg]\n[include openace*.cfg]\n[include wm_material.cfg]\n',
+        config_dir / 'openace.cfg': b'[openace]\n# user configuration\n',
+        config_dir / 'openace-user-data.json': b'{"preserve":"byte for byte"}\n',
+    }
+    for path, data in owned.items():
+        path.write_bytes(data)
+    before = snapshot(tmp_path)
+    if failure is None:
+        published = material.install(ctx, include_recovery=True)
+        assert published
+        assert all(sftp.path(change[0]) not in owned for change in published)
+        assert all(path.read_bytes() == data for path, data in owned.items())
+        material.rollback(ctx, published)
+    else:
+        with pytest.raises(OSError, match='injected publication failure'):
+            material.install(ctx, include_recovery=True)
+    assert snapshot(tmp_path) == before
 
 
 @pytest.mark.parametrize('existing', [False, True])
@@ -151,8 +196,28 @@ def test_helper_receipt_supports_config_failure_rollback(tmp_path):
     before = snapshot(tmp_path)
     changes = material.install(ctx, include_recovery=True, install_config=False)
     assert len(changes) == len(material.HELPERS) + 4  # Includes durable ownership.
+    assert any(change[0].endswith('/wmp_openace_tool_map_service.py') for change in changes)
+    assert all(not change[0].endswith('/wmp_openace_unit_removal_service.py') for change in changes)
     material.rollback(ctx, changes)
     assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize('name', ['wmp_openace_unit_removal_service.py', 'wmp_calibration_records.py'])
+def test_upgrade_preserves_owned_retired_helper_for_removal(tmp_path, name):
+    ctx, sftp, extra, _ = setup(tmp_path)
+    ownership = material.file_ownership
+    retired = sftp.path(extra).with_name(name)
+    retired.write_bytes(b'old installed WM+ helper')
+    inventory_path = retired.with_name(ownership.FILENAME)
+    inventory = ownership.load(None, {name})
+    ownership.install(inventory, name, None, retired.read_bytes(), 'material', {})
+    inventory_path.write_bytes(ownership.encode(inventory))
+
+    changes = material.install(ctx, install_config=False)
+    assert all(not change[0].endswith('/' + name) for change in changes)
+    assert retired.read_bytes() == b'old installed WM+ helper'
+    _, removals = material.release_helpers(ctx, 'material', dry_run=True)
+    assert name in removals and removals[name] is None
 
 
 def test_rollback_refuses_concurrent_edit_before_restoring_any_helpers(tmp_path):
@@ -164,52 +229,6 @@ def test_rollback_refuses_concurrent_edit_before_restoring_any_helpers(tmp_path)
     with pytest.raises(RuntimeError, match='Concurrent edit'):
         material.rollback(ctx, changes)
     assert snapshot(tmp_path) == before
-
-
-@pytest.mark.parametrize('existing',[False,True])
-@pytest.mark.parametrize('after_rename',[False,True])
-@pytest.mark.parametrize('publication_index',range(1, len(material.HELPERS) + 2))
-def test_process_loss_uses_prepublication_journal(tmp_path,monkeypatch,existing,after_rename,publication_index):
-    from test_deploy import deploy
-    from install_journal import Journal
-    ctx,sftp,_,_=setup(tmp_path/'printer',existing=existing)
-    before=snapshot(tmp_path/'printer')
-    journal=Journal(tmp_path/'install.json')
-    journal.create('printer','printer',['material']);journal.begin('material')
-    ctx.rollback_backend=SimpleNamespace(journal=journal)
-    ctx.host='printer';ctx.printing_now=lambda:False
-    rename=sftp.posix_rename
-    attempts=[]
-    def process_lost(source,destination):
-        attempts.append(destination)
-        if len(attempts)!=publication_index:
-            return rename(source,destination)
-        if after_rename:rename(source,destination)
-        raise SystemExit('installer process lost')
-    monkeypatch.setattr(sftp,'posix_rename',process_lost)
-    with pytest.raises(SystemExit):material.install(ctx)
-    saved=Journal(journal.path).load('printer','printer')
-    assert saved.value['inflight']=='material'
-    assert len(saved.recovery_receipts()[0][1])==(len(material.HELPERS) + (not existing) + 1)
-    monkeypatch.setattr(sftp,'posix_rename',rename)
-    monkeypatch.setattr(deploy.REGISTRY['material'],'rollback',material.rollback)
-    deploy.recover_installation(ctx,journal.path)
-    assert snapshot(tmp_path/'printer')==before
-    assert Journal(journal.path).load('printer','printer').value['state']=='restored'
-
-
-def test_undo_checkpoint_failure_prevents_helper_publication(tmp_path,monkeypatch):
-    from install_journal import Journal
-    ctx,sftp,_,_=setup(tmp_path/'printer')
-    before=snapshot(tmp_path/'printer')
-    journal=Journal(tmp_path/'install.json')
-    journal.create('printer','printer',['material']);journal.begin('material')
-    ctx.rollback_backend=SimpleNamespace(journal=journal)
-    def fail():raise OSError('checkpoint disk full')
-    monkeypatch.setattr(journal,'save',fail)
-    with pytest.raises(OSError,match='checkpoint disk full'):material.install(ctx)
-    assert sftp.publications==0
-    assert snapshot(tmp_path/'printer')==before
 
 
 def test_corrupt_backup_blocks_entire_helper_restore(tmp_path):
@@ -352,9 +371,13 @@ def test_installed_helpers_import_without_repository_fallback(tmp_path, package_
 
 
 def test_runtime_contract_matches_installable_helper_set():
-    import preload_bundle
+    import ast
     root = Path(material.ROOT)
-    assert set(preload_bundle.backend_helper_names(root)) == set(material.HELPERS) | {
+    tree = ast.parse((root / 'client-preload/unified-ui/native/runtime_inputs.py').read_text(encoding='utf-8'))
+    runtime = next(ast.literal_eval(node.value) for node in tree.body if isinstance(node, ast.Assign)
+                   and any(getattr(target, 'id', None) == 'RUNTIME_INPUTS' for target in node.targets))
+    names = {Path(name).name for name in runtime if name.startswith('klipper_extras/') and name.endswith('.py')}
+    assert names == set(material.HELPERS) | {
         'wmp_identification.py', 'wmp_recovery.py', 'wmp_case_light.py'}
 
 

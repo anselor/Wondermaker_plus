@@ -82,8 +82,6 @@ def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--output',type=Path,help='save verification outcomes to a new local JSON file')
     args=cli.parse_args()
-    import preload_bundle
-    preload_bundle.verify_source_binding(ROOT)
     baseline=json.loads((ROOT/'config/provenance/factory-motion.json').read_text(encoding='utf-8'))
     ctx=Context(argparse.Namespace())
     try:

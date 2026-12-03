@@ -29,28 +29,13 @@ def test_console_retry_retires_history_but_nested_error_aborts_tail(guarded_lega
         dispatcher.run_script('G28\nG1 X100')
     assert variables['fail_flag'] == -3
     assert 'move' not in events
-    generation = material._command_generation
+    generation = getattr(material, '_command_generation', 0)
     # Corrected current hardware, then a distinct user action, no secret reset.
     dispatcher.gcode_handlers['G28'] = lambda command: events.append('homed')
     dispatcher.run_script('G28')
     assert variables['fail_flag'] == 0 and events[-1] == 'homed'
     assert 'move' not in events
-    assert material._command_generation == generation
-
-
-@pytest.mark.parametrize('condition', ['running', 'contradictory', 'shutdown', 'quick_stop'])
-def test_fresh_retry_still_checks_current_conditions(guarded_legacy_dispatch, condition):
-    fixture, dispatcher, events, waiting, vendor = guarded_legacy_dispatch
-    material, objects, *unused = fixture
-    variables = historical_fault(material, objects)
-    objects['virtual_sdcard'].is_active = lambda: False
-    objects['virtual_sdcard'].is_cmd_from_sd = lambda: False
-    if condition == 'running': material.toolhead_operation = {'state': 'running'}
-    elif condition == 'contradictory': material._material_status()._attachment = lambda now: {'state': 'unknown'}
-    elif condition == 'quick_stop': material.printer.quick_stop_flag = True
-    else: material.printer.is_shutdown = lambda: True
-    with pytest.raises(ValueError): material._begin_explicit_physical_action('console motion')
-    assert variables['fail_flag'] == -3 and not events
+    assert getattr(material, '_command_generation', 0) == generation
 
 
 def test_stationary_unlock_can_address_current_attachment_disagreement(guarded_legacy_dispatch):
@@ -100,26 +85,6 @@ def test_top_level_calibration_retry_has_fresh_boundary(guarded_legacy_dispatch,
     assert variables['fail_flag'] == 0 and events == [command]
 
 
-def test_filament_preview_keeps_history_but_strict_execution_context_does_not(service_material):
-    material, objects, states = service_material
-    states['save_variables']['variables']['fail_flag'] = -3
-    plan = material._filament_plan(2, 'load', 1)
-    assert plan['head'] == 'h2'
-    assert states['save_variables']['variables']['fail_flag'] == -3
-    with pytest.raises(ValueError, match='fail_flag'):
-        material._service_context(2, 1)
-
-
-def test_current_console_refusal_is_vendor_command_error(guarded_legacy_dispatch):
-    fixture, dispatcher, events, waiting, vendor = guarded_legacy_dispatch
-    material, objects, *unused = fixture
-    historical_fault(material, objects)
-    material.toolhead_operation = {'state': 'running'}
-    with pytest.raises(vendor.CommandError, match='current physical operation'):
-        dispatcher.run_script('G28')
-    assert not events
-
-
 @pytest.mark.parametrize('action', ['take', 'dock'])
 def test_fresh_managed_retry_after_repeated_physical_failure(toolhead_material, action):
     from test_wm_material import toolhead_command
@@ -146,34 +111,3 @@ def test_fresh_managed_retry_after_repeated_physical_failure(toolhead_material, 
     assert material.toolhead_operation['state'] == 'complete' and variables['fail_flag'] == 0
     assert scripts.count('_CHANGE_TOOL T=2' if action == 'take' else 'PARK_CURRENT_TOOL') == 2
 
-
-@pytest.mark.parametrize('history', [-3, -2, None])
-def test_recovery_review_reads_history_without_clearing_it(native_recovery_request, history):
-    import json
-    fixture, request, checkpoint = native_recovery_request
-    material, objects, states, calls, review, unused, timers, body, mutex = fixture
-    variables = objects['save_variables'].values['variables']
-    if history is None: variables.pop('fail_flag', None)
-    else: variables['fail_flag'] = history
-    states['wmp_recovery']['calibration_failed'] = 'old calibration failed'
-    material._recovery_review_service()._recovery_request_review(json.dumps(request).encode().hex())
-    assert variables.get('fail_flag') == history and not calls
-    result = material._recovery_review_service()._consume_recovery_request(json.dumps(request).encode().hex())
-    assert result['state'] == 'complete' and variables['fail_flag'] == 0
-
-
-def test_recovery_new_failure_after_admission_is_not_cleared(native_recovery_request):
-    import json
-    fixture, request, checkpoint = native_recovery_request
-    material, objects, states, calls, review, unused, timers, body, mutex = fixture
-    variables = objects['save_variables'].values['variables']
-    variables['fail_flag'] = -3
-    original = objects['gcode'].run_script_from_command
-    def dispatch(script):
-        original(script)
-        if script == '_WMP_RECOVERY_BEGIN': variables['fail_flag'] = -3
-    objects['gcode'].run_script_from_command = dispatch
-    with pytest.raises(ValueError, match='fault state changed'):
-        material._recovery_review_service()._consume_recovery_request(json.dumps(request).encode().hex())
-    assert variables['fail_flag'] == -3
-    assert '_WMP_HOME_Z_BOTTOM' not in calls and not body

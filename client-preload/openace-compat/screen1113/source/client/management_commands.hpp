@@ -64,9 +64,89 @@ inline std::string fields_clause(const json&fields,const std::set<std::string>&n
   out+=" "+key+"="+value;
  }return out;
 }
+inline const json& editor_slot(const json&editor,const json&address){
+ const auto&slots=editor.at("units").at(exact_text(address,"unit")).at("slots");
+ const auto index=exact_integer(address,"slot",3);
+ for(const auto&slot:slots)if(slot.value("index",-1)==index)return slot;
+ throw std::runtime_error("ACE slot changed; reopen the editor.");
+}
+inline const json& editor_filament(const json&editor,const json&address){
+ if(address.contains("unit"))return editor_slot(editor,address).at("filament");
+ return editor.at("heads").at(exact_text(address,"head")).at("filament");
+}
+
+inline std::string editor_command(const json&editor,const json&r){
+ if(editor.value("write_fence",json())!=json(1))throw std::runtime_error("Editor writes are unavailable.");
+ const auto&fence=r.at("editor_fence");
+ if(fence.at("session")!=editor.at("session")||fence.at("revision")!=editor.at("revision"))
+  throw std::runtime_error("Editor data changed; reopen and review.");
+ const auto session=exact_text(fence,"session");
+ const auto&revision=fence.at("revision");
+ if(session.empty()||session.size()>19||session.find_first_not_of("0123456789")!=std::string::npos||
+    !revision.is_number_integer()||revision<0)throw std::runtime_error("Invalid editor context.");
+ const auto action=exact_text(r,"action");
+ std::string out;
+ if(action=="unit_rename"){
+  known_keys(r,{"action","unit","name","editor_fence"});
+  const auto unit=exact_text(r,"unit");
+  if(!editor.at("units").contains(unit))throw std::runtime_error("ACE unit changed; reopen the editor.");
+  out="OPENACE_RENAME_UNIT UNIT="+safe_gcode_literal(unit)+" NAME="+safe_gcode_literal(exact_text(r,"name"));
+ }else if(action=="unit_add"){
+  known_keys(r,{"action","unit","context","editor_fence"});
+  const auto unit=exact_text(r,"unit");
+  if(editor.at("units").contains(unit))throw std::runtime_error("ACE unit name is already in use.");
+  const auto target=exact_text(r,"context");
+  const json*found=nullptr;
+  for(const auto&candidate:editor.at("candidates")){
+   if(candidate.value("device","")!=target||!candidate.value("claimed_by",json()).is_null())continue;
+   if(found)throw std::runtime_error("Ambiguous ACE candidate.");
+   found=&candidate;
+  }
+  if(!found)throw std::runtime_error("ACE candidate changed; scan again.");
+  out="OPENACE_UNIT_ADD UNIT="+safe_gcode_literal(unit);
+  if(found->value("usb_serial",json()).is_string()&&!found->at("usb_serial").get_ref<const std::string&>().empty())
+   out+=" USB_SERIAL="+safe_gcode_literal(exact_text(*found,"usb_serial"));
+  else out+=" USB_PATH="+safe_gcode_literal(exact_text(*found,"usb_path"));
+ }else if(action=="unit_accept"){
+  known_keys(r,{"action","unit","editor_fence"});
+  const auto unit=exact_text(r,"unit");
+  if(editor.at("units").at(unit).value("replacement",false)!=true)throw std::runtime_error("No replacement is available.");
+  out="OPENACE_UNIT_ACCEPT UNIT="+safe_gcode_literal(unit);
+ }else if(action=="set_filament"){
+  known_keys(r,{"action","head","unit","slot","fields","editor_fence"});
+  const auto&prior=editor_filament(editor,r);
+  if(r.contains("unit")){
+   if(r.contains("head"))throw std::runtime_error("Choose a slot or a head.");
+   out="OPENACE_SET_FILAMENT UNIT="+safe_gcode_literal(exact_text(r,"unit"))+" SLOT="+std::to_string(exact_integer(r,"slot",3));
+  }else out="OPENACE_SET_FILAMENT HEAD="+safe_gcode_literal(exact_text(r,"head"));
+  const auto&fields=r.at("fields");
+  known_keys(fields,{"material","color","vendor","nozzle_temp"});
+  auto color=exact_text(fields,"color");
+  if(color.size()==7&&color.front()=='#')color.erase(0,1);
+  if(color.size()!=6||color.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)
+   throw std::runtime_error("Enter a six-digit filament color.");
+  const auto temperature=exact_integer(fields,"nozzle_temp",350);
+  if(!temperature)throw std::runtime_error("Enter a loading temperature from 1 to 350 C.");
+  out+=" MATERIAL="+safe_gcode_literal(exact_text(fields,"material"))+" COLOR="+color+
+       " TEMP="+std::to_string(temperature)+" VENDOR="+safe_gcode_literal(exact_text(fields,"vendor"));
+  if(prior.is_object()){
+   if(prior.value("bed",0)>0)out+=" BED="+std::to_string(exact_integer(prior,"bed",150));
+   if(prior.value("spool_id",json()).is_number_integer())out+=" SPOOL_ID="+std::to_string(exact_integer(prior,"spool_id",2147483647));
+   if(prior.value("vendor","")==fields.at("vendor")){
+    for(const auto&item:{std::make_pair("line","LINE"),{"color_name","COLOR_NAME"}})
+     if(!prior.value(item.first,"").empty())out+=" "+std::string(item.second)+"="+safe_gcode_literal(exact_text(prior,item.first));
+   }
+  }
+ }else throw std::runtime_error("This edit is unavailable.");
+ out+=" EXPECT_SESSION="+session+" EXPECT_REVISION="+revision.dump();
+ if(out.size()>384)throw std::runtime_error("Editor command is too large.");
+ return out;
+}
+
 // Typed fixed command vocabulary. No arbitrary command field, physical prepare,
 // DONE, RECOVER, movement, reset-budget, approval or calibration-import action.
 inline std::string management_command(const json&status,const json&r){
+ if(r.contains("editor_fence"))return editor_command(status.at("editor"),r);
  if(!status.is_object()||!status.contains("management")||!status["management"].is_object())throw std::runtime_error("Management is unavailable");
  const auto&m=status["management"];
  if(!management_capability(m,"version"))throw std::runtime_error("Unsupported management version");

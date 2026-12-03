@@ -8,6 +8,7 @@ import sys
 from types import SimpleNamespace as NS
 
 import pytest
+from conftest import fake_client, published_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -133,12 +134,13 @@ def test_transactional_override_requires_guard(tmp_path):
     outputs={'libwmp_wifi-fix.so':{'file':source.name,'sha256':pb.digest(source)}}
     (stage/'outputs.json').write_text(json.dumps(outputs))
     with pytest.raises(ValueError,match='head-config-guard.*missing'):
-        pb.publish_stage(stage,lib,drop,require_guard=True)
+        pb.publish_stage(stage,lib,drop,require_guard=True,client=fake_client(stage.parent))
     assert not drop.exists() and not list(lib.iterdir())
     outputs['libwmp_head-config-guard.so']=outputs['libwmp_wifi-fix.so']
     (stage/'outputs.json').write_text(json.dumps(outputs))
-    pb.publish_stage(stage,lib,drop,require_guard=True)
-    assert 'WMP_REQUIRE_HEAD_CONFIG_GUARD=1' in drop.read_text()
+    pb.publish_stage(stage,lib,drop,require_guard=True,client=fake_client(stage.parent))
+    assert published_environment(lib)['WMP_REQUIRE_HEAD_CONFIG_GUARD']=='1'
+    assert 'WMP_REQUIRE_HEAD_CONFIG_GUARD' not in drop.read_text()
 
 
 def test_guard_failure_blocks_activation_success(monkeypatch):

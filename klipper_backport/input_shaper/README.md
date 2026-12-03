@@ -111,6 +111,12 @@ A `FIRMWARE_RESTART` is not sufficient: it does not reload Python modules.
 `uninstall` restores the recorded stock files byte for byte and restarts the
 service. Klipper rebuilds the stock C helper during that start.
 
+If `~/wmp-shaper-backport/` is missing, `uninstall` restores the vendor System
+1.1.13 copies bundled in `stock-1.1.13/`, but only when each of the six files is
+stock or exactly the WM+ backport and the vendor `toolhead.py` and
+`chelper/__init__.py` are the 1.1.13 versions. Otherwise it refuses and names the
+files to restore from the vendor firmware package.
+
 ## Vendor firmware updates
 
 A vendor update overwrites `~/klipper`. Afterwards `status` reports `stock`.

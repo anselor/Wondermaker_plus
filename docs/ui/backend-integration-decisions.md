@@ -1,5 +1,10 @@
 # Native screen backend integration decisions
 
+For current wiring and remaining contracts, use
+[openACE release readiness](openace-release-readiness.md). In particular,
+external Load and built-in-material identity editing now have implementations;
+the earlier gaps recorded below are historical.
+
 Review date: 2026-10-31. This is a source review of the adjacent openACE
 checkout, not evidence of the version installed on the printer. No commands were
 sent and no printer state was changed.

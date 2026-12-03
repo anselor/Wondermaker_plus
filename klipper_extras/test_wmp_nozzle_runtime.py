@@ -81,8 +81,8 @@ def test_newest_save_wins_and_saved_file_change_retires_pending(rig):
     rig.saved['extruder'] = .4
     rig.state['state'] = 'standby'
     rig.runtime._tick(5.)
-    assert rig.extruder.nozzle_diameter == .8 and not rig.runtime.pending
-    assert 'changed' in rig.runtime.errors['extruder']
+    # The value saved now is applied, even if it changed after the edit.
+    assert rig.extruder.nozzle_diameter == .4 and not rig.runtime.pending
 
 
 def test_flush_failure_is_diagnostic_and_explicit_save_retries(rig):

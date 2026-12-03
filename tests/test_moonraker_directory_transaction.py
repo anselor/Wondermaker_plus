@@ -15,6 +15,12 @@ SOURCE = (Path(__file__).parent / 'fixtures/moonraker_directory_compat.py').read
 TARGET_NAME = 'file_manager.py'
 
 
+def transition(target, directory, restore=False):
+    """Publish or restore under the receipt lock, as the Moonraker component does."""
+    with tx.locked(target, directory) as (target, directory):
+        return tx.publish(target, directory, restore)
+
+
 @pytest.fixture(autouse=True, params=('directory', 'http-error'))
 def patch_recipe(request, monkeypatch):
     if request.param == 'http-error':
@@ -35,13 +41,13 @@ def test_install_reinstall_and_restore_preserve_mode(tmp_path):
     target, state = setup(tmp_path)
     record = tx.prepare(target, state)
     assert tx.status(target, state) == 'original'
-    assert tx.transition(target, state)
+    assert transition(target, state)
     assert tx.prepare(target, state) == record
-    assert not tx.transition(target, state)
+    assert not transition(target, state)
     assert tx.status(target, state) == 'installed'
     assert target.stat().st_mode & 0o777 == 0o640
-    assert tx.transition(target, state, restore=True)
-    assert not tx.transition(target, state, restore=True)
+    assert transition(target, state, restore=True)
+    assert not transition(target, state, restore=True)
     assert target.read_bytes() == SOURCE
 
 
@@ -51,12 +57,12 @@ def test_changed_source_and_corrupt_backup_are_preserved(tmp_path):
     target.write_bytes(b'operator edit')
     for restore in (False, True):
         with pytest.raises(ValueError, match='changed Moonraker'):
-            tx.transition(target, state, restore=restore)
+            transition(target, state, restore=restore)
     assert target.read_bytes() == b'operator edit'
     target.write_bytes(SOURCE)
     (state / 'original.py').write_bytes(b'bad backup')
     with pytest.raises(ValueError, match='integrity'):
-        tx.transition(target, state)
+        transition(target, state)
     assert target.read_bytes() == SOURCE
 
 
@@ -70,7 +76,7 @@ def test_linked_target_and_foreign_receipt_are_refused(tmp_path):
     other = tmp_path / 'other.py'
     other.write_bytes(SOURCE)
     with pytest.raises(ValueError, match='foreign'):
-        tx.transition(other, state)
+        transition(other, state)
     assert other.read_bytes() == SOURCE
 
 
@@ -89,7 +95,7 @@ def interrupted(source,destination):
   Path(sys.argv[4]).write_text('published')
   while True:time.sleep(.1)
 os.replace=interrupted
-tx.transition(sys.argv[2],sys.argv[3])
+with tx.locked(sys.argv[2],sys.argv[3]) as (t,d):tx.publish(t,d,False)
 '''
     child = subprocess.Popen([sys.executable, '-c', script, str(TOOLS), str(target), str(state), str(marker)])
     try:
@@ -99,10 +105,11 @@ tx.transition(sys.argv[2],sys.argv[3])
         assert marker.exists()
         # A live installer still holds the receipt lock, even after publishing.
         with pytest.raises(BlockingIOError):
-            tx.transition(target, state, restore=True)
+            transition(target, state, restore=True)
         child.kill()
         assert child.wait(timeout=5) == -signal.SIGKILL
-        recover = 'import sys;sys.path.insert(0,sys.argv[1]);import moonraker_directory_transaction as t;assert t.transition(sys.argv[2],sys.argv[3],restore=True)'
+        recover = ('import sys;sys.path.insert(0,sys.argv[1]);import moonraker_directory_transaction as t\n'
+                   'with t.locked(sys.argv[2],sys.argv[3]) as (a,b):assert t.publish(a,b,True)')
         subprocess.run([sys.executable, '-c', recover, str(TOOLS), str(target), str(state)], check=True)
         assert target.read_bytes() == SOURCE
     finally:
@@ -121,7 +128,7 @@ def test_edit_during_staging_is_not_overwritten(tmp_path, monkeypatch):
         return original_fsync(fd)
     monkeypatch.setattr(tx.os, 'fsync', editing_fsync)
     with pytest.raises(ValueError, match='changed during publication'):
-        tx.transition(target, state)
+        transition(target, state)
     assert target.read_bytes() == b'operator changed while upload was syncing'
 
 
@@ -132,7 +139,7 @@ def test_adopt_reviewed_live_patch_from_original_backup(tmp_path):
     target.write_text(tx.reviewed_candidate(target, SOURCE.decode()))
     tx.prepare(target, state, original_backup=original)
     assert tx.status(target, state) == 'installed'
-    assert tx.transition(target, state, restore=True)
+    assert transition(target, state, restore=True)
     assert target.read_bytes() == SOURCE
 
 
@@ -151,7 +158,7 @@ def test_unrelated_backup_cannot_authorize_source_replacement(tmp_path):
 def test_supported_current_original_gets_new_baseline_preserving_other_edits(tmp_path, previously_installed):
     target,state=setup(tmp_path)
     old=tx.prepare(target,state)
-    if previously_installed: tx.transition(target,state)
+    if previously_installed: transition(target,state)
     updated=SOURCE+b'\n# Unrelated vendor/operator change preserved byte for byte.\n'
     target.write_bytes(updated)
     new=tx.prepare(target,state)
@@ -160,9 +167,9 @@ def test_supported_current_original_gets_new_baseline_preserving_other_edits(tmp
     archives=list(state.glob('retired-*'))
     assert len(archives)==1
     assert tx.load_record(target, archives[0])[0]==old
-    tx.transition(target,state)
+    transition(target,state)
     assert target.read_bytes().endswith(updated.splitlines(keepends=True)[-1])
-    tx.transition(target,state,restore=True)
+    transition(target,state,restore=True)
     assert target.read_bytes()==updated
 
 
@@ -193,6 +200,6 @@ def test_interrupted_rebaseline_preserves_archive_and_live_current_source(tmp_pa
     assert tx.load_record(target,next(state.glob('retired-*')))[0]==old
     monkeypatch.setattr(tx,'atomic_write',write)
     tx.prepare(target,state)
-    tx.transition(target,state)
-    tx.transition(target,state,restore=True)
+    transition(target,state)
+    transition(target,state,restore=True)
     assert target.read_bytes()==updated

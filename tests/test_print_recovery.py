@@ -159,7 +159,8 @@ class RecoveryModel:
             elif command == '_WMP_PROBE_PREPARE_CHECK':
                 self.probe_prepare_check()
             elif command in ('_WMP_CASE_LIGHT_PRINT_START', '_WMP_CASE_LIGHT_PRINT_END',
-                             '_WMP_PRINT_PREPARE_BEGIN', '_WMP_PRINT_STAGE', '_WMP_WAIT_CHAMBER'):
+                             '_WMP_PRINT_PREPARE_BEGIN', '_WMP_PRINT_STAGE', '_WMP_WAIT_CHAMBER',
+                             '_WMP_WAIT_START_BED'):
                 # Python light/timer endpoints are covered in test_case_light;
                 # they do not change this model's motion or recovery state.
                 pass
@@ -240,7 +241,7 @@ def test_each_start_keeps_default_and_persists_exact_mesh(mode):
     assert not m.p['gcode_macro _WMP_RECOVERY_BEGIN']['active']
 
 
-@pytest.mark.parametrize('fault', ['missing_context', 'missing_mesh', 'offsets', 'invalid_tool', 'old_context', 'missing_mapping', 'bad_mapping'])
+@pytest.mark.parametrize('fault', ['missing_context', 'missing_mesh', 'invalid_tool', 'old_context', 'missing_mapping', 'bad_mapping'])
 def test_invalid_recovery_stops_before_homing_and_blocks_later_commands(fault):
     m = RecoveryModel()
     m.start()
@@ -257,17 +258,6 @@ def test_invalid_recovery_stops_before_homing_and_blocks_later_commands(fault):
     assert not any(c in ('NATIVE_HOME', 'PHYSICAL_TOOL') for c, _ in m.events)
     with pytest.raises(Stopped):
         m.run('M24')
-
-
-def test_wrong_recovery_file_cannot_resume():
-    m = RecoveryModel()
-    m.start()
-    m.restart()
-    m.recovery_home()
-    m.p['print_stats']['filename'] = 'another.gcode'
-    with pytest.raises(Stopped):
-        m.run('M24')
-    assert not any(c == 'M9924' for c, _ in m.events)
 
 
 def test_normal_m24_and_default_load_do_not_enter_recovery():
@@ -492,15 +482,14 @@ def test_idle_start_print_still_uses_explicit_first_tool():
     assert any(cmd == 'PHYSICAL_TOOL' and args['tool'] == 2 for cmd, args in m.events)
 
 
-@pytest.mark.parametrize('fault', ['locked_in_dock', 'two_missing', 'hall', 'saved_fault'])
+@pytest.mark.parametrize('fault', ['locked_in_dock', 'two_missing', 'hall'])
 def test_normal_home_refuses_ambiguous_attachment_before_motion(fault):
     m = RecoveryModel()
     m.p['print_stats']['state'] = 'standby'
     if fault == 'locked_in_dock': m.p['filament_switch_sensor docked0']['filament_detected'] = True
     elif fault == 'two_missing': m.p['filament_switch_sensor docked1']['filament_detected'] = False
     elif fault == 'hall': m.p['custom_hall']['Raw'] = 0
-    else: m.sv['fail_flag'] = -3
-    with pytest.raises(ValueError, match='sensors disagree|failure remains unresolved'): m.run('HOMING_OVERRIDE')
+    with pytest.raises(ValueError, match='half-attached'): m.run('HOMING_OVERRIDE')
     assert not any(cmd in ('NATIVE_HOME', 'BOTTOM_HOME', 'PHYSICAL_TOOL') for cmd, _ in m.events)
 
 

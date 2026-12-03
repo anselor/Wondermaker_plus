@@ -209,7 +209,8 @@ class NozzleSettings:
         # The caller adds active runtime settings to its returned dictionaries.
         return {head: dict(values) for head, values in heads.items()}, revision
 
-    def save(self, head, diameter, material, expected):
+    def save(self, head, diameter, material, expected=None):
+        """Save what the person entered; ``expected`` (old editor revision) is not compared."""
         if type(head) is not int or head not in range(4):
             raise ValueError("Invalid physical head")
         if type(diameter) not in (int, float) or diameter not in DIAMETERS or material not in MATERIALS:
@@ -218,12 +219,10 @@ class NozzleSettings:
                               "diameter=%s" % repr(diameter)[:80] if diameter not in DIAMETERS else
                               "material=%s" % repr(material)[:80]))
         config, ini = _read(self.config_path), _read(self.ini_path)
-        if _revision(config, ini) != expected:
-            raise ValueError("Nozzle settings changed; reopen the editor")
         # An auto-saved override would win over the edited main value after
         # restart. Do not report a successful change which cannot take effect.
         if re.search(r"(?m)^#\*#\s*nozzle_diameter\s*[:=]", config):
-            raise ValueError("Nozzle diameter has an auto-saved override")
+            raise ValueError("A nozzle_diameter saved at the end of printer.cfg (#*# block) overrides this setting. Remove that line, then save again.")
         section = "extruder" + (str(head) if head else "")
         current_diameter = _value(config, section, "nozzle_diameter", ":")
         current_material = _value(ini, "nozzle", "type%d" % head, "=")
@@ -237,8 +236,6 @@ class NozzleSettings:
         changes = [(self.config_path, config, changed_config), (self.ini_path, ini, changed_ini)]
         try:
             for path, before, after in changes:
-                if _read(path) != before:
-                    raise ValueError("Nozzle configuration changed during save")
                 if after != before:
                     _atomic(path, after)
             if any(_read(path) != after for path, before, after in changes):

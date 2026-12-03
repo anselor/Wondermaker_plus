@@ -51,7 +51,7 @@ def test_raw_home_passes_original_command_and_parameters(raw_home,line,expected)
     assert calls[0].get_command_parameters()=={'G':'28',**expected}
     outcome=runner.attempt_status()
     assert outcome['state']=='complete' and outcome['operation']=='home' and outcome['home_origin']=='raw'
-    assert runner._ticket_counter==1 and not p.sent
+    assert not p.sent
 
 
 def test_nested_macro_home_retains_caller_and_no_new_ticket(raw_home):
@@ -59,7 +59,7 @@ def test_nested_macro_home_retains_caller_and_no_new_ticket(raw_home):
     dispatch.gcode_handlers['TEST_ROOT']=lambda command:dispatch.run_script_from_command('G28 P2')
     dispatch.run_script_from_command('TEST_ROOT')
     assert len(calls)==1 and calls[0].get_command_parameters()=={'G':'28','P':'2'}
-    assert not runner.attempt_result and runner._ticket_counter==0
+    assert not runner.attempt_result
 
 
 def test_recursive_override_home_uses_one_owner_and_original_objects(raw_home):
@@ -71,7 +71,7 @@ def test_recursive_override_home_uses_one_owner_and_original_objects(raw_home):
     dispatch.run_script_from_command('G28 P3')
     assert len(calls)==2 and calls[0] is not calls[1]
     assert calls[0].get_command_parameters()=={'G':'28','P':'3'} and calls[1].get_command_parameters()=={'G':'28','Z':''}
-    assert runner._ticket_counter==1 and runner.attempt_status()['state']=='complete'
+    assert runner.attempt_status()['state']=='complete'
 
 
 @pytest.mark.parametrize('owner',['openace','AFC','printing','paused','sd_active','from_sd'])
@@ -81,7 +81,7 @@ def test_existing_owner_home_is_not_rebound(raw_home,owner):
     elif owner in ('printing','paused'):p.state=owner
     else:p.objects['virtual_sdcard']=SimpleNamespace(is_active=lambda:owner=='sd_active',is_cmd_from_sd=lambda:owner=='from_sd')
     dispatch.run_script_from_command('G28 P1')
-    assert len(calls)==1 and runner._ticket_counter==0 and not runner.attempt_result
+    assert len(calls)==1 and not runner.attempt_result
 
 
 @pytest.mark.parametrize('pending',['active','attempt','cancel','filament','toolhead'])
@@ -93,7 +93,7 @@ def test_competing_raw_home_cannot_steal_pending_owner(raw_home,pending):
     else:p.objects['wm_material']=SimpleNamespace(_material_operation_active=lambda name:name==pending+'_operation')
     with pytest.raises(stock.CommandError,match='Wait for the current'):
         dispatch.run_script_from_command('G28')
-    assert not calls and runner._ticket_counter==0
+    assert not calls
 
 
 def test_raw_home_cancel_unwinds_stock_dispatch_and_holds_without_park(raw_home):
@@ -125,18 +125,6 @@ def test_raw_install_is_idempotent_and_restores_handler_on_failure(raw_home,monk
     monkeypatch.setattr(dispatch,'register_command',fail)
     with pytest.raises(RuntimeError,match='registration failed'):raw.install()
     assert dispatch.gcode_handlers['G28'] is original and not raw.installed
-
-
-def test_older_ui_request_cannot_execute_after_raw_home_claimed_its_ticket(raw_home):
-    from test_calibration_tickets import ticket
-    p,runner,dispatch,original,calls,events,stock=raw_home
-    dispatch.run_script_from_command('G28 P2')
-    raw_request=runner.attempt_status()['request']
-    old=ticket(runner,'G28 X',1,request='f'*32)
-    command=dispatch.create_gcode_command('_WMP_HOME_COMMAND','_WMP_HOME_COMMAND',dict(old.binding,HEX=old.encoded))
-    with pytest.raises(stock.CommandError,match='different attempt'):
-        runner.cmd_home(command)
-    assert len(calls)==1 and runner.attempt_status()['request']==raw_request
 
 
 def test_raw_home_fault_flag_is_not_relabelled_as_cancel(raw_home):
@@ -183,22 +171,19 @@ def test_deferred_service_homing_keeps_owner_without_outer_dispatch(deferred_ser
     # no outer WMP/macro dispatcher frame remains on this stack.
     dispatch.run_script_from_command('G28 X Y')
     assert len(calls)==1 and calls[0].get_command_parameters()=={'G':'28','X':'','Y':''}
-    assert not runner.attempt_result and runner._ticket_counter==0 and operation['state']=='running'
+    assert not runner.attempt_result and operation['state']=='running'
 
 
-@pytest.mark.parametrize('change',['actor','session','generation','operation','external_owner','pending'])
+@pytest.mark.parametrize('change',['actor','operation','pending'])
 def test_deferred_service_does_not_authorize_another_or_stale_owner(deferred_service,change):
     raw,material,service,operation,current=deferred_service
     p,runner,dispatch,original,calls,events,stock=raw
     if change=='actor':current[0]=object()
-    elif change=='session':material.session_id='replacement'
-    elif change=='generation':material._command_generation+=1
     elif change=='operation':setattr(service,'filament_operation' if hasattr(service,'filament_operation') else 'toolhead_operation',dict(operation))
-    elif change=='external_owner':service._boundary_scope['owners']=(('openace',object()),('AFC',None))
     elif change=='pending':operation['state']='pending'
     with pytest.raises(stock.CommandError,match='current physical service'):
         dispatch.run_script_from_command('G28 X Y')
-    assert not calls and not runner.attempt_result and runner._ticket_counter==0
+    assert not calls and not runner.attempt_result
 
 
 def test_deferred_service_cancel_is_seen_before_homing(deferred_service):

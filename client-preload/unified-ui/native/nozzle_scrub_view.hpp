@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <cmath>
+#include <cstdio>
 #include "nozzle_scrub_flow.hpp"
 #include <cmath>
 #include <cstdio>
@@ -167,6 +169,14 @@ inline unsigned nozzle_scrub_row_columns(const ScrubView& v) { return v.state ==
 // Height of rows rows in columns columns, filled column by column.
 inline int nozzle_scrub_rows_height(std::size_t rows, unsigned columns) {
  return nozzle_scrub_row_height * int((rows + columns - 1) / columns);
+}
+inline void nozzle_scrub_probe_height(ScrubView& view,const Json& data) {
+ if(view.state!=ScrubState::Prepare||!data.value("fresh",false))return;
+ const auto height=data.value("xy_probe_height",Json());
+ if(!height.is_number()||!std::isfinite(height.get<double>()))return;
+ char caption[96];
+ std::snprintf(caption,sizeof(caption),"X/Y side-probing base height %.3f mm",height.get<double>());
+ view.note=caption;
 }
 inline Json nozzle_scrub_panel_view(const ScrubView& v) {
  const bool decisions = v.state == ScrubState::Prepare || v.state == ScrubState::Recheck;

@@ -64,9 +64,11 @@ def test_inactive_head_cannot_pause_other_head(head):
     ('printing', False), ('paused', True), ('standby', False),
 ])
 def test_reinsertion_cancels_timer_without_autoload(head, state, paused):
+    # Outside printing the screen gets a quiet notice instead of a stock auto-load.
+    notice = [] if state == 'printing' else [f'_WMP_FILAMENT_INSERT_NOTICE HEAD={head}']
     assert render(head, 'insert_gcode', state=state, paused=paused,
                   present=True) == [
-        f'UPDATE_DELAYED_GCODE ID=delayed_pause{head} DURATION=0']
+        f'UPDATE_DELAYED_GCODE ID=delayed_pause{head} DURATION=0'] + notice
 
 
 @pytest.mark.parametrize('head', range(4))

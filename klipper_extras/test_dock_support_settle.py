@@ -42,7 +42,7 @@ def test_persistent_false_or_unknown_never_unlocks(pickup,value):
     assert error.value.wmp_toolchange_fault==(-3,'dock_sensor')
 
 
-@pytest.mark.parametrize('change',['generation','stop','session'])
+@pytest.mark.parametrize('change',['stop'])
 def test_retired_observation_never_unlocks_or_publishes_failure(pickup,change):
     obj,cmd,clock,sensor,saved,reactor=pickup
     sensor['filament_detected']=False

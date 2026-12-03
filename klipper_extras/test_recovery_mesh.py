@@ -45,6 +45,12 @@ def mesh_machine():
     mesh.printer = printer
     material = WMMaterial.__new__(WMMaterial)
     material.printer = printer
+    def load_saved_mesh(bed_mesh, saved):
+        # Stands in for rebuilding the saved ZMesh: offsets start from zero.
+        calls.append('LOAD SAVED MESH')
+        grid.mesh_offsets = [0., 0.]
+        mesh.tool_offset = 0.
+    material._execution_evidence()._load_checkpoint_mesh = load_saved_mesh
     return material, mesh, machine, calls, namespace
 
 
@@ -53,7 +59,7 @@ def test_restore_runtime_offsets_and_fade_matches_vendor_inverse(mesh_machine, z
     material, mesh, machine, calls, namespace = mesh_machine
     factor = mesh.get_z_factor(z)
     machine[2] = z + factor * .2 + (1. - factor) * .1
-    execution = {'mesh_fingerprint': material._recovery_mesh_fingerprint(),
+    execution = {'mesh': {'points': [[.2, .2], [.2, .2]], 'mesh_params': {}},
                  'mesh_offsets': [2., -3., .5], 'parser_position': [10., 20., z, 8.],
                  'machine_position': list(machine)}
     assert material._restore_recovery_mesh(execution, lambda: None)
@@ -61,7 +67,7 @@ def test_restore_runtime_offsets_and_fade_matches_vendor_inverse(mesh_machine, z
     assert namespace['get_position'](mesh) == pytest.approx(execution['parser_position'])
     assert mesh.get_mesh().mesh_offsets == [2., -3.]
     assert mesh.tool_offset == .5
-    assert calls == ['BED_MESH_PROFILE_BASE LOAD=wmp_print', 'BED_MESH_OFFSET X=2 Y=-3 ZFADE=0.5']
+    assert calls == ['LOAD SAVED MESH', 'BED_MESH_OFFSET X=2 Y=-3 ZFADE=0.5']
 
 
 @pytest.mark.parametrize('offsets', [None, [], [0., 0.], [0., 0., float('nan')], [0., 0., True]])

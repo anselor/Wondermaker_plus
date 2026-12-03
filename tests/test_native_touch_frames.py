@@ -8,7 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / 'analysis/fw_1.1.13_payload/root/home/t13dp/TM_T1/bin/client'
-CANDIDATE = ROOT / 'analysis/unified-ui-native/libwmp_unified_screen_candidate.so'
+CANDIDATE = ROOT / 'client-preload/unified-screen1113/screen.so'  # the packaged screen
 ENTRY, DISPATCH, READ, EXIT = 0x73ca44, 0x73ca58, 0x446340, 0x900000
 DRIVER, DATA = 0x20000000, 0x20000300
 

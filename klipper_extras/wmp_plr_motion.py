@@ -4,9 +4,13 @@
 Runs only through explicitly admitted continuation stages. Shared attempt state
 and cancellation are supplied by the coordinator; this module adds no new gates."""
 import copy
-import json
 import logging
 import math
+
+try:
+    from .wmp_filament_types import saved_purge_position, saved_dock_lane_y, purge_route
+except ImportError:
+    from wmp_filament_types import saved_purge_position, saved_dock_lane_y, purge_route
 
 class RecoveryMotion:
     def __init__(self, material):
@@ -140,13 +144,12 @@ class RecoveryMotion:
         """Initial owned preparation stages, not a complete recovery procedure."""
         review = copy.deepcopy(review)
         execution, admitted = review["execution"], review["machine"]
-        self.material._verify_recovery_native_selection(review)
-        job_bytes = self.material._recovery_read_bytes(self.material._recovery_job_path(), 65536)
-        if self.material._recovery_fingerprint(job_bytes) != execution["job_fingerprint"]:
-            raise ValueError("Recovery job changed before preparation")
-        record = json.loads(job_bytes)
-        if self.material._recovery_clearance_evidence(execution) != review.get("deposition"):
-            raise ValueError("Recovery clearance evidence changed before preparation")
+        checkpoint = review["checkpoint"]
+        managed = "openace_tool" in execution
+        probe_head = checkpoint["probe_head"]
+        if managed != (self.material.printer.lookup_object("openace", None) is not None):
+            raise ValueError("Recovery job owner differs from the saved execution")
+
         gcode = self.material.printer.lookup_object("gcode")
         reactor = self.material.printer.get_reactor()
         def status(name):
@@ -155,21 +158,15 @@ class RecoveryMotion:
         reference_z = self._recovery_bottom_reference(status("toolhead"))
         if continue_print and not self.material._install_deposition_observer():
             raise ValueError("Recovery requires a supported deposition observer")
-        restored_envelope = [None]
         handoff = {"accounting": False, "queued": False}
         dock_positions = copy.deepcopy([status("save_variables")["variables"].get("t%d_position" % i) for i in range(4)])
         def guard(check_attachment=True):
             if not gcode.get_mutex().test() or self.material.session_id != admitted["session"]:
                 raise ValueError("Recovery command ownership or session changed: " + ("G-code mutex is not held" if not gcode.get_mutex().test() else "printer session differs from admitted session"))
-            self.material._verify_recovery_native_selection(review)
             if self._recovery_bottom_reference(status("toolhead")) != reference_z:
                 raise ValueError("Recovery bottom endstop changed during preparation")
-            if self.material._recovery_clearance_evidence(execution) != review["deposition"]:
-                raise ValueError("Recovery clearance evidence changed during preparation")
-            if restored_envelope[0] is not None:
-                self.material._verify_deposition_observer(restored_envelope[0], review["deposition"]["record"])
             if (self.material.printer.is_shutdown() or status("webhooks").get("state") != "ready"
-                    or self.material.printer.lookup_object("openace", None) is not None
+                    or (self.material.printer.lookup_object("openace", None) is not None) != managed
                     or self.material.printer.lookup_object("AFC", None) is not None):
                 raise ValueError("Recovery readiness or owner changed")
             sd = self.material.printer.lookup_object("virtual_sdcard")
@@ -181,30 +178,31 @@ class RecoveryMotion:
                     or status("print_stats").get("state") not in allowed_stats):
                 raise ValueError("Another print context interrupted recovery")
             saved = status("save_variables")["variables"]
-            if (self.material._recovery_context(saved.get("wmp_print_context")) != self.material._recovery_context(record["context"])
-                    or self.material._recovery_offsets([saved.get("t%d_offset" % i) for i in range(4)]) != record["context"]["offsets"]
-                    or any(type(saved.get(key)) is not int or saved[key] != 0 for key in ("fail_flag", "is_nozzle_setting"))):
-                raise ValueError("Recovery calibration, context or fault state changed")
+            if self.material._recovery_offsets([saved.get("t%d_offset" % i) for i in range(4)]) != review["offsets"]:
+                raise ValueError("Tool offsets changed during recovery preparation")
             for name in ("filament_operation", "toolhead_operation"):
                 if self.material._material_operation_active(name):
                     raise ValueError("Service operation interrupted recovery preparation")
-            loaded = self.material._loaded_filament_status(reactor.monotonic())
-            for key, saved_source in record["heads"].items():
-                if (not self.material._loaded_source_matches(loaded.get(key, {}), saved_source)):
-                    raise ValueError("Loaded source changed during recovery preparation")
+            if not managed:
+                observed = self.material._sensor_filament_status(reactor.monotonic(), include_identity=False)
+                if observed.get(execution["head"], {}).get("state") == "empty":
+                    raise ValueError("Load filament in the saved print head before continuing")
             if check_attachment and self.material._attachment(reactor.monotonic()) != expected_attachment:
                 raise ValueError("Head attachment changed during reference preparation")
-            if self.material._recovery_fingerprint(self.material._recovery_read_bytes(self.material._recovery_job_path(), 65536)) != execution["job_fingerprint"]:
-                raise ValueError("Recovery job changed during reference preparation")
         def dispatch(script):
             guard()
             gcode.run_script_from_command(script)
+        def start_context():
+            dispatch("SET_GCODE_VARIABLE MACRO=_WMP_RECOVERY_BEGIN VARIABLE=active VALUE=True")
+            dispatch("SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=print_body_ready VALUE=False")
+            dispatch("SAVE_VARIABLE VARIABLE=probe_tool VALUE=%d" % probe_head)
+
         def context_ok():
             guard()
             saved = status("save_variables")["variables"]
             return (status("gcode_macro _WMP_RECOVERY_BEGIN").get("active") is True
                     and status("gcode_macro START_PRINT").get("print_body_ready") is False
-                    and saved.get("probe_tool") == record["context"]["tool"])
+                    and saved.get("probe_tool") == probe_head)
         def bottom_ok():
             guard()
             recovery = status("wmp_recovery")
@@ -287,20 +285,28 @@ class RecoveryMotion:
             # equality (native Coord/rounding previously stopped a valid purge).
             guard()
             return True
+        # Read once when the purge stage starts; prime and wipe use the same spot.
+        purge_spot, lane = [], []
         def purge_position():
             def moving_guard():
                 guard()
                 if cancelled():
                     raise ValueError("Recovery purge travel stopped")
-            y = status("toolhead")["position"][1]
-            self._recovery_bottom_xy([[-13., y], [-13., 80.]], moving_guard)
+            variables = status("save_variables")["variables"]
+            purge_spot[:] = saved_purge_position(variables)
+            toolhead = status("toolhead")
+            lane[:] = [saved_dock_lane_y(variables, toolhead["axis_minimum"][1], toolhead["axis_maximum"][1])]
+            start = toolhead["position"]
+            # Leave the dock lane along Y before any X travel (purge_route).
+            route = purge_route(start[:2], purge_spot, lane[0])
+            self._recovery_bottom_xy(route or [list(purge_spot)], moving_guard)
         purge_amount = getattr(self.material, "recovery_purge_mm", getattr(self.material, "load_purge_mm", 50.))
         def prime():
             def priming_guard():
                 guard()
                 if cancelled():
                     raise ValueError("Recovery priming stopped; do not repeat the purge")
-            self._recovery_prime(execution, purge_amount, priming_guard)
+            self._recovery_prime(execution, purge_amount, priming_guard, purge_spot)
         wipe_position = copy.deepcopy(status("save_variables")["variables"].get("wipe_position", [-13., 240.]))
         wipe_macro = self.material.printer.lookup_object("gcode_macro WIPE_NOZZLE", None)
         wipe_speed = wipe_macro.get_status(reactor.monotonic()).get("wipe_speed", 12000.) if wipe_macro else 12000.
@@ -319,7 +325,8 @@ class RecoveryMotion:
             x, y = wipe_position
             # Match the configured stock four 35-mm strokes without its hidden
             # homing, clearance, state restore or other preparation commands.
-            points = [[x, 80.]] + [[x, y], [x, y + 35.]] * 4
+            points = (purge_route(purge_spot, [x, y], lane[0]) + [[x, y + 35.]]
+                      + [[x, y], [x, y + 35.]] * 3)
             self._recovery_bottom_xy(points, wiping_guard, feed=wipe_speed)
         def returning_guard():
             guard()
@@ -347,7 +354,7 @@ class RecoveryMotion:
             returning_guard()
             sd = self.material.printer.lookup_object("virtual_sdcard")
             identity = {key: execution["file"][key] for key in ("path", "size", "modified")}
-            return (bool(selected_file) and parser_ok()
+            return (bool(selected_file) and (managed or parser_ok())
                     and sd.file_position == execution["file_position"]
                     and sd.current_file.tell() == execution["file_position"]
                     and self.material._recovery_active_file(sd, identity) == self.material._print_file(sd, identity))
@@ -356,47 +363,54 @@ class RecoveryMotion:
             return all(math.isclose(status(name).get("speed", float("nan")), speed,
                                     rel_tol=1e-10, abs_tol=1e-10)
                        for name, speed in fan_targets())
-        stages = [("context", lambda: dispatch("_WMP_RECOVERY_BEGIN"), context_ok),
+        mesh_restored = [False]
+        def restore_mesh(guard):
+            mesh_restored[0] = False
+            mesh_restored[0] = self.material._restore_recovery_mesh(execution, guard)
+        def mesh_ok():
+            return mesh_restored[0]
+
+        stages = [("context", start_context, context_ok),
                 ("bottom_z", lambda: dispatch("_WMP_HOME_Z_BOTTOM"), bottom_ok),
                 ("home_xy", home_xy, xy_ok),
                 ("machine_frame", travel_frame, frame_ok),
                 ("select_head", select_head, selected_ok),
-                ("restore_mesh", lambda: self.material._restore_recovery_mesh(execution, guard),
-                 lambda: self.material._recovery_mesh_fingerprint() == execution["mesh_fingerprint"]),
+                ("restore_mesh", lambda: restore_mesh(guard), mesh_ok),
                 ("heater_targets", set_heaters, heaters_ok),
                 ("fan_targets", set_fans, fans_ok),
                 ("heating", lambda: self._wait_recovery_temperatures(execution, guard, cancelled),
-                 lambda: self._recovery_temperatures_ready(execution, guard)),
-                ("purge_position", purge_position, stage_completed),
-                ("prime", prime, stage_completed),
-                ("wipe", wipe, stage_completed),
-                ("return_xy", return_xy, stage_completed),
-                ("return_z", return_z, stage_completed),
-                ("return_mesh", lambda: self.material._restore_recovery_mesh(execution, returning_guard),
-                 lambda: self.material._recovery_mesh_fingerprint() == execution["mesh_fingerprint"] and stage_completed()),
-                ("restore_parser", restore_parser, parser_ok),
-                ("select_file", select_file, file_ok)]
+                 lambda: self._recovery_temperatures_ready(execution, guard))]
+        # openACE establishes assist through the recovered tool selection after
+        # accounting starts. An independent E prime before then can grind filament.
+        if not managed:
+            stages.extend([("purge_position", purge_position, stage_completed),
+                           ("prime", prime, stage_completed),
+                           ("wipe", wipe, stage_completed)])
+        return_stages = [("return_xy", return_xy, stage_completed),
+                         ("return_z", return_z, stage_completed),
+                         ("return_mesh", lambda: restore_mesh(returning_guard),
+                          lambda: mesh_ok() and stage_completed()),
+                         ("restore_parser", restore_parser, parser_ok)]
+        if not managed:
+            stages.extend(return_stages)
+        stages.append(("select_file", select_file, file_ok))
+
+        def return_after_openace_selection():
+            returning_guard()
+            if not bottom_ok():
+                dispatch("_WMP_HOME_Z_BOTTOM")
+            if not bottom_ok():
+                raise ValueError("Recovery bottom reference was not confirmed after selecting the saved tool")
+            travel_frame()
+            for name, act, verify in return_stages:
+                act()
+                if not verify():
+                    raise ValueError("Recovery %s was not confirmed after selecting the saved tool" % name)
         if continue_print:
-            def restore_deposition():
-                returning_guard()
-                # An explicit admitted continuation owns this mutation. Review
-                # never materializes the file-derived fallback.
-                try:
-                    self.material._recovery_read_bytes(self.material._deposition_envelope_path(), 65536)
-                except FileNotFoundError:
-                    if not self.material.printer.lookup_object("gcode").get_mutex().test():
-                        raise ValueError("Recovery envelope publication requires command ownership")
-                    self.material._write_recovery_json(self.material._deposition_envelope_path(for_write=True), review["deposition"]["record"])
-                if not self.material._begin_deposition_envelope(record, restored=review["deposition"]["record"]):
-                    raise ValueError("Recovery deposition restoration failed")
-                restored_envelope[0] = self.material._deposition_envelope
-            def deposition_ok():
-                returning_guard()
-                return restored_envelope[0] is not None
             def restore_routes():
-                if not file_ok() or self.material._recovery_mesh_fingerprint() != execution["mesh_fingerprint"]:
+                if not file_ok() or not mesh_ok():
                     raise ValueError("Recovery continuation context changed")
-                for tool, head in enumerate(execution["mapping"]):
+                for tool, head in enumerate(execution.get("mapping", ())):
                     for suffix in ("", "_backup"):
                         returning_guard()
                         dispatch("SAVE_VARIABLE VARIABLE=box_modify_t%d%s VALUE=%d" % (tool, suffix, head))
@@ -407,10 +421,10 @@ class RecoveryMotion:
                 saved = status("save_variables")["variables"]
                 return (file_ok() and status("gcode_macro _WMP_RECOVERY_BEGIN").get("active") is False
                         and status("gcode_macro START_PRINT").get("print_body_ready") is True
-                        and saved.get("probe_tool") == record["context"]["tool"]
-                        and self.material._recovery_mesh_fingerprint() == execution["mesh_fingerprint"]
+                        and saved.get("probe_tool") == probe_head
+                        and mesh_ok()
                         and all(saved.get("box_modify_t%d%s" % (tool, suffix)) == head
-                                for tool, head in enumerate(execution["mapping"]) for suffix in ("", "_backup")))
+                                for tool, head in enumerate(execution.get("mapping", ())) for suffix in ("", "_backup")))
             def accounting():
                 if not routes_ok():
                     raise ValueError("Recovery routes were not confirmed")
@@ -422,9 +436,10 @@ class RecoveryMotion:
                 if not accounting_ok():
                     raise ValueError("Recovery accounting was not confirmed")
                 handoff["queued"] = True
-                self.material._recovery_queue_worker(execution, returning_guard)
-            stages.extend([("restore_deposition", restore_deposition, deposition_ok),
-                           ("restore_routes", restore_routes, routes_ok),
+                self.material._recovery_queue_worker(
+                    execution, returning_guard, return_after_openace_selection if managed else None,
+                    checkpoint=checkpoint)
+            stages.extend([("restore_routes", restore_routes, routes_ok),
                            ("accounting", accounting, accounting_ok),
                            ("start_file", queue_worker, accounting_ok)])
         return stages
@@ -515,8 +530,8 @@ class RecoveryMotion:
         return list(actual)
 
 
-    def _recovery_prime(self, execution, amount, guard):
-        """Prime once at the off-bed position, verifying each bounded E move."""
+    def _recovery_prime(self, execution, amount, guard, position):
+        """Prime once at the purge position, verifying each bounded E move."""
         if type(amount) not in (int, float) or not math.isfinite(amount) or not 1 <= amount <= 300:
             raise ValueError("Invalid recovery purge distance")
         head = int(execution["head"][1:])
@@ -546,8 +561,9 @@ class RecoveryMotion:
                     or state.get("extruder") != heater
                     or self.material._attachment(now) != {"state": "attached", "head": execution["head"]}
                     or self.material.printer.lookup_object(heater).get_status(now).get("can_extrude") is not True
-                    or not math.isclose(pose[0], -13., abs_tol=1e-5, rel_tol=0)
-                    or not math.isclose(pose[1], 80., abs_tol=1e-5, rel_tol=0)
+                    or len(position) != 2
+                    or not math.isclose(pose[0], position[0], abs_tol=1e-5, rel_tol=0)
+                    or not math.isclose(pose[1], position[1], abs_tol=1e-5, rel_tol=0)
                     or not math.isclose(pose[2], self._recovery_bottom_reference(state), abs_tol=.05, rel_tol=0)):
                 raise ValueError("Recovery priming head or purge position is not confirmed")
             return pose

@@ -28,7 +28,8 @@ def test_pending_review_is_read_only_and_stop_retires_dispatch_generation(pendin
     before = list(objects['gcode'].scripts)
     original = copy.deepcopy(submission)
     reviewed = review(pending)
-    assert review(pending) == reviewed
+    again = review(pending)
+    assert dict(again, token=None) == dict(reviewed, token=None)
     assert obj._command_generation == 0 and submission == original
     assert objects['gcode'].scripts == before
     web = CancelWebRequest(**reviewed)
@@ -38,34 +39,30 @@ def test_pending_review_is_read_only_and_stop_retires_dispatch_generation(pendin
     assert obj._command_generation == 1 and submission['state'] == 'not_started'
     assert objects['gcode'].scripts == before
     assert all(stage['state'] == 'complete' for stage in web.response['stages'])
-    with pytest.raises(ValueError, match='was used'):
-        obj._handle_print_cancel(CancelWebRequest(**reviewed))
-    # A completed pre-SD receipt remains a valid, nonblocking durable record.
+    # A repeated press never reopens the start; nothing is restored after restart.
+    obj._handle_print_cancel(CancelWebRequest(**reviewed))
+    assert submission['state'] == 'not_started'
     obj._cancellation()._restore_print_cancel()
-    assert obj._print_cancel['state'] == 'complete'
+    assert obj._print_cancel == {}
     assert not obj._print_cancel_active()
 
 
-@pytest.mark.parametrize('change', ['generation', 'start', 'replacement', 'session', 'file', 'active', 'handle', 'owner', 'shutdown', 'expired'])
-def test_pending_stop_rejects_replaced_or_changed_attempt(pending, change):
+@pytest.mark.parametrize('change', ['generation', 'start', 'session', 'file', 'expired', 'no_token'])
+def test_pending_stop_ignores_stale_identity_and_stops_the_live_start(pending, change):
     obj, objects, request, path, submission = pending
     reviewed = review(pending)
     if change == 'generation': obj._command_generation += 1
-    elif change == 'start': submission['id'] = 'another-start'
-    elif change == 'replacement': obj.print_submission = dict(submission)
-    elif change == 'session': obj.session_id = 'new-session'
-    elif change == 'file': submission['file'] = 'another.gcode'
-    elif change == 'active': objects['virtual_sdcard'].active = True
-    elif change == 'handle': objects['virtual_sdcard'].current_file = object()
-    elif change == 'owner': objects['openace'] = object()
-    elif change == 'shutdown': obj.printer.is_shutdown = lambda: True
+    elif change == 'start': reviewed['start'] = 'another-start'
+    elif change == 'session': reviewed['session'] = 'old-session'
+    elif change == 'file': reviewed['file'] = 'another.gcode'
     elif change == 'expired': obj.printer.monotonic = lambda: 100.
-    generation = obj._command_generation
+    elif change == 'no_token': reviewed.pop('token')
     before = list(objects['gcode'].scripts)
-    with pytest.raises(ValueError): obj._handle_print_cancel(CancelWebRequest(**reviewed))
-    assert obj._command_generation == generation
+    web = CancelWebRequest(**reviewed)
+    obj._handle_print_cancel(web)
+    assert web.response['state'] == 'complete'
+    assert submission['state'] == 'not_started'
     assert objects['gcode'].scripts == before
-    assert not getattr(obj._cancellation(), '_print_cancel', {})
 
 
 def test_stop_during_preparation_prevents_sd_dispatch_and_progress_closes(print_material):
@@ -111,7 +108,7 @@ def test_real_cooperative_scan_stop_aborts_before_sd_or_staged_evidence(print_ma
     assert len(stops) == 1 and obj._print_cancel['state'] == 'complete'
     assert obj.print_submission['state'] == 'not_started'
     assert not any('SDCARD_PRINT_FILE' in script for script in objects['gcode'].scripts)
-    assert obj._read_recovery_job()['state'] != 'staged'
+    assert not obj._pending_recovery_submission
 
 
 def test_ordinary_stop_can_retire_the_current_pending_start(pending):

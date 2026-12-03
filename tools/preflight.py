@@ -2,18 +2,13 @@
 import ast
 import base64
 import configparser
-import fnmatch
 import json
-import sys
+import os
 import shlex
 from pathlib import Path
-import posixpath
 import re
-from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'utils'))
-from config_sync import excluded, body_of  # noqa: E402
 
 
 def remote(ctx, code, sudo=False, python=None, quiet=False):
@@ -79,154 +74,67 @@ def validate_klipper(ctx, texts):
         raise ctx.DeployError('Klipper config validation failed:\n' + '\n'.join(map(str, errors)))
 
 
-def standalone_owner(ctx):
-    """Refuse unsupported managers on disk or in the running Klipper config."""
-    import preload_bundle
-    if preload_bundle.bundle_relative(ROOT) != preload_bundle.CURRENT_BUNDLE:
-        return
-    try:
-        loaded = json.loads(ctx.moonraker('/printer/objects/query?configfile'))['result']['status']['configfile']['settings']
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        # A stopped/config-error backend may have no loaded objects. Still inspect
-        # disk configuration below; unavailable HTTP alone never implies ownership.
-        try:
-            state = json.loads(ctx.moonraker('/printer/info'))['result']['state']
-        except (OSError, ValueError, KeyError, TypeError):
-            state = None
-        stopped = False
-        if state not in ('error', 'shutdown'):
-            try:
-                service = ctx.backend_service_status()
-                stopped = (service.get('LoadState') == 'loaded'
-                           and service.get('ActiveState') in ('inactive', 'failed')
-                           and service.get('MainPID') == '0')
-            except (OSError, ValueError, AttributeError, ctx.DeployError):
-                pass
-        if state not in ('error', 'shutdown') and not stopped:
-            raise ctx.DeployError('Running filament owner is unavailable; verify Klipper is stopped before repair') from error
-        loaded = {}
-    if not isinstance(loaded, dict):
-        raise ctx.DeployError('Cannot verify the running filament owner')
-    owners = set(loaded) & {'openace', 'AFC'}
-    ctx.ssh()
-    path = '/home/' + ctx.user + '/printer_data/config/printer.cfg'
-    script = Path(preload_bundle.__file__).read_text(encoding='utf-8') + '\nprint(json.dumps(read_active_config(Path(%r)).sections()))\n' % path
-    sections = json.loads(remote(ctx, script, quiet=True))
-    if not isinstance(sections, list) or not all(isinstance(s, str) for s in sections):
-        raise ctx.DeployError('Cannot verify the configured filament owner')
-    owners.update(set(sections) & {'openace', 'AFC'})
-    if owners:
-        raise ctx.DeployError('This screen release supports standalone WM+ only; active '
-                              + ', '.join(sorted(owners))
-                              + ' is unsupported. Disable the manager and restart Klipper before installing.')
-
-
 def config_plan(ctx):
-    """Validate includes against the configuration that this invocation will leave."""
+    """Plan the non-destructive config merge on the printer and validate the result."""
+    import reconcile_screen_config
+    ctx.ssh()
+    directory = '/home/' + ctx.user + '/printer_data/config'
+    result = json.loads(remote(ctx, reconcile_screen_config.remote_script(ROOT, directory), quiet=True))
+    ctx.screen_config_plan = result['plan']
+    print('Configuration merge: %d file changes; tuning, calibration and your edits are kept' % len(result['plan']['changes']))
+    for warning in result['plan'].get('warnings', []):
+        print('Configuration note: ' + warning)
+    texts = result['texts']
+    if 'preload' in getattr(ctx, 'installing_components', set()):
+        try:
+            verify_planned_screen_config(directory, texts)
+        except ValueError as error:
+            # The merge deliberately keeps user-edited WM+ macros; say so, never refuse.
+            print('Configuration note: kept your edited configuration; the screen may not match it: ' + str(error))
+    # Validate the behavior we publish, not untouched factory/custom macros.
+    validate_klipper(ctx, {reconcile_screen_config.FILENAME:
+                           texts[reconcile_screen_config.FILENAME]})
+    return texts, '\n'.join(texts.values())
+
+
+def verify_planned_screen_config(directory, texts):
+    """Check the config that the paired install will leave on the printer."""
+    import glob
+    import tempfile
     import preload_bundle
-    if preload_bundle.bundle_relative(ROOT) == preload_bundle.CURRENT_BUNDLE:
-        if ctx.config_only or ctx.files:
-            raise ctx.DeployError("Unified r4 updates managed behavior through SSH. Use 'tools/deploy.py install config' without --files/--config-only; hardware and tuning are preserved. Those options apply only to legacy packages.")
-        preload_bundle.verify_source_binding(ROOT)
-        standalone_owner(ctx)
-        import reconcile_screen_config
-        ctx.ssh()
-        directory = '/home/' + ctx.user + '/printer_data/config'
-        result = json.loads(remote(ctx, reconcile_screen_config.remote_script(ROOT, directory), quiet=True))
-        ctx.screen_config_plan = result['plan']
-        print('Reviewed configuration preservation: %d file changes' % len(result['plan']['changes']))
-        for warning in result['plan'].get('warnings', []):
-            print('Configuration note: ' + warning)
-        texts = result['texts']
-        # Validate the behavior we publish, not untouched factory/custom macros.
-        validate_klipper(ctx, {reconcile_screen_config.FILENAME:
-                               texts[reconcile_screen_config.FILENAME]})
-        return texts, '\n'.join(texts.values())
-    listing = json.loads(ctx.moonraker('/server/files/list?root=config'))['result']
-    names = {item['path'] for item in listing}
-    live = ROOT / 'config/live'
-    # Match config_sync ownership/exclusion rules rather than pushing machine IDs.
-    managed = {p.name: p.read_text(encoding='utf-8') for p in live.iterdir() if p.is_file() and not excluded(p.name)}
-    targets = set(ctx.files) if ctx.files else set(managed)
-    unknown = targets - managed.keys()
-    if unknown:
-        raise ctx.DeployError('Unknown or printer-owned configuration files; choose files from config/live that can be uploaded: ' + ', '.join(sorted(unknown)))
-    cache = {}
-    if ctx.files:
-        unchanged = []
-        for name in sorted(targets & names):
-            current = ctx.moonraker('/server/files/config/' + quote(name, safe='/'))
-            cache[name] = current
-            if body_of(current.encode()) == body_of(managed[name].encode()):
-                unchanged.append(name)
-        if unchanged:
-            raise ctx.DeployError('Selected configuration files are unchanged; omit them from --files: ' + ', '.join(unchanged))
-    def read(name):
-        if name in targets:
-            return managed[name]
-        if name not in cache:
-            cache[name] = ctx.moonraker('/server/files/config/' + quote(name, safe='/'))
-        return cache[name]
-    available = names | targets
-    if 'printer.cfg' not in available:
-        raise ctx.DeployError('printer.cfg is missing; restore the printer configuration before retrying')
-    visited, texts = set(), {}
-    def visit(name):
-        if name in visited:
-            return
-        visited.add(name)
-        text = body_of(read(name).encode()).decode()
-        texts[name] = text
-        parser = configparser.RawConfigParser(strict=False)
-        parser.read_string(text, source=name)
-        for include in re.findall(r'^\s*\[include\s+([^\]]+)\]', text, re.M):
-            pattern = posixpath.normpath(posixpath.join(posixpath.dirname(name), include.strip()))
-            matches = sorted(n for n in available if fnmatch.fnmatchcase(n, pattern))
-            if not matches and not any(c in pattern for c in '*?['):
-                raise ctx.DeployError('%s includes missing file %s' % (name, pattern))
-            for match in matches:
-                visit(match)
-    visit('printer.cfg')
-    active = '\n'.join(texts.values())
-    # Validate uploaded files even when they are not currently included.
-    for name in sorted(targets):
-        if name.endswith(('.cfg', '.conf')):
-            visit(name)
-        elif name == '.prettierrc':
-            json.loads(read(name))
-    # A partial macro-only install must not introduce references to an unloaded extra.
-    if 'printer.wmp_recovery' in active and not re.search(r'^\s*\[wmp_recovery\]', active, re.M):
-        raise ctx.DeployError('Configuration lacks [wmp_recovery], required by these macros. Include printer.cfg in the update.')
-    if '_WMP_CASE_LIGHT_' in active and not re.search(r'^\s*\[wmp_case_light\]', active, re.M):
-        raise ctx.DeployError('Configuration lacks [wmp_case_light], required by the light macros. Include case_light.cfg in the update.')
-    validate_klipper(ctx, texts)
-    return texts, active
+
+    expected = preload_bundle.read_active_config(
+        ROOT / 'config/live/printer.cfg',
+        include_paths=[ROOT / name for name in preload_bundle.CONFIG_BASELINES])
+    directory = Path(directory)
+    planned = dict(texts)
+    planned.setdefault('wm_material.cfg',
+                       (ROOT / 'klipper_extras/wm_material.cfg').read_text(encoding='utf-8'))
+    with tempfile.TemporaryDirectory(prefix='wmp-planned-config-') as temporary:
+        tree = Path(temporary)
+        for name, content in planned.items():
+            destination = tree / name
+            if not destination.resolve().is_relative_to(tree.resolve()):
+                raise ValueError('Planned configuration escapes the printer directory: ' + name)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(content, encoding='utf-8')
+
+        def expand(pattern):
+            relative = Path(os.path.normpath(pattern)).relative_to(directory)
+            return [str(directory / Path(name).relative_to(tree))
+                    for name in glob.glob(str(tree / relative))]
+
+        actual = preload_bundle.read_active_config(
+            directory / 'printer.cfg',
+            read_file=lambda path: (tree / path.relative_to(directory)).read_text(encoding='utf-8'),
+            expand_include=expand)
+    preload_bundle.verify_config_contract(expected, actual)
 
 
 def config(ctx):
     texts, active = config_plan(ctx)
     needs_recovery = bool(re.search(r'^\s*\[wmp_recovery\]', active, re.M))
     needs_light = bool(re.search(r'^\s*\[wmp_case_light\]', active, re.M))
-    if ctx.config_only:
-        # HTTP cannot inspect Klipper source files. Require the running API contract.
-        if needs_recovery:
-            result = json.loads(ctx.moonraker('/printer/objects/query?wmp_recovery'))['result']['status']
-            status = result.get('wmp_recovery', {})
-            if not {'z_reference_valid', 'homing'} <= status.keys():
-                raise ctx.DeployError('--config-only requires a loaded wmp_recovery helper. Run tools/deploy.py install config with SSH first.')
-        if needs_light:
-            result = json.loads(ctx.moonraker('/printer/objects/query?wmp_case_light'))['result']['status']
-            light = result.get('wmp_case_light', {})
-            if light.get('policy_version') != 2:
-                raise ctx.DeployError('--config-only requires a loaded wmp_case_light helper. Run tools/deploy.py install config with SSH first.')
-        if '[collision_detect]' in active:
-            # The vendor detector has no get_status(), so Moonraker does not
-            # include it in /printer/objects/list. Use the loaded config instead.
-            result = json.loads(ctx.moonraker('/printer/objects/query?configfile'))['result']['status']
-            settings = result.get('configfile', {}).get('settings', {})
-            if 'collision_detect' not in settings:
-                raise ctx.DeployError('This configuration requires the 1.1.13 collision detector. Install vendor firmware 1.1.13 first.')
-        return
     ctx.ssh()
     ctx.sftp()
     extras = [ROOT / 'klipper_extras/wmp_identification.py',
@@ -293,8 +201,7 @@ def touchscreen(ctx):
     ctx.ssh()
     ctx.sftp()
     for name in ('device/wmp_screen.py', 'device/nginx-screen.conf', 'device/wmp-screen.service',
-                 'device/wmp-timelapse-camera.service', 'device/timelapse-camera-fix.sh',
-                 'scripts/install.sh'):
+                 'device/wmp-timelapse-camera.service', 'device/timelapse-camera-fix.sh'):
         (ROOT / name).read_text(encoding='utf-8')
     for name in ('touchscreen_settings', 'touchscreen_transaction', 'touchscreen_runtime'):
         local_python(ROOT / 'tools' / (name+'.py'))
@@ -333,7 +240,7 @@ if result.returncode or not result.stdout.startswith(b'\xff\xd8'):
     raise SystemExit('ffmpeg could not produce a JPEG screenshot; check ffmpeg support on the printer')
 site = open('/etc/nginx/sites-available/fluidd').read()
 if not site.rstrip().endswith('}'):
-    raise SystemExit('The nginx site file has an unexpected layout; review it before adding the screen include')
+    raise SystemExit('/etc/nginx/sites-available/fluidd does not end with a closing brace; restore the Fluidd nginx site, then install again')
 # Validate the prospective nginx configuration in a disposable copy, including
 # the new fragment. Do not edit/reload the running web server during preflight.
 with tempfile.TemporaryDirectory(prefix='wmp-nginx-preflight-') as directory:
@@ -373,7 +280,11 @@ def preload(ctx):
     from components.preload import sources, screen_bundle, screen_preflight
     try:screen_bundle()  # Verify package integrity without loading its native code.
     except (ValueError,OSError) as error:raise ctx.DeployError('invalid screen bundle: '+str(error)) from error
-    standalone_owner(ctx)
+    import preload_bundle
+    if preload_bundle.bundle_relative(ROOT) == preload_bundle.CURRENT_BUNDLE:
+        warning = preload_bundle.stale_build_warning(ROOT)
+        if warning:
+            print('Warning: ' + warning)
     ctx.ssh()
     ctx.sftp()
     payload = []

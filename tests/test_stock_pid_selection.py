@@ -110,7 +110,7 @@ def test_built_arm_wrapper_passes_original_caller_to_guard(caller, command, nati
     emu.reg_write(UC_ARM64_REG_X0, string)
     emu.reg_write(UC_ARM64_REG_X30, caller)
     from test_stock_factory_reset_boundary import install_bounded_string_imports
-    install_bounded_string_imports(emu, artifact, 0x7000000)
+    install_bounded_string_imports(emu, artifact, 0x7000000, scratch=((0x5000000, 0x20000),))
     observed = []
     def at_instruction(cpu, address, length, _):
         if address == 0x6000000:

@@ -37,6 +37,7 @@ def install_gate(p, runner):
         return previous
     p.objects['gcode'] = NS(register_command=register)
     material = NS(printer=p, _print_cancel_active=lambda: False, _recovery_attempt_active=lambda: False,
+                  _filament_service_unresolved=lambda: False,
                   _material_operation_active=lambda name: False, filament_operation={}, toolhead_operation={},
                   _pending_recovery_submission=None, _profile_import_busy=False, profile_import={})
     component = wmp_config_save.ConfigurationSave(material)
@@ -107,7 +108,7 @@ def test_second_early_save_is_refused(machine):
     sequence = stop_offset_stage(machine)
     stage(runner, 'SAVE_CONFIG', sequence)
     for again in (sequence, sequence + 1):
-        with pytest.raises(RuntimeError, match='already stopped'):
+        with pytest.raises(RuntimeError, match='Calibration stopped'):
             stage(runner, 'SAVE_CONFIG', again)
     assert p.sent.count('SAVE_CONFIG') == 1 and p.restarts == ['firmware_restart']
 

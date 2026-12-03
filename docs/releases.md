@@ -19,6 +19,12 @@ component support and distinguish local tests from printer validation.
 Do not assume the moving `main` branch supports your installed firmware.
 Choose the corresponding tag and keep local connection details in ignored `.env`.
 
+## R5
+
+R5 targets vendor System **1.1.13** and updates from R4 or from a stock printer.
+See the [R5 release notes](release-notes-r5.md). The R4 entries below describe
+R4 as released; their install commands apply to the `fw-1.1.13/r4` branch.
+
 ## R4 bed clearance update
 
 On standalone System 1.1.13, a missed bottom Z switch can offer **Raise bed for

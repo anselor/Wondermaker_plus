@@ -13,12 +13,9 @@ inline bool stock_service_event(void*event,const std::function<void(unsigned,boo
  const auto action=reinterpret_cast<std::uintptr_t>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));
  if(action>8)return true;
  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(event);
- auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
- for(unsigned depth=0;target&&depth<20;++depth){
-  if(!stock_function<bool(*)(void*)>(lv_obj_is_valid)(target)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(target,128))return true;
-  if(target==screen){if(action==0)return false;if(open)open(unsigned((action-1)%4),action<=4);return true;}
-  target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
- }
+ if(!lv::usable_under(target,lv::active_screen(),20))return true;
+ if(action==0)return false;
+ if(open)open(unsigned((action-1)%4),action<=4);
  return true;
 }
 // Maintenance 1.1.13: START=0 and PROBE_CALIBRATE=8 can dispatch
@@ -29,13 +26,8 @@ inline int stock_maintenance_event(void*event,const std::function<bool()>&allowe
  const auto action=reinterpret_cast<std::uintptr_t>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));
  if(action>8)return 1;
  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(event);
- auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
- for(unsigned depth=0;target&&depth<20;++depth){
-  if(!stock_function<bool(*)(void*)>(lv_obj_is_valid)(target)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(target,128))return 1;
-  if(target==screen)return action==8?3:action==0?(allowed&&allowed()?0:2):0;
-  target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
- }
- return 1;
+ if(!lv::usable_under(target,lv::active_screen(),20))return 1;
+ return action==8?3:action==0?(allowed&&allowed()?0:2):0;
 }
 // The START button of a Maintenance click that stock_maintenance_event
 // delegated (result 0); nullptr for every other action.
@@ -52,17 +44,10 @@ inline int stock_factory_probe_event(void*event,const std::function<bool()>&allo
  const auto action=reinterpret_cast<std::uintptr_t>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));
  if(action>15||action==11)return 1;
  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(event);
- auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
- for(unsigned depth=0;target&&depth<20;++depth){
-  if(!stock_function<bool(*)(void*)>(lv_obj_is_valid)(target)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(target,128))return 1;
-  if(target==screen){
-   if(action==12)return 3;
-   const bool machine=action==8||action==9||action==10||action==13||action==14;
-   return machine&&(!allowed||!allowed())?2:0;
-  }
-  target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
- }
- return 1;
+ if(!lv::usable_under(target,lv::active_screen(),20))return 1;
+ if(action==12)return 3;
+ const bool machine=action==8||action==9||action==10||action==13||action==14;
+ return machine&&(!allowed||!allowed())?2:0;
 }
 // Knife editor: 0..5 select distance, 6/7 jog Z, 8 closes, 9 disables
 // motors and saves probe_position. Gate before the stock display is mutated.
@@ -71,13 +56,8 @@ inline int stock_knife_event(void*event,const std::function<bool()>&allowed={}){
  const auto action=reinterpret_cast<std::uintptr_t>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));
  if(action>9)return 1;
  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(event);
- auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
- for(unsigned depth=0;target&&depth<20;++depth){
-  if(!stock_function<bool(*)(void*)>(lv_obj_is_valid)(target)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(target,128))return 1;
-  if(target==screen)return (action==6||action==7||action==9)&&(!allowed||!allowed())?2:0;
-  target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
- }
- return 1;
+ if(!lv::usable_under(target,lv::active_screen(),20))return 1;
+ return (action==6||action==7||action==9)&&(!allowed||!allowed())?2:0;
 }
 // The verified Factory password-success helper sends a leveling trigger outside
 // the event gates. Consume only that caller when machine admission refuses.
@@ -95,12 +75,7 @@ inline bool stock_probe_editor_event(void*event){
  const auto action=reinterpret_cast<std::uintptr_t>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));
  if(action>13)return false;
  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(event);
- auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
- for(unsigned depth=0;target&&depth<20;++depth){
-  if(!stock_function<bool(*)(void*)>(lv_obj_is_valid)(target)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_state)(target,128))return false;
-  if(target==screen)return true;
-  target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
- }
- return false;
+ if(!lv::usable_under(target,lv::active_screen(),20))return false;
+ return true;
 }
 }}

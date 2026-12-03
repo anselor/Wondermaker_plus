@@ -13,7 +13,7 @@ def prepare(v):
     v.state['bed_mesh'] = {'profile_name': 'wmp_print'}
     v.state['print_stats']['state'] = 'printing'
     messages = []
-    return NS(respond_info=messages.append), messages
+    return NS(respond_info=messages.append, get=lambda name, default=None: default), messages
 
 
 def test_saved_print_mesh_allows_subsequent_probe_calibration(guarded_config, change):
@@ -142,11 +142,17 @@ def test_retiring_job_removes_only_owned_mesh(guarded_config):
     assert v.config.read_main_config().fileconfig.has_section('bed_mesh wmp_print')
     v.material.profile_path = str(v.path.with_name('wmp_filaments.json'))
     v.material.session_id = 'mesh-test'
+    # A print that ends without retiring its checkpoint keeps the recovery mesh.
     assert v.material.cmd_RECOVERY_JOB_CLEAR(cmd)
+    assert mesh.exists()
+    # Finish/Cancel retire the checkpoint (RETIRE_CHECKPOINT=1) and its mesh.
+    retire = NS(respond_info=cmd.respond_info,
+                get=lambda name, default=None: '1' if name == 'RETIRE_CHECKPOINT' else default)
+    assert v.material.cmd_RECOVERY_JOB_CLEAR(retire)
     assert not mesh.exists() and v.path.read_bytes() == before
     assert not v.config.read_main_config().fileconfig.has_section('bed_mesh wmp_print')
     mesh.write_text('# user file\n')
-    assert not v.material.cmd_RECOVERY_JOB_CLEAR(cmd)
+    assert not v.material.cmd_RECOVERY_JOB_CLEAR(retire)
     assert mesh.read_text() == '# user file\n'
 
 

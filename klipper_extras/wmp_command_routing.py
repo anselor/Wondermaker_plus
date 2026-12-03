@@ -4,6 +4,11 @@ import logging
 import re
 import uuid
 
+try:
+    from .wmp_openace_adapter import openace_local_owner
+except ImportError:
+    from wmp_openace_adapter import openace_local_owner
+
 
 class CommandRouting:
     def __init__(self, material):
@@ -11,98 +16,56 @@ class CommandRouting:
 
     def _material_operation_active(self, name):
         state = getattr(self.material, name, {}).get("state")
-        if state in ("pending", "running"):
-            return True
-        # External integration is unchanged by the standalone lifecycle repair.
-        return (state == "unknown" and any(self.material.printer.lookup_object(owner, None) is not None
-                                          for owner in ("openace", "AFC")))
+        return state in ("pending", "running")
 
 
     def _begin_explicit_physical_action(self, action, allow_active=False):
-        """Retire historical fault authority at a fresh user action only.
+        """A fresh user action retires a tool-change fault saved by an earlier one.
 
-        Internal macros and post-effect checks must never call this. The
-        retained saved-variable status exposes the live dictionary; clearing
-        history here needs no diagnostic file write and no replay of old work.
+        The vendor fail_flag only describes the change that set it; the action
+        about to run checks the live attachment, dock and lock sensors itself.
+        Head identification also clears a leftover vendor setup mode, which
+        turns the dock sensor checks off. Internal macros must not call this.
         """
-        if any(self.material.printer.lookup_object(owner, None) is not None for owner in ("openace", "AFC")):
+        printer = self.material.printer
+        if printer.lookup_object("AFC", None) is not None:
             return
-        now = self.material.printer.get_reactor().monotonic()
-        saved_object = self.material.printer.lookup_object("save_variables", None)
+        rebuild = openace_local_owner(printer)
+        if (action == "calibration" and rebuild is not None
+                and (rebuild.operation is not None or rebuild.job_active)):
+            raise ValueError("Wait for the openACE operation to finish before calibrating")
+        saved_object = printer.lookup_object("save_variables", None)
         if saved_object is None:
             return
+        now = printer.get_reactor().monotonic()
         saved = saved_object.get_status(now).get("variables", {})
         old = saved.get("fail_flag", 0)
         mode = saved.get("is_nozzle_setting", 0)
-        retire_mode = action == "head identification" and mode != 0
-        if old == 0 and not retire_mode:
-            saved.setdefault("fail_flag", 0)
-            return
-        gcode = self.material.printer.lookup_object("gcode")
-        if self.material.printer.is_shutdown() or getattr(self.material.printer, "quick_stop_flag", False):
-            raise ValueError("Cannot retry while printer is shutdown or stopped")
-        if (self.material._print_cancel_active() or self.material._recovery_attempt_active()
-                or any(self._material_operation_active(name)
-                       for name in ("filament_operation", "toolhead_operation"))):
-            raise ValueError("Wait for the current physical operation to stop before retrying")
-        recovery = self.material.printer.lookup_object("wmp_recovery", None)
-        if recovery is not None:
-            current = recovery.get_status(now)
-            if (current.get("calibration_active") or current.get("homing")
+        if action == "head identification" and mode != 0:
+            recovery = printer.lookup_object("wmp_recovery", None)
+            current = recovery.get_status(now) if recovery is not None else {}
+            if (current.get("homing") or current.get("calibration_active")
                     or current.get("identification", {}).get("state") in ("pending", "running")):
-                raise ValueError("Wait for current calibration, homing or head identification to stop before retrying")
-        sd = self.material.printer.lookup_object("virtual_sdcard", None)
-        if not allow_active and sd is not None and (sd.is_active() or sd.is_cmd_from_sd()):
-            raise ValueError("Wait for the current print to stop before retrying")
-        if mode != 0 and not retire_mode:
-            raise ValueError("Head identification mode remains set; inspect the printer, then retry Head identification to restore normal sensor checks")
-        if retire_mode and (type(mode) is not int or mode != 1):
-            raise ValueError("Head identification mode is invalid: is_nozzle_setting=%r; inspect the saved configuration before retrying Head identification" % mode)
-        # Stationary UNLOCK is itself the way to correct a constrained carriage.
-        # Other retries require a coherent present attachment, not an old code.
-        if action != "UNLOCK":
-            attachment = self.material._attachment(now)
-            if attachment.get("state") not in ("attached", "empty"):
-                raise ValueError("Current head attachment sensors disagree; inspect seating and release the coupling before retrying")
-        if retire_mode:
-            # Bypass mode changes physical sensor checks, unlike a diagnostic
-            # fault. Restore it durably and verify before a new setup sequence.
-            # Only deliberate identification Retry/Start owns this transition.
+                raise ValueError("Wait for homing, calibration or head identification to finish.")
+            if self.material._attachment(now).get("state") not in ("attached", "empty"):
+                raise ValueError("Head coupling sensors disagree. Check the head is seated on the "
+                                 "carriage or fully docked.")
+            gcode = printer.lookup_object("gcode")
             try:
                 gcode.run_script_from_command("SAVE_VARIABLE VARIABLE=is_nozzle_setting VALUE=0")
-                # Stock SAVE_VARIABLE reloads and replaces its dictionary.
-                saved = saved_object.get_status(self.material.printer.get_reactor().monotonic()).get("variables", {})
-                observed = saved.get("is_nozzle_setting")
-                if type(observed) is not int or observed != 0:
-                    raise ValueError("clear readback is %r, expected integer 0" % observed)
+                saved = saved_object.get_status(printer.get_reactor().monotonic()).get("variables", {})
+                if saved.get("is_nozzle_setting") != 0:
+                    raise ValueError("the saved value did not change")
             except Exception as error:
-                raise ValueError("Cannot restore normal head sensor checks: %s. No identification movement started; correct the reported issue and retry Head identification" % error) from error
-            logging.info("Explicit head identification retry cleared interrupted identification mode")
-        saved["fail_flag"] = 0
-        logging.info("Fresh %s retires historical toolhead failure %r", action, old)
-
-
-    def _admit_material_sequence(self, gcmd, kind, request_id):
-        sequence = gcmd.get("SEQUENCE", None)
-        if sequence is None:
-            if request_id.startswith(("filament_", "toolhead_")):
-                raise gcmd.error("Sequenced material request requires SESSION and SEQUENCE; review again")
-            return False
-        if (self.material.printer.lookup_object("openace", None) is not None
-                or self.material.printer.lookup_object("AFC", None) is not None):
-            raise gcmd.error("Sequenced material requests require standalone ownership")
-        if gcmd.get("SESSION", None) != self.material.session_id:
-            raise gcmd.error("Printer session changed; review again")
-        sequence = gcmd.get_int("SEQUENCE", minval=1, maxval=9223372036854775807)
-        if request_id != kind + "_" + str(sequence):
-            raise gcmd.error("Material request ID does not match SEQUENCE")
-        key = "_" + kind + "_request_sequence"
-        if sequence <= getattr(self.material, key, 0):
-            raise gcmd.error("Material request already attempted or superseded; review again")
-        # Consume before any semantic refusal or effect. Missing sequence numbers
-        # are valid (a UI may abandon queued work); none can later be replayed.
-        setattr(self.material, key, sequence)
-        return True
+                raise ValueError("Could not turn the leftover head setup mode off (%s). Restart the printer, "
+                                 "then retry Head identification." % error) from error
+            logging.info("Head identification cleared a leftover head setup mode")
+        if old != 0:
+            # The saved-variable status exposes the live dictionary.
+            saved["fail_flag"] = 0
+            logging.info("Fresh %s retires earlier toolhead fault %r", action, old)
+        else:
+            saved.setdefault("fail_flag", 0)
 
 
     def _cancel_routes_ready(self):
@@ -117,6 +80,7 @@ class CommandRouting:
             return
         original_script = gcode.run_script
         gcode.register_command("_WMP_TOOLCHANGE_FAULT", self.material.cmd_TOOLCHANGE_FAULT)
+        gcode.register_command("_WMP_DOCK_REHOME_XY", self.material._toolchange_repair().cmd_DOCK_REHOME_XY)
         gcode.register_command("_WMP_SCREEN_RESUME_PREHEAT", self.material.cmd_SCREEN_RESUME_PREHEAT)
         sd = self.material.printer.lookup_object("virtual_sdcard", None)
         if sd is not None and callable(getattr(sd, "do_resume", None)):
@@ -167,7 +131,17 @@ class CommandRouting:
                                desc="Cancel through managed print ingress")
         def script(script):
             if other_owner():
-                return original_script(script)
+                if self.material.printer.lookup_object("AFC", None) is not None:
+                    return original_script(script)
+                if self._script_command_names(script) == ["CANCEL_PRINT"]:
+                    ace = self.material.printer.lookup_object("openace")
+                    if self.material._stop_points().request_openace_print_stop(ace):
+                        return
+                boundary = self.material._execution_sd_boundary()
+                result = original_script(script)
+                if boundary is not None:
+                    self.material._execution_command_completed(boundary)
+                return result
             commands = self._script_command_names(script)
             if "CANCEL_PRINT" in commands:
                 try:
@@ -212,11 +186,7 @@ class CommandRouting:
                         result = process(lines(), need_ack=False)
                     except Exception as error:
                         if self.material._capture_toolchange_pause(boundary, commands, error):
-                            self._command_generation = getattr(self, "_command_generation", 0) + 1
                             return
-                        # Retire requests queued before this failed batch; a
-                        # fresh explicit action gets a new generation.
-                        self._command_generation = getattr(self, "_command_generation", 0) + 1
                         raise
             else:
                 # Compatibility for a dispatcher without the retained iterator
@@ -286,41 +256,30 @@ class CommandRouting:
         self._check_command_generation(gcmd, allow_hold)
 
 
-    def cmd_CHECK_COMMAND_GENERATION(self, gcmd):
-        self._check_command_generation(gcmd)
-
-
     def _check_command_generation(self, gcmd, allow_cancel_hold=False, finish_coupling=False, coupling_region=False, coupling_owner=None):
-        # Prefix to the same run_script RPC as the command. Vendor dispatch
-        # aborts the remaining script on command error, while holding its mutex.
-        generation = gcmd.get_int("GENERATION", minval=0, maxval=9223372036854775807)
+        """Stop a macro tail at the next command once the print is being cancelled.
+
+        SESSION and GENERATION on the command line (older macros) are not
+        compared. The live print-cancel state decides; an admitted coupling
+        stroke or back-off may still finish so the head is not left half-coupled.
+        Vendor dispatch aborts the remaining script on this command error.
+        """
+        if allow_cancel_hold or not self.material._print_cancel_active():
+            return
         cancellation = self.material._cancellation()
-        active = self.material._print_cancel_active()
         service = getattr(self.material, '_toolhead_service', None)
-        if coupling_owner is not None and service is not coupling_owner:
-            raise gcmd.error('Coupling command owner changed')
         regions = getattr(service, '_coupling_regions', None)
-        protected = coupling_region and regions is not None and regions.allows(gcmd)
-        finishing = (finish_coupling and active
-            and (regions is None or regions.scope is None)
-            and getattr(cancellation, "_coupling_finish_generation", None) == generation
-            and getattr(self, "_command_generation", 0) == generation + 1
-            and getattr(cancellation, "_print_cancel", {}).get("phase") == "stopping")
-        if (gcmd.get("SESSION") != self.material.session_id
-                or (generation != getattr(self, "_command_generation", 0) and not finishing and not protected)
-                or (not allow_cancel_hold and active and not finishing and not protected)):
-            if (gcmd.get("SESSION") == self.material.session_id and active
-                    and getattr(cancellation, "_coupling_finish_generation", None) == generation
-                    and getattr(self, "_command_generation", 0) == generation + 1
-                    and not self.material.printer.is_shutdown()
-                    and not getattr(self.material.printer, "quick_stop_flag", False)
-                    and self.material.stop_requested() is not None):
-                # Same job, exact ordinary Stop fence: retire the macro tail as
-                # cancellation, not a print fault. Other invalidations stay errors.
-                raise gcmd.error("Print cancellation requested; stopped at command boundary")
-            raise gcmd.error("Command invalidated by cancellation or restart; review again")
-        if (self.material.printer.lookup_object("openace", None) is not None
-                or self.material.printer.lookup_object("AFC", None) is not None):
-            raise gcmd.error("Standalone command owner changed")
-
-
+        if coupling_region and regions is not None and regions.allows(gcmd):
+            return
+        finish_generation = getattr(cancellation, "_coupling_finish_generation", None)
+        if (finish_coupling and (regions is None or regions.scope is None)
+                and finish_generation is not None
+                and getattr(self, "_command_generation", 0) == finish_generation + 1
+                and getattr(cancellation, "_print_cancel", {}).get("phase") == "stopping"):
+            return
+        printer = self.material.printer
+        if (getattr(printer, "is_shutdown", lambda: False)() or getattr(printer, "quick_stop_flag", False)
+                or self.material.stop_requested() is None):
+            # Not an ordinary Stop of this print: report it as a fault.
+            raise gcmd.error("Stopped: the printer was stopped or a different print is being cancelled")
+        raise gcmd.error("Print cancellation requested; stopped at command boundary")

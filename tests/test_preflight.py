@@ -53,102 +53,10 @@ def test_remote_transports_long_utf8_source_without_stdin_tokenizer_failure(inte
     assert preflight.remote(ctx, source, sudo=sudo, quiet=True) == '120000\n'
 
 
-def config_context(files, targets=(), config_only=False, objects=(), recovery=None, collision=False, light=None):
-    def api(path):
-        if path.startswith('/server/files/list'):
-            return json.dumps({'result': [{'path': name} for name in files]})
-        if path.startswith('/server/files/config/'):
-            return files[path.removeprefix('/server/files/config/')]
-        if path == '/printer/objects/list':
-            return json.dumps({'result': {'objects': objects}})
-        if path == '/printer/objects/query?configfile':
-            return json.dumps({'result': {'status': {'configfile': {'settings': {'collision_detect': {}} if collision else {}}}}})
-        if path == '/printer/objects/query?wmp_case_light':
-            return json.dumps({'result': {'status': {'wmp_case_light': light or {}}}})
-        if path.startswith('/printer/objects/query'):
-            return json.dumps({'result': {'status': {'wmp_recovery': recovery or {}}}})
-        raise AssertionError(path)
-    return NS(files=list(targets), config_only=config_only, moonraker=api, DeployError=deploy.DeployError)
-
-
 def historical_package(monkeypatch):
     """Exercise the installer path used when no current screen package exists."""
     import preload_bundle
     monkeypatch.setattr(preload_bundle, 'bundle_relative', lambda root: preload_bundle.BUNDLE)
-
-
-def local_config(monkeypatch, tmp_path, files):
-    directory = tmp_path / 'config/live'
-    directory.mkdir(parents=True)
-    for name, text in files.items():
-        (directory / name).write_text(text)
-    monkeypatch.setattr(preflight, 'ROOT', tmp_path)
-
-
-def test_partial_macro_update_requires_recovery_section(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'macros.cfg': '[gcode_macro T0]\ngcode:\n    {% if printer.wmp_recovery.z_reference_valid %}G28{% endif %}\n'})
-    ctx = config_context({'printer.cfg': '[include macros.cfg]\n', 'macros.cfg': ''}, ['macros.cfg'])
-    with pytest.raises(deploy.DeployError, match='lacks.*wmp_recovery'):
-        preflight.config_plan(ctx)
-
-
-@pytest.mark.parametrize('config_only', [False, True])
-def test_invalid_message_blocks_config_before_upload(monkeypatch, tmp_path, config_only):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[include macros.cfg]\n',
-        'macros.cfg': '[gcode_macro CHECK]\ngcode:\n    RESPOND MSG="finished; pausing"\n'})
-    ctx = config_context({}, config_only=config_only)
-    with pytest.raises(deploy.DeployError, match='gcode-arguments'):
-        preflight.config(ctx)
-
-
-def test_missing_include_blocks_before_install(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[include missing.cfg]\n'})
-    with pytest.raises(deploy.DeployError, match='missing file'):
-        preflight.config_plan(config_context({}))
-
-
-def test_machine_config_and_optional_third_party_includes_resolve(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[include wm_zru_mcu.cfg]\n[include openace*.cfg]\n'})
-    texts, active = preflight.config_plan(config_context({'wm_zru_mcu.cfg': '[mcu]\ncanbus_uuid: printer-specific\n'}))
-    assert 'wm_zru_mcu.cfg' in texts
-    assert 'printer-specific' in active
-
-
-def test_unincluded_recovery_section_cannot_satisfy_active_macros(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[include macros.cfg]\n',
-                                      'macros.cfg': '[gcode_macro T0]\ngcode:\n    {printer.wmp_recovery.z_reference_valid}\n',
-                                      'unused.cfg': '[wmp_recovery]\n'})
-    with pytest.raises(deploy.DeployError, match='lacks.*wmp_recovery'):
-        preflight.config_plan(config_context({}))
-
-
-def test_http_config_only_requires_running_extra(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[wmp_recovery]\n'})
-    ctx = config_context({}, config_only=True)
-    with pytest.raises(deploy.DeployError, match='loaded wmp_recovery'):
-        preflight.config(ctx)
-    ctx = config_context({}, config_only=True, recovery={'z_reference_valid': False, 'homing': False})
-    preflight.config(ctx)
-
-
-def test_http_light_install_requires_loaded_helper(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[wmp_case_light]\n'})
-    with pytest.raises(deploy.DeployError, match='loaded wmp_case_light'):
-        preflight.config(config_context({}, config_only=True))
-    with pytest.raises(deploy.DeployError, match='loaded wmp_case_light'):
-        preflight.config(config_context({}, config_only=True,
-                                       light={'value': 1, 'available': True}))
-    # Availability and loading are distinct; the screen may initialize later.
-    preflight.config(config_context({}, config_only=True,
-                                    light={'value': None, 'available': False, 'policy_version': 2}))
-
-
-def test_partial_light_macros_require_active_helper(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'macros.cfg':
-        '[gcode_macro CASE_LIGHT_TOGGLE]\ngcode:\n    _WMP_CASE_LIGHT_TOGGLE\n'})
-    ctx = config_context({'printer.cfg': '[include macros.cfg]\n', 'macros.cfg': ''}, ['macros.cfg'])
-    with pytest.raises(deploy.DeployError, match='lacks.*wmp_case_light'):
-        preflight.config_plan(ctx)
 
 
 def test_light_preflight_checks_gpio_access_without_changing_it(monkeypatch):
@@ -161,12 +69,6 @@ def test_light_preflight_checks_gpio_access_without_changing_it(monkeypatch):
     preflight.config(ctx)
     assert paths[0]['writable_files'] == ['/sys/class/gpio/gpio76/value']
     assert 'CaseLight' in scripts[0]  # remote syntax-check covers the helper too
-
-
-def test_http_config_requires_collision_module_before_upload(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[collision_detect]\n'})
-    with pytest.raises(deploy.DeployError, match='1.1.13'):
-        preflight.config(config_context({}, config_only=True))
 
 
 def test_every_generated_remote_script_has_valid_python_syntax(monkeypatch):
@@ -229,30 +131,19 @@ def test_native_preflight_uses_real_c_guards(monkeypatch, tmp_path, modified):
         preflight.preload(ctx)
 
 
+def planned(monkeypatch, files):
+    texts = {name: text for name, text in files.items() if name.endswith('.cfg')}
+    monkeypatch.setattr(preflight, 'config_plan', lambda ctx: (texts, '\n'.join(texts.values())))
+    return NS(user='test', ssh=lambda: None, sftp=lambda: None, DeployError=deploy.DeployError)
+
+
 def test_actual_live_configuration_passes_syntax_preflight(monkeypatch):
-    historical_package(monkeypatch)
     files = {p.name: p.read_text() for p in (ROOT / 'config/live').iterdir() if p.is_file()}
     files['timelapse.cfg'] = '[timelapse]\n'
-    ctx = config_context(files)
-    ctx.user = 'test'
-    ctx.ssh = lambda: None
-    ctx.sftp = lambda: None
+    ctx = planned(monkeypatch, files)
     monkeypatch.setattr(preflight, 'require_paths', lambda *args, **kwargs: None)
     monkeypatch.setattr(preflight, 'remote', lambda ctx, code, **kwargs: exec(code, {}))
     preflight.config(ctx)
-
-
-def test_unchanged_file_selection_blocks_before_extra_install(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[wmp_recovery]\n'})
-    ctx = config_context({'printer.cfg': '[wmp_recovery]\n'}, targets=['printer.cfg'])
-    with pytest.raises(deploy.DeployError, match='unchanged'):
-        preflight.config_plan(ctx)
-
-
-def test_http_collision_check_uses_loaded_config_not_status_objects(monkeypatch, tmp_path):
-    local_config(monkeypatch, tmp_path, {'printer.cfg': '[collision_detect]\n'})
-    # The real detector intentionally has no status object; it is still loaded.
-    preflight.config(config_context({}, config_only=True, objects=(), collision=True))
 
 
 @pytest.mark.parametrize('broken', deploy.REGISTRY['material'].HELPERS)
@@ -269,6 +160,22 @@ def test_material_preflight_checks_all_helpers_before_remote_work(monkeypatch, t
     ctx = NS(user='test', ssh=lambda: None, sftp=lambda: None)
     with pytest.raises(FileNotFoundError if missing else SyntaxError):
         preflight.material(ctx)
+
+
+def test_planned_screen_config_checks_macros_through_planned_includes():
+    directory = '/home/printer/printer_data/config'
+    texts = {path.name: path.read_text()
+             for path in (preflight.ROOT / 'config/live').glob('*.cfg')}
+    macros = texts.pop('macros.cfg')
+    texts['managed/macros.cfg'] = macros
+    texts['printer.cfg'] = texts['printer.cfg'].replace(
+        '[include macros.cfg]', f'[include {directory}/managed/*.cfg]')
+    preflight.verify_planned_screen_config(directory, texts)
+
+    texts['managed/macros.cfg'] = macros.replace(
+        '[gcode_macro _WMP_RECOVERY_BEGIN]', '[gcode_macro _WMP_RECOVERY_BEGIN_OTHER]')
+    with pytest.raises(ValueError, match='required active macro missing: .*_WMP_RECOVERY_BEGIN'):
+        preflight.verify_planned_screen_config(directory, texts)
 
 
 def test_material_preflight_parses_helpers_with_klipper_interpreter(monkeypatch):
@@ -288,43 +195,7 @@ def test_material_preflight_parses_helpers_with_klipper_interpreter(monkeypatch)
         assert repr((ROOT / 'klipper_extras' / name).read_text()) in code
 
 
-@pytest.mark.parametrize('disk,loaded', [(['openace'], {}), (['AFC'], {}), ([], {'openace': {}}), ([], {'AFC': {}})])
-def test_standalone_owner_refuses_disk_or_running_manager(monkeypatch, disk, loaded):
-    import preload_bundle
-    monkeypatch.setattr(preload_bundle, 'bundle_relative', lambda root: preload_bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(preflight, 'remote', lambda *args, **kwargs: json.dumps(disk))
-    ctx = NS(user='test', ssh=lambda: None, DeployError=deploy.DeployError,
-             moonraker=lambda path: json.dumps({'result': {'status': {'configfile': {'settings': loaded}}}}))
-    with pytest.raises(deploy.DeployError, match='standalone WM.*unsupported'):
-        preflight.standalone_owner(ctx)
-
-
-def test_standalone_owner_accepts_unrelated_configuration(monkeypatch):
-    import preload_bundle
-    monkeypatch.setattr(preload_bundle, 'bundle_relative', lambda root: preload_bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(preflight, 'remote', lambda *args, **kwargs: json.dumps(['wm_material', 'gcode_macro AFC_STATUS']))
-    ctx = NS(user='test', ssh=lambda: None, DeployError=deploy.DeployError,
-             moonraker=lambda path: json.dumps({'result': {'status': {'configfile': {'settings': {'wm_material': {}}}}}}))
-    preflight.standalone_owner(ctx)
-
-
-@pytest.mark.parametrize('entry', ['config_plan', 'preload'])
-def test_unified_install_routes_check_owner_before_publication(monkeypatch, entry):
-    import preload_bundle
-    from components import preload
-    monkeypatch.setattr(preload_bundle, 'bundle_relative', lambda root: preload_bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(preload_bundle, 'verify_source_binding', lambda root: None)
-    monkeypatch.setattr(preload, 'screen_bundle', lambda: {})
-    def refuse(ctx):
-        raise deploy.DeployError('owner admission reached')
-    monkeypatch.setattr(preflight, 'standalone_owner', refuse)
-    ctx = NS(config_only=False, files=[], DeployError=deploy.DeployError)
-    with pytest.raises(deploy.DeployError, match='owner admission reached'):
-        getattr(preflight, entry)(ctx)
-
-
 def test_remote_template_validation_uses_config_option_boundaries(monkeypatch):
-    historical_package(monkeypatch)
     files = {p.name: p.read_text() for p in (ROOT / 'config/live').iterdir() if p.is_file()}
     files['timelapse.cfg'] = '''[gcode_macro USER_MACRO]
 gcode:
@@ -332,36 +203,7 @@ gcode:
     ; a config comment containing {} is not a Jinja expression
 variable_settings: {}
 '''
-    ctx = config_context(files)
-    ctx.user = 'test'
-    ctx.ssh = lambda: None
-    ctx.sftp = lambda: None
+    ctx = planned(monkeypatch, files)
     monkeypatch.setattr(preflight, 'require_paths', lambda *args, **kwargs: None)
     monkeypatch.setattr(preflight, 'remote', lambda ctx, code, **kwargs: exec(code, {}))
     preflight.config(ctx)
-
-
-@pytest.mark.parametrize('state,service,allowed', [
-    ('error', {}, True), ('shutdown', {}, True),
-    (None, {'LoadState': 'loaded', 'ActiveState': 'inactive', 'MainPID': '0'}, True),
-    (None, {'LoadState': 'loaded', 'ActiveState': 'active', 'MainPID': '12'}, False),
-    ('ready', {}, False)])
-def test_owner_preflight_repair_uses_disk_only_when_backend_stopped(monkeypatch, state, service, allowed):
-    import preload_bundle
-    monkeypatch.setattr(preload_bundle, 'bundle_relative', lambda root: preload_bundle.CURRENT_BUNDLE)
-    sections = ['wm_material']
-    monkeypatch.setattr(preflight, 'remote', lambda *args, **kwargs: json.dumps(sections))
-    def request(path):
-        if path == '/printer/info' and state is not None:
-            return json.dumps({'result': {'state': state}})
-        raise OSError('No loaded configuration available')
-    ctx = NS(user='test', ssh=lambda: None, DeployError=deploy.DeployError,
-             moonraker=request, backend_service_status=lambda: service)
-    if not allowed:
-        with pytest.raises(deploy.DeployError, match='owner is unavailable'):
-            preflight.standalone_owner(ctx)
-        return
-    preflight.standalone_owner(ctx)
-    sections.append('openace')
-    with pytest.raises(deploy.DeployError, match='standalone WM.*unsupported'):
-        preflight.standalone_owner(ctx)

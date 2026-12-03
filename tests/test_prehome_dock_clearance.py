@@ -62,7 +62,7 @@ def test_uncertain_start_does_not_retreat_or_publish_selection(fault):
 
 def test_failed_post_retreat_read_still_refuses_without_homing_or_selection():
     m,moved=parked(settle=False);before=dict(m.sv)
-    with pytest.raises(ValueError,match='sensors disagree'):m.run('_WMP_SELECT_HOME_TOOL')
+    with pytest.raises(ValueError,match='half-attached'):m.run('_WMP_SELECT_HOME_TOOL')
     assert len(moved)==1 and m.sv==before
     assert not any(cmd in ['G28','LOCK','UNLOCK'] for cmd,args in m.events)
 

@@ -65,6 +65,7 @@ def test_stock_cancel_renders_motion_even_with_unknown_managed_service():
     script = model.templates['CANCEL_PRINT'].render(printer=model.p, params={})
     commands = [line.strip().split()[0] for line in script.splitlines()
                 if line.strip() and not line.lstrip().startswith('#')]
+    assert '_WMP_PRINT_CONTEXT_CLEAR RETIRE_CHECKPOINT=1' in script
     assert commands.index('_WMP_PRINT_CONTEXT_CLEAR') < commands.index('M400')
     assert commands.index('E_axis_move') < commands.index('TURN_OFF_HEATERS')
     assert commands.index('_WMP_PRINT_END_CLEARANCE_AND_WIPE') < commands.index('SDCARD_RESET_FILE')

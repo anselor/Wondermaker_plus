@@ -33,3 +33,32 @@ def test_recovery_still_rejects_on_bed_wipe_before_wipe_motion(recovery_referenc
         material._recovery_attempt.run(request, material._recovery_initial_stages(review))
     assert not any(call.startswith('G1 X5 ') for call in calls)
     assert len([call for call in calls if call.startswith('G1 E')]) == 2
+
+
+def test_checkpoint_preparation_uses_saved_probe_head_and_shared_stages(recovery_reference_machine):
+    material, objects, states, calls, legacy, request = recovery_reference_machine
+    execution = dict(legacy["execution"])
+    execution.pop("job_fingerprint", None)
+    execution.pop("mesh_fingerprint", None)
+    execution["mesh"] = {}
+    saved = objects["save_variables"].values["variables"]
+    review = dict(machine=legacy["machine"], execution=execution,
+                  checkpoint={"probe_head": 2},
+                  offsets=material._recovery_offsets([saved.get("t%d_offset" % i) for i in range(4)]))
+    stages = material._recovery_initial_stages(review)
+    assert not calls
+    assert [name for name, _, _ in stages][:6] == [
+        "context", "bottom_z", "home_xy", "machine_frame", "select_head", "restore_mesh"]
+    original = objects["gcode"].run_script_from_command
+    def dispatch(script):
+        if script.startswith("SET_GCODE_VARIABLE ") or script == "SAVE_VARIABLE VARIABLE=probe_tool VALUE=2":
+            calls.append(script)
+        else:
+            original(script)
+    objects["gcode"].run_script_from_command = dispatch
+    stages[0][1]()
+    assert calls == [
+        "SET_GCODE_VARIABLE MACRO=_WMP_RECOVERY_BEGIN VARIABLE=active VALUE=True",
+        "SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=print_body_ready VALUE=False",
+        "SAVE_VARIABLE VARIABLE=probe_tool VALUE=2",
+    ]

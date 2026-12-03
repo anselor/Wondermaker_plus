@@ -1,0 +1,60 @@
+{
+  "manual_idle_in_job": {
+    "material_change_prompt": null,
+    "session_id": "139b1822573a447696d48ae4b74dd541",
+    "config_revision": 10,
+    "operation": null,
+    "fault_sequence": 0,
+    "recovery_pending": false,
+    "connected": {},
+    "slot_presence": {}
+  },
+  "manual_material_change": {
+    "material_change_prompt": {
+      "tool": 3,
+      "head": "h0",
+      "source": "h0",
+      "change_id": "459912edba9c4bd796d821b4d54b18a0",
+      "actual_from": {
+        "material": "PLA",
+        "color": "#112233",
+        "name": "ActualOldSpool"
+      },
+      "actual_from_basis": "loaded",
+      "declared_previous": {
+        "material": "PLA",
+        "color": "#112233",
+        "name": "Blue"
+      },
+      "declared_target": {
+        "material": "PLA+",
+        "color": "#445566",
+        "name": "Gray"
+      },
+      "target_declared": true,
+      "declaration_error": null,
+      "record_saved": true,
+      "message": "filament change T3 (h0): from ActualOldSpool [PLA #112233] to Gray [PLA+ #445566]",
+      "confirmation": {
+        "version": 1,
+        "tool": 3,
+        "source": "h0",
+        "change_id": "459912edba9c4bd796d821b4d54b18a0",
+        "expected_material": "PLA+",
+        "expected_color": "#445566",
+        "actual_material": "PLA",
+        "actual_color": "#112233",
+        "pending_confirmation": true,
+        "approved": false,
+        "context": "68623b6e1da3b3f33bc383d8fac57cf61167aba898ce16ed3d075578986e799d"
+      }
+    },
+    "session_id": "139b1822573a447696d48ae4b74dd541",
+    "config_revision": 10,
+    "operation": null,
+    "fault_sequence": 0,
+    "recovery_pending": true,
+    "connected": {},
+    "slot_presence": {}
+  }
+}

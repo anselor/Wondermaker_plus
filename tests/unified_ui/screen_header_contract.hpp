@@ -60,18 +60,21 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
     {"heads",Json::array({{{"id","h2"},{"loaded",{{"state",action=="unload"?"loaded":"empty"},{"source","external:h2"}}}}})},
     {"sources",Json::array({{{"id","external:h2"},{"head","h2"},{"available",true},{"name","External"}}})},
     {"procedures",Json::array({{{"head","h2"},{"source","external:h2"},{"action",action},{"revision","r"},{"token",std::string(64,'a')},{"target_temperature","210"}}})}};
-   if(compact){assert(procedure.open(parent,data,"h2",action));actions={"CANCEL",action=="load"?"LOAD":"UNLOAD"};}
+   if(compact){assert(procedure.open(parent,data,"h2",action));actions={"Cancel",action=="load"?"Load":"Unload"};}
    else{
-    procedure.cancel=[](const std::string&){return true;};procedure.recover=procedure.recover_toolhead=procedure.cancel;
+    procedure.cancel=[](const std::string&){return true;};
     data[tool?"toolhead_cancel_protocol":"filament_cancel_protocol"]=1;
     data[tool?"toolhead_recovery_protocol":"filament_recovery_protocol"]=1;
     const auto state=variant.empty()||variant=="stopping"?"running":variant;
     data[tool?"toolhead_operation":"filament_operation"]={{"session","header-session"},{"id","header-fit"},{"head","h2"},{"action",action},{"state",state}};
     if(variant=="stopping")data[tool?"toolhead_operation":"filament_operation"]["cancel_requested"]=true;
     assert(procedure.open_tracking(parent,data,"h2",action,{"header-fit",variant.empty()||variant=="stopping"?"pending":variant,"Positioning head"}));
-    actions=variant=="complete"?std::vector<std::string>{"DONE"}:variant=="unknown"?std::vector<std::string>{"CLOSE","RECOVER"}:variant.empty()?std::vector<std::string>{"CLOSE","STOP"}:std::vector<std::string>{"CLOSE"};
+    actions=variant.empty()?std::vector<std::string>{"CLOSE","STOP"}:variant=="stopping"?std::vector<std::string>{"CLOSE","STOPPING..."}:std::vector<std::string>{"DONE"};
    }
-   title=std::string(tool?(action=="take"?"Mount head":"Dock head"):(action=="load"?"Load filament":"Unload filament"))+" - Head 3";
+   if(variant=="complete"&&action!="unload"){
+    assert(!procedure.active());actions.clear();
+   }else if(compact)title=action=="load"?"Load filament into Head 3?":"Unload filament from Head 3?";
+   else title=std::string(tool?(action=="take"?"Mount head":"Dock head"):(action=="load"?"Load filament":"Unload filament"))+" - Head 3";
   }else if(scene.find("probe-")==0){
    probe.created(parent);Json editor={{"available",true},{"state","editing"},{"z_position",-.145}};
    if(scene=="probe-review")editor={{"available",true},{"state","save_review"},{"save_review_required",true},{"save_review_confirmable",true},{"save_review",{{"configuration_matches",true},{"offset","-0.145"},{"loaded_offset","-0.145"}}}};
@@ -125,7 +128,7 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
     Json result={{"id","header-import"},{"state",variant},{"message","Read failed"},{"profiles",Json::array()}};
     importer.update({{"owner","standalone"},{"fresh",true},{"capabilities",{{"profile_import",true}}},{"profile_import",result}});
     if(variant=="review")actions={"BACK","SAVE"};
-    if(variant=="saved")actions={"DONE","REFRESH"};
+    if(variant=="saved"){assert(!importer.active());title.clear();actions.clear();}
    }
   }else if(scene=="recovery"||scene=="cancel"||scene=="discard"){
    compact=scene=="discard";Json state={{"id","audit"},{"fresh",true},{"state",scene=="cancel"?"complete":"pending"}};
@@ -185,27 +188,28 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
    data["units"][0]["name"]=long_name;data["sources"][0]["name"]=long_name;
    data["candidates"]=Json::array({{{"id","header-candidate"},{"name",long_name},{"device_label","USB A"},{"logical_name","header-new"},{"context","audit-context"}}});
    data["capabilities"]["adopt"]=true;
+   data["capabilities"]["remove_unit"]=true;
    ace.mount(parent);ace.update(data,"h0",670,340);
    if(scene=="ace-source"||scene=="ace-brand"){
     assert(ace.open_head_identity("h0"));ace.update(data,"h0",670,340);
     title=long_name+" - "+long_name;actions={"BACK","SAVE"};
     if(scene=="ace-brand"){tap("Generic");ace.update(data,"h0",670,340);title="Select brand";actions={"BACK"};}
    }else if(scene=="ace-load"){
-    ace.open_load(data["sources"][0].at("id"));ace.update(data,"h0",670,340);title="Load filament - "+long_name;actions={"BACK","SAVE"};
+    ace.open_load(data["sources"][0].at("id"));ace.update(data,"h0",670,340);title="Load filament - "+long_name;actions={"BACK","NEXT"};
    }else if(scene=="ace-drying"){
-    tap("Dryer ?");ace.update(data,"h0",670,340);title=long_name+" - Drying";actions={"CLOSE"};
+    tap("Dryer ?");ace.update(data,"h0",670,340);title=long_name+" - Dryer";actions={"CLOSE"};
    }else if(scene=="ace-unit"){
-    tap("Edit unit");ace.update(data,"h0",670,340);title=long_name;actions={"Cancel","Save"};
+    tap("Edit unit");ace.update(data,"h0",670,340);title=long_name;actions={"CANCEL","SAVE"};
     if(variant=="quick"||variant=="quick-stale"){
-     tap("All slots to one head");ace.update(data,"h0",670,340);actions={"Cancel"};
+     tap("All slots to one head");ace.update(data,"h0",670,340);actions={"CANCEL"};
      body_labels={"Assign all four slots to one head"};
     }else if(variant=="remove"||variant=="remove-stale"){
-     tap("Remove");ace.update(data,"h0",670,340);actions={"Cancel","Remove"};
-     body_labels={"Remove this ACE unit?","Preview only. Removal and new tool numbering are not available."};
+     tap("Remove");ace.update(data,"h0",670,340);
+     title="Remove "+long_name+"?";actions={"Cancel","Confirm"};compact=true;
     }
-    if(variant.find("stale")!=std::string::npos){data["fresh"]=false;ace.update(data,"h0",670,340);if(variant=="quick-stale")body_labels={"Printer context changed - reopen unit details"};}
+    if(variant.find("stale")!=std::string::npos){data["fresh"]=false;ace.update(data,"h0",670,340);if(variant=="quick-stale")body_labels={"Unit editor requires fresh status."};}
    }else if(scene=="ace-adoption"){
-    tap("Adopt "+long_name+" - USB A");ace.update(data,"h0",670,340);title="Adopt "+long_name+"?";actions={"Cancel","Adopt"};
+    tap("Adopt "+long_name+" - USB A");ace.update(data,"h0",670,340);title="Adopt "+long_name+"?";actions={"CANCEL","ADOPT"};
    }else{
     ace.picker_mode(true);data["picker_editable"]=true;ace.update(data,"h0",670,340);title="Choose filament source";actions={"CANCEL"};
     if(variant=="route"){
@@ -215,9 +219,11 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
     }
    }
   }
-  auto*t=title.empty()?nullptr:find(title);assert(title.empty()||t);
+  auto*t=title.empty()?nullptr:find(title);
+  if(!title.empty()&&!t)std::cerr<<name<<": missing title "<<title<<"\n";
+  assert(title.empty()||t);
   Json captions=Json::array();
-  for(const auto&text:actions){auto*n=find(text);assert(n);auto rect=bounds(n);rect["text"]=text;rect["font"]=n->font_address;rect["mode"]=n->label_long_mode;rect["button"]=bounds(n->parent);captions.push_back(rect);}
+  for(const auto&text:actions){auto*n=find(text);if(!n)std::cerr<<name<<": missing action "<<text<<"\n";assert(n);auto rect=bounds(n);rect["text"]=text;rect["font"]=n->font_address;rect["mode"]=n->label_long_mode;rect["button"]=bounds(n->parent);captions.push_back(rect);}
   unsigned titles=0;for(const auto&node:fake::nodes)if(node->live&&node->is_label&&node->text==title&&under(node.get(),parent))++titles;
   Json rect;
   if(t){rect=bounds(t);rect["text"]=title;rect["font"]=t->font_address;rect["mode"]=t->label_long_mode;}

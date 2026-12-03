@@ -1,6 +1,8 @@
 /* Reviewed-client checkpoint coordinates: G-code XYZ, not compensated toolhead XYZ.
  * Guarded in-memory edits only. A hash-bound sidecar identifies new records;
- * unmarked or changed legacy records cannot start automatic recovery.
+ * unmarked or changed legacy records cannot start stock recovery. When the WM+
+ * screen is ready it owns Continue; otherwise the stock screen continues from
+ * a verified record.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -19,7 +21,9 @@
 
 #define FNV_INIT UINT64_C(0xcbf29ce484222325)
 #define FORMAT "WMP-GCODE-XYZ-1"
-#define MATERIAL_FORMAT "WMP-GCODE-XYZ-MATERIAL-2"
+/* Earlier builds also bound the record to wmp_recovery_job.json. That file is
+ * gone; such a marker still proves the coordinates, so its job hash is ignored. */
+#define LEGACY_MATERIAL_FORMAT "WMP-GCODE-XYZ-MATERIAL-2"
 
 struct profile {
     const char *version;
@@ -65,62 +69,20 @@ static int marker_path(const char *path, char *out, size_t size)
     return n > 0 && (size_t)n < size;
 }
 
-struct material_binding { int present; uint64_t hash; };
-
-/* This binds bytes, not material readiness. Backend admission must separately
- * validate the committed job, current sensors/identities and operation state.
- * A custom material path must also be configured in the service environment.
- */
-static int material_binding(struct material_binding *binding)
-{
-    const char *path = getenv("WMP_RECOVERY_JOB_PATH");
-    if (!path) path = "/home/t13dp/printer_data/config/wmp_recovery_job.json";
-    if (path[0] != '/') return 0;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) {
-        const char *required = getenv("WMP_RECOVERY_JOB_REQUIRED");
-        if (errno != ENOENT || (required && strcmp(required, "0"))) return 0;
-        binding->present = 0; binding->hash = 0; return 1;
-    }
-    struct stat info;
-    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size <= 0 || info.st_size > 65536) {
-        close(fd); return 0;
-    }
-    unsigned char buf[4096]; ssize_t n; size_t total = 0;
-    uint64_t hash = FNV_INIT;
-    while ((n = read(fd, buf, sizeof buf)) > 0) {
-        total += (size_t)n;
-        if (total > 65536) { close(fd); return 0; }
-        hash = fingerprint(hash, buf, (size_t)n);
-    }
-    close(fd);
-    if (n < 0 || total != (size_t)info.st_size) return 0;
-    binding->present = 1; binding->hash = hash; return 1;
-}
-
-static int same_binding(const struct material_binding *a, const struct material_binding *b)
-{
-    return a->present == b->present && a->hash == b->hash;
-}
-
-static int verify_record(const char *path, uint64_t *hash, const struct material_binding *expected)
+static int verify_record(const char *path, uint64_t *hash)
 {
     char name[PATH_MAX], format[64], material_text[64], extra;
     unsigned long long recorded = 0, material = 0;
-    struct material_binding binding;
-    if (!marker_path(path, name, sizeof name) || !file_hash(path, hash)
-            || !material_binding(&binding)
-            || (expected && !same_binding(&binding, expected))) return 0;
+    if (!marker_path(path, name, sizeof name) || !file_hash(path, hash)) return 0;
     FILE *f = fopen(name, "r");
     if (!f) return 0;
     int fields = fscanf(f, "%63s %llx %63s %c", format, &recorded, material_text, &extra);
     fclose(f);
     if (fields < 2 || recorded != *hash) return 0;
     if (!strcmp(format, FORMAT))
-        return fields == 2 && !binding.present;
-    return fields == 3 && !strcmp(format, MATERIAL_FORMAT) && binding.present
-        && sscanf(material_text, "%llx%c", &material, &extra) == 1
-        && material == binding.hash;
+        return fields == 2;
+    return fields == 3 && !strcmp(format, LEGACY_MATERIAL_FORMAT)
+        && sscanf(material_text, "%llx%c", &material, &extra) == 1;
 }
 
 /* Bind the format to the entire record, so a later stock writer, truncation,
@@ -128,11 +90,9 @@ static int verify_record(const char *path, uint64_t *hash, const struct material
  * A crash before sidecar publication may lose the newest checkpoint, never
  * silently reinterpret it. A/B selection remains the vendor's responsibility.
  */
-static int stamp_bound_record(const char *path, const struct material_binding *expected)
+static int stamp_record(const char *path)
 {
     char name[PATH_MAX], temp[PATH_MAX]; uint64_t hash;
-    struct material_binding binding;
-    if (!material_binding(&binding) || !same_binding(&binding, expected)) return 0;
     if (!marker_path(path, name, sizeof name)) return 0;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
@@ -143,17 +103,12 @@ static int stamp_bound_record(const char *path, const struct material_binding *e
     fd = mkstemp(temp);
     if (fd < 0) return 0;
     char body[128];
-    n = binding.present
-        ? snprintf(body, sizeof body, MATERIAL_FORMAT " %016llx %016llx\n",
-                   (unsigned long long)hash, (unsigned long long)binding.hash)
-        : snprintf(body, sizeof body, FORMAT " %016llx\n", (unsigned long long)hash);
+    n = snprintf(body, sizeof body, FORMAT " %016llx\n", (unsigned long long)hash);
     /* The stock screen runs as root; Klipper reads these format/hash markers
      * as the printer user. mkstemp's 0600 would make valid evidence unreadable.
      * Keep writes private until the complete marker is ready for publication.
      */
     int ok = write(fd, body, n) == n && fchmod(fd, 0644) == 0 && fsync(fd) == 0;
-    struct material_binding after;
-    if (ok) ok = material_binding(&after) && same_binding(&binding, &after);
     close(fd);
     if (ok) ok = rename(temp, name) == 0;
     if (!ok) unlink(temp);
@@ -166,14 +121,6 @@ static int stamp_bound_record(const char *path, const struct material_binding *e
     }
     return ok;
 }
-
-#ifdef WMP_RECOVERYFIX_TEST
-static int stamp_record(const char *path)
-{
-    struct material_binding binding;
-    return material_binding(&binding) && stamp_bound_record(path, &binding);
-}
-#endif
 
 static const struct profile *identify(FILE *f)
 {
@@ -220,10 +167,8 @@ static void (*string_destroy)(void *);
 static pthread_mutex_t record_lock = PTHREAD_MUTEX_INITIALIZER;
 static char loaded_path[PATH_MAX];
 static uint64_t loaded_hash;
-static struct material_binding loaded_material;
 static int loaded_valid;
 static const void *selected_file_string;
-static char loaded_file[PATH_MAX];
 /* Receiver copies arguments synchronously; it must only queue UI/worker work.
  * A queued selection is not backend admission and never authorizes stock start.
  */
@@ -306,17 +251,13 @@ static void save_checkpoint(void *name, double z, int filepos, double e)
     pthread_mutex_lock(&record_lock);
     char path[PATH_MAX]; uint64_t before = 0, after = 0;
     int known = checkpoint_path(name, path);
-    struct material_binding binding;
-    int material_known = material_binding(&binding);
     int existed = known && file_hash(path, &before);
     original_writer(name, z, filepos, e);
     /* The vendor can return without writing. Never label an untouched legacy
      * checkpoint merely because this function was called with the same Z/pos.
      */
-    if (known && file_hash(path, &after) && (!existed || before != after)) {
-        if (!material_known || !stamp_bound_record(path, &binding))
-            logmsg("Could not bind checkpoint to stable job evidence; recovery will reject this record");
-    }
+    if (known && file_hash(path, &after) && (!existed || before != after) && !stamp_record(path))
+        logmsg("Could not mark the checkpoint coordinates; stock recovery will reject this record");
     pthread_mutex_unlock(&record_lock);
 }
 
@@ -324,65 +265,36 @@ static void load_checkpoint(void *name)
 {
     pthread_mutex_lock(&record_lock);
     uint64_t after;
-    loaded_valid = checkpoint_path(name, loaded_path) && material_binding(&loaded_material)
-        && verify_record(loaded_path, &loaded_hash, &loaded_material);
+    loaded_valid = checkpoint_path(name, loaded_path) && verify_record(loaded_path, &loaded_hash);
     original_loader(name);
-    loaded_file[0] = 0;
-    if (selected_file_string && string_data) {
-        const char *file = string_data(selected_file_string);
-        if (file && file[0] && strnlen(file, sizeof loaded_file) < sizeof loaded_file)
-            memcpy(loaded_file, file, strlen(file) + 1);
-    }
-    loaded_valid = loaded_valid && verify_record(loaded_path, &after, &loaded_material) && after == loaded_hash;
+    loaded_valid = loaded_valid && verify_record(loaded_path, &after) && after == loaded_hash;
     logmsg(loaded_valid ? "Loaded a verified G-code position checkpoint" :
-                         "Loaded an unverified checkpoint; Continue is blocked until coordinates are verified");
+                         "Loaded an unverified checkpoint; stock recovery is blocked until coordinates are verified");
     pthread_mutex_unlock(&record_lock);
 }
 
 static void start_recovery(void)
 {
-    /* Ready managed UI owns review. On the current UI target an unavailable
-     * receiver reports a recovery-only error; it never authorizes stock replay.
-     * Old verified clients retain the existing coordinate-only fallback only
-     * when record validation and the installed material policy permit it. */
+    /* A ready WM+ screen owns Continue for the selected print and never hands
+     * it back to stock preparation. Without one (not installed, not ready, or
+     * an older client) the stock screen continues from a verified record. */
     managed_selection_fn receiver = managed_receiver();
-    if (!receiver && managed_receiver_symbol() && active_profile && !strcmp(active_profile->version, "1.1.13")) {
-        recovery_notice("M118 Recovery unavailable: WM+ screen initialization is incomplete. Reinstall the matching screen package and reopen recovery; no preparation started. Other printer controls remain available.");
+    if (receiver) {
+        const char *selected = selected_file_string && string_data ? string_data(selected_file_string) : NULL;
+        if (selected && selected[0] && receiver(2, selected, "", "", "")) {
+            logmsg("Single checkpoint Continue queued; stock preparation suppressed");
+            return;
+        }
+        if (managed_review(1)) return;
+        recovery_notice("M118 Recovery blocked: the WM+ screen did not accept the saved print. Reload the recovery selection.");
         return;
     }
     uint64_t hash;
     pthread_mutex_lock(&record_lock);
-    int ok = loaded_valid && verify_record(loaded_path, &hash, &loaded_material) && hash == loaded_hash;
-    int managed = loaded_material.present;
-    char file[PATH_MAX], checkpoint[PATH_MAX], checkpoint_hash[17], job_hash[17];
-    file[0] = checkpoint[0] = 0;
-    if (ok && managed) {
-        const char *current = selected_file_string && string_data ? string_data(selected_file_string) : NULL;
-        ok = loaded_file[0] && current && !strcmp(current, loaded_file);
-        if (ok) {
-            memcpy(file, loaded_file, strlen(loaded_file) + 1);
-            const char *base = strrchr(loaded_path, '/');
-            snprintf(checkpoint, sizeof checkpoint, "%s", base ? base + 1 : loaded_path);
-            snprintf(checkpoint_hash, sizeof checkpoint_hash, "%016llx", (unsigned long long)loaded_hash);
-            snprintf(job_hash, sizeof job_hash, "%016llx", (unsigned long long)loaded_material.hash);
-        }
-    }
+    int ok = loaded_valid && verify_record(loaded_path, &hash) && hash == loaded_hash;
     pthread_mutex_unlock(&record_lock);
     if (!ok) {
-        if (receiver && managed_review(1)) return;
-        recovery_notice("M118 Recovery blocked: saved file or checkpoint selection is missing or changed. Reload the recovery selection.");
-        return;
-    }
-    if (!managed && receiver) {
-        if (managed_review(2)) return;
-        recovery_notice("M118 Recovery blocked: this legacy checkpoint has no managed job record. Original records were not changed; stock preparation is disabled.");
-        return;
-    }
-    if (managed) {
-        if (!receiver || !receiver(1, file, checkpoint, checkpoint_hash, job_hash))
-            recovery_notice("M118 Recovery blocked: managed recovery screen is unavailable or refused the selection. No preparation started.");
-        else
-            logmsg("Managed recovery selection queued; stock preparation suppressed");
+        recovery_notice("M118 Recovery blocked: the saved checkpoint is missing, changed or from before WM+ coordinates. Reload the recovery selection.");
         return;
     }
     logmsg("Starting recovery from a verified G-code position checkpoint");

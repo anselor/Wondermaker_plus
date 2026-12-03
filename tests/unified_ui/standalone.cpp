@@ -4,7 +4,7 @@
 #include "native/loopback_http.hpp"
 #include "native/print_context.hpp"
 #include "native/stock_identity_edit.hpp"
-#include "screens.hpp"
+#include "model.hpp"
 #include <cassert>
 using namespace wmp_ui;
 struct Http:wmp_openace::HttpPort {
@@ -55,7 +55,7 @@ int main(){
   assert(snapshot["heads"][0]["loaded"]["identity"]==identity);
   assert(snapshot["sources"][0]["identity"]==identity);
   StandaloneBackend backend;backend.observe(snapshot);App app(backend);app.update(snapshot);
-  assert(app.data()["fresh"]==true);app.render();
+  assert(app.data()["fresh"]==true);
   assert(identity_display_text(identity,field,"unavailable")=="unavailable");
   Http wire;auto heat=backend.submit({"temperature",snapshot["revision"],"standalone",{{"head","h0"},{"target",0}}});
   assert(heat.state=="pending");backend.deliver(wire);assert(wire.posts==1&&wire.script=="SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0");
@@ -110,7 +110,7 @@ int main(){
    const bool print_active=std::string(job)=="printing"||std::string(job)=="paused";
    const bool conflict=print_active||std::string(identification)=="pending"||std::string(identification)=="running";
    assert(result.state==(conflict?"refused":"pending"));backend.deliver(wire);assert(wire.posts==(conflict?0:1));
-   if(conflict)assert(result.message.find(print_active?"job.state=":"identification.state=")!=std::string::npos);
+   if(conflict)assert(result.message==(print_active?"Finish or cancel the print before changing nozzle settings.":"Wait for head identification to finish before saving nozzle settings."));
   }
   for(bool tool:{true,false}){
    auto current=data;current[tool?"filament_operation":"toolhead_operation"]["state"]=other_state;
@@ -120,13 +120,13 @@ int main(){
    backend.deliver(wire);assert(wire.posts==(historical?1:0));
    if(historical)assert(wire.script.find(tool?"WMP_RECOVER_TOOLHEAD":"WMP_RECOVER_FILAMENT")==0);
   }
-  // This correction does not change the separately managed owner's semantics.
+  // Both ownership modes use the same live operation admission rule.
   data["owner"]="openace";data["print_helper_session"]="session";
   data["filament_operation"]["openace_recovery_supported"]=true;
   data["toolhead_operation"]["state"]=other_state;
   StandaloneBackend external;Http untouched;external.observe(data);
   assert(external.resume_filament("oldfeed"));
-  const bool external_allowed=std::string(other_state)=="pending"; // Preserve pre-existing owner policy.
+  const bool external_allowed=historical;
   assert(external.recover_filament("oldfeed")==external_allowed);
   external.deliver(untouched);assert(untouched.posts==(external_allowed?1:0));
  }
@@ -169,16 +169,96 @@ int main(){
   assert(rejection_value("afc\nother")=="afc?other");
   Json data={{"owner","standalone"},{"fresh",true},{"session","session"},{"revision","rev"},{"command_generation",1},{"job",{{"state","idle"}}},{"heater_limits",{{"h2",{{"min",0},{"max",290}}}}}};
   StandaloneBackend backend;Http wire;backend.observe(data);
-  Request r={"temperature","rev","openace",{{"head","h2"},{"target",220}}};
-  auto refused=backend.submit(r);assert(refused.state=="refused"&&refused.message.find("reviewed=openace, current=standalone")!=std::string::npos);
-  r.owner="standalone";r.revision="old-secret-revision";refused=backend.submit(r);assert(refused.message.find("revision changed")!=std::string::npos&&refused.message.find("secret")==std::string::npos);
-  r.revision="rev";auto queued=backend.submit(r);assert(queued.state=="pending");data["command_generation"]=2;backend.observe(data);backend.deliver(wire);backend.observe(data);
-  assert(wire.posts==0);assert(data["receipts"][queued.id]["message"].get<std::string>().find("reviewed=1, current=2")!=std::string::npos);
+  // A revision, session or command generation that moved after the press
+  // never refuses it, and no generation guard is sent.
+  Request r={"temperature","old-revision","standalone",{{"head","h2"},{"target",220}}};
+  auto queued=backend.submit(r);assert(queued.state=="pending");
+  data["command_generation"]=2;data["revision"]="new";backend.observe(data);backend.deliver(wire);backend.observe(data);
+  assert(wire.posts==1&&wire.script.find("WMP_CHECK_COMMAND_GENERATION")==std::string::npos);
+  auto limit=Request{"temperature","rev","standalone",{{"head","h2"},{"target",400}}};
+  StandaloneBackend fresh;fresh.observe(data);auto refused=fresh.submit(limit);
+  assert(refused.state=="refused"&&refused.message=="Choose 0-290 °C.");
  }
 
+ for(const auto*owner:{"standalone","openace"})for(const auto*action:{"step","take","dock","load","unload","temperature","start_print","save_identity"}){
+  Json data={{"owner",owner},{"fresh",true},{"session","session"},{"revision","rev"},{"filament_service",{{"state","running"}}}};
+  StandaloneBackend backend;Http wire;backend.observe(data);
+  assert(backend.unavailable(action)=="Wait for the current Load or Unload to finish.");
+  assert(backend.submit({action,"rev",owner,Json::object()}).state=="refused");
+  backend.deliver(wire);assert(wire.posts==0);
+ }
+ for(bool supported:{false,true})for(const auto*action:{"take","dock"}){
+  Json data={{"owner","openace"},{"fresh",true},{"session","ace-session"},{"print_helper_session","wm-session"},{"revision","rev"},
+   {"command_generation",7},{"job",{{"state","paused"}}},{"toolhead_paused_available",supported},
+   {"capabilities",{{"toolhead_action",true}}},{"attachment",{{"state","attached"},{"head","h2"}}}};
+  StandaloneBackend backend;Http wire;backend.observe(data);
+  auto receipt=backend.submit({action,"rev","openace",{{"head","h2"},{"attached","h2"}}});
+  assert(receipt.state==(supported?"pending":"refused"));backend.deliver(wire);
+  assert(wire.posts==(supported?1:0));
+  if(supported)assert(wire.script.find(std::string("WMP_TOOLHEAD_ACTION HEAD=2 ACTION=")+action)==0);
+ }
+ for(bool lost:{false,true}){
+  Json data={{"owner","openace"},{"fresh",true},{"session","ace-session"},{"print_helper_session","wm-session"},{"revision","rev"},
+   {"command_generation",7},{"job",{{"state","idle"}}},{"capabilities",{{"toolhead_action",true}}},{"attachment",{{"state","attached"},{"head","h1"}}}};
+  StandaloneBackend backend;Http wire;wire.fail=lost;backend.observe(data);
+  wmp_openace::UiChannel channel;OpenAceBackend ace(channel);NativeBackend routed(ace,backend);routed.owner("openace");
+  assert(routed.unavailable("take").empty());
+  auto receipt=routed.submit({"take","rev","openace",{{"head","h2"},{"attached","h1"}}});
+  assert(receipt.state=="pending");backend.deliver(wire);
+  assert(wire.posts==1&&wire.guard.empty());
+  assert(wire.script.find("WMP_TOOLHEAD_ACTION HEAD=2 ACTION=take ID=")==0);
+  assert(wire.script.find("SESSION=wm-session ATTACHED=h1")!=std::string::npos&&wire.script.find("GENERATION")==std::string::npos);
+  data["toolhead_operation"]={{"id",receipt.id},{"session","ace-session"},{"head","h2"},{"action","take"},{"state","complete"}};
+  backend.observe(data);assert(data["receipts"][receipt.id]["state"]!="complete");
+  data["toolhead_operation"]["session"]="wm-session";
+  backend.observe(data);assert(data["receipts"][receipt.id]["state"]=="complete");
+  backend.deliver(wire);assert(wire.posts==1);
+ }
+ for(const auto*drift:{"print_helper_session","command_generation"}){
+  Json data={{"owner","openace"},{"fresh",true},{"session","ace-session"},{"print_helper_session","wm-session"},{"revision","rev"},
+   {"command_generation",7},{"job",{{"state","idle"}}},{"capabilities",{{"toolhead_action",true}}},{"attachment",{{"state","empty"}}}};
+  StandaloneBackend backend;Http wire;backend.observe(data);
+  assert(backend.submit({"take","rev","openace",{{"head","h2"},{"attached","none"}}}).state=="pending");
+  // A helper session or generation that moved after the press does not refuse
+  // it; the request carries the current session.
+  if(std::string(drift)=="command_generation")data[drift]=8;else data[drift]="replacement";
+  backend.observe(data);backend.deliver(wire);assert(wire.posts==1);
+  assert(wire.script.find(std::string("SESSION=")+(std::string(drift)=="command_generation"?"wm-session":"replacement"))!=std::string::npos);
+ }
+ // Reconnect to a running head request and stop without sending G-code again.
+ for(bool lost:{false,true}){
+  Json data={{"owner","openace"},{"fresh",true},{"session","ace-session"},{"print_helper_session","wm-session"},{"revision","rev"},
+   {"toolhead_recovery_protocol",1},{"toolhead_cancel_protocol",1},{"job",{{"state","idle"}}},
+   {"toolhead_operation",{{"id","existing-head"},{"session","wm-session"},{"head","h2"},{"action","take"},{"state","running"},
+                         {"openace_recovery_supported",true},{"openace_cancel_supported",true}}}};
+  struct StopHttp:wmp_openace::HttpPort{
+   bool fail=false;unsigned stops=0;
+   std::string get(const std::string&)override{return "{}";}
+   std::string post(const std::string&path,const std::string&raw)override{
+    assert(path=="/printer/wmp/toolhead/cancel");++stops;
+    const auto request=Json::parse(raw);assert(request.at("id")=="existing-head"&&request.at("session")=="wm-session"&&request.at("head")=="h2");
+    if(fail)throw std::runtime_error("lost Stop reply");
+    return Json{{"result",{{"id","existing-head"},{"session","wm-session"},{"state","accepted"}}}}.dump();
+   }
+  } wire;
+  StandaloneBackend backend;backend.observe(data);assert(backend.resume_running_toolhead("existing-head"));
+  backend.deliver(wire);assert(wire.stops==0);
+  assert(backend.cancel_filament("existing-head"));wire.fail=lost;backend.deliver_stop(wire);
+  backend.observe(data);assert(data["receipts"]["existing-head"]["state"]=="pending");
+  if(lost){
+   data["toolhead_operation"]["cancel_requested"]=true;data["toolhead_operation"]["cancel_dispatched"]=false;
+   backend.observe(data);assert(backend.cancel_filament("existing-head"));wire.fail=false;backend.deliver_stop(wire);
+  }
+  assert(!backend.cancel_filament("existing-head"));
+  data["toolhead_operation"]["cancel_requested"]=true;data["toolhead_operation"]["cancel_dispatched"]=true;
+  backend.observe(data);assert(data["receipts"]["existing-head"]["state"]=="pending");
+  data["toolhead_operation"]["state"]="failed";backend.observe(data);
+  assert(data["receipts"]["existing-head"]["state"]=="failed");backend.deliver(wire);
+  assert(wire.stops==(lost?2u:1u));
+ }
  // A backend restart retains the operation ID but creates a new recovery scope.
- for(int mode:{0,1,2})for(bool late_reply:{false,true}){
-  const bool tool=mode==1,ace=mode==2;
+ for(int mode:{0,1,2,3})for(bool late_reply:{false,true}){
+  const bool tool=mode==1||mode==3,ace=mode>=2;
   const auto key=tool?"toolhead_operation":"filament_operation";
   Json data={{"owner","standalone"},{"fresh",true},{"session","before"},{"revision","rev"},
    {"job",{{"state","idle"}}},{tool?"toolhead_recovery_protocol":"filament_recovery_protocol",1},
@@ -194,7 +274,7 @@ int main(){
   auto restart=[&]{data[ace?"print_helper_session":"session"]="after";data[key]["session"]="after";data[key]["previous_session"]="before";
    backend.observe(data);assert(resume());};
   auto stale=data;stale["fresh"]=false;backend.observe(stale);assert(!resume());assert(backend.resume_refusal().find("not fresh")!=std::string::npos);
-  backend.observe(data);assert(!backend.resume_filament("different"));assert(backend.resume_refusal().find(tool?"protocol":"identifier")!=std::string::npos);
+  backend.observe(data);assert(!backend.resume_filament("different"));assert(backend.resume_refusal().find(tool?(ace?"ownership":"protocol"):"identifier")!=std::string::npos);
   backend.observe(data);assert(resume());assert(backend.resume_refusal().empty());assert(recover());
   if(late_reply)wire.during=restart;
   backend.deliver(wire);wire.during={};
@@ -232,7 +312,7 @@ int main(){
   Request take={"take","rev","standalone",{{"head","h2"},{"attached","h1"}}};
   auto receipt=backend.submit(take);assert(receipt.state=="pending"&&http.posts==0);backend.deliver(http);
   assert(http.script.find("WMP_TOOLHEAD_ACTION HEAD=2 ACTION=take ID=")==0);
-  assert(http.guard=="WMP_CHECK_COMMAND_GENERATION SESSION=test-session GENERATION=0");
+  assert(http.guard.empty());
   assert(http.script.find("SESSION=test-session ATTACHED=h1")!=std::string::npos);
   data["toolhead_operation"]={{"id",receipt.id},{"session","test-session"},{"head","h2"},{"action","take"},{"state","running"},{"message","Mounting head"}};
   backend.observe(data);assert(data["receipts"][receipt.id]["state"]=="pending");
@@ -249,10 +329,9 @@ int main(){
   Json data={{"owner","standalone"},{"fresh",true},{"session","generation-session"},{"revision","same"},{"command_generation",4},{"job",{{"state","idle"}}},{"heater_limits",{{"h2",{{"min",0},{"max",290}}}}}};
   StandaloneBackend backend;Http wire;backend.observe(data);
   auto first=backend.submit({"temperature","same","standalone",{{"head","h2"},{"target",220}}});assert(first.state=="pending");
-  data["command_generation"]=5;backend.observe(data);backend.deliver(wire);assert(wire.posts==0);
-  auto second=backend.submit({"temperature","same","standalone",{{"head","h2"},{"target",220}}});assert(second.state=="pending");
-  backend.deliver(wire);assert(wire.posts==1);
-  assert(wire.guard=="WMP_CHECK_COMMAND_GENERATION SESSION=generation-session GENERATION=5");
+  // A command generation that moved after the press does not refuse it.
+  data["command_generation"]=5;backend.observe(data);backend.deliver(wire);assert(wire.posts==1);
+  assert(wire.guard.empty());
   assert(wire.script=="SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=220");
  }
  assert(wmp_openace::UnifiedLoopbackHttp::allowed_query("/printer/objects/list"));
@@ -280,12 +359,17 @@ int main(){
  status["configfile"]["settings"]["extruder2"]["nozzle_diameter"]=0.4;
  s=native::project(status,Json::object(),false,"session");
  assert(s["heads"][0]["nozzle"]["diameter"]=="0.4 mm"&&s["heads"][0]["nozzle"]["material"]=="Unknown");
- {
+ for(bool ace:{false,true}){
   auto raw=status;raw["wm_material"]={{"session_id","nozzle-session"},{"nozzle_settings_protocol",1},{"nozzle_revision",std::string(64,'a')},{"nozzles",{{"h2",{{"diameter",0.4},{"active_diameter",0.4},{"material","Hardened steel"},{"restart_required",false}}}}}};
-  auto current=native::project(raw,Json::object(),false,"unused");
+  raw["wm_material"]["nozzle_edit_ready"]=true;
+  Json owner={{"session_id",17},{"operation",nullptr}};
+  auto current=native::project(raw,ace?owner:Json::object(),ace,"unused");
+  assert(current["nozzle_session"]=="nozzle-session");
+  if(ace)assert(current["session"]=="17");
+  for(const auto&head:current["heads"])if(head["id"]=="h2")assert(head["nozzle"]["material"]=="Hardened steel");
   assert(current["capabilities"]["save_nozzle"]==true);
   StandaloneBackend nozzles;Http nh;nozzles.observe(current);
-  Request save={"save_nozzle",current["revision"],"standalone",{{"head","h2"},{"diameter",0.6},{"material","Stainless steel"},{"expected",std::string(64,'a')}}};
+  Request save={"save_nozzle",current["revision"],ace?"openace":"standalone",{{"head","h2"},{"diameter",0.6},{"material","Stainless steel"},{"expected",std::string(64,'a')}}};
   auto result=nozzles.submit(save);assert(result.state=="pending");nozzles.deliver(nh);
   assert(nh.script=="WMP_SET_NOZZLE HEAD=2 DIAMETER=0.600000 MATERIAL=1 EXPECT="+std::string(64,'a')+" SESSION=nozzle-session ID="+result.id);
   current["nozzle_save"]={{"id",result.id},{"session","nozzle-session"},{"head","h2"},{"state","complete"}};
@@ -294,13 +378,27 @@ int main(){
   current["nozzle_revision"]=std::string(64,'b');nozzles.observe(current);
   assert(current["receipts"][result.id]["state"]=="complete");
   assert(current["receipts"][result.id]["message"]=="Saved. Restart Klipper to apply the diameter.");
-  assert(nozzles.submit(save).state=="refused");
   save.arguments["expected"]=std::string(64,'b');save.arguments["diameter"]=0.5;
   assert(nozzles.submit(save).state=="refused"&&nh.posts==1);
+  for(bool after_dispatch:{false,true}){
+   auto restarted=current;restarted["nozzle_save"]=Json::object();
+   StandaloneBackend pending;Http wire;pending.observe(restarted);
+   auto change=save;change.arguments["diameter"]=0.4;
+   const auto intent=pending.submit(change);assert(intent.state=="pending");
+   if(after_dispatch)pending.deliver(wire);
+   restarted["nozzle_session"]="new-helper";pending.observe(restarted);
+   if(!after_dispatch){pending.deliver(wire);pending.observe(restarted);}
+   // A helper restart before dispatch does not refuse the save; it is sent
+   // to the current helper. After dispatch the outcome is unknown.
+   assert(restarted["receipts"][intent.id]["state"]==(after_dispatch?"unknown":"pending"));
+   assert(wire.posts==1);
+   if(!after_dispatch)assert(wire.script.find("SESSION=new-helper")!=std::string::npos);
+  }
+
  }
  for(const auto mode:{"live","pending","error"}){
   StandaloneBackend backend;Http transport;
-  auto current=s;current["session"]="nozzle-live-session";current["capabilities"]["save_nozzle"]=true;
+  auto current=s;current["session"]="nozzle-live-session";current["nozzle_session"]="nozzle-live-session";current["capabilities"]["save_nozzle"]=true;
   current["nozzle_revision"]=std::string(64,'a');
   current["nozzle_settings"]["h2"]={{"diameter",0.4},{"material","Hardened steel"}};
   backend.observe(current);
@@ -323,15 +421,18 @@ int main(){
  b.observe(s);assert(s["receipts"][receipt.id]["state"]=="pending");
  assert(b.submit(r).state=="refused");s["heads"][0]["target"]=220;b.observe(s);assert(s["receipts"][receipt.id]["state"]=="complete");
  r.arguments["target"]=291;assert(b.submit(r).state=="refused");r.arguments["target"]=-1;assert(b.submit(r).state=="refused");r.arguments["target"]=220;r.arguments["head"]="h0";assert(b.submit(r).state=="refused");r.arguments["head"]="h2\nG28";assert(b.submit(r).state=="refused");r.arguments["head"]="h2";
- r.arguments["target"]=0;receipt=b.submit(r);assert(receipt.state=="pending");s["owner"]="openace";b.observe(s);b.deliver(http);b.observe(s);assert(http.posts==1&&s["receipts"][receipt.id]["state"]=="refused");
- s["owner"]="standalone";b.observe(s);receipt=b.submit(r);b.invalidate();b.deliver(http);b.observe(s);assert(http.posts==1&&s["receipts"][receipt.id]["state"]=="refused");
- receipt=b.submit(r);http.fail=true;b.deliver(http);b.deliver(http);b.observe(s);assert(http.posts==2&&s["receipts"][receipt.id]["state"]=="unknown");
+ // An owner change before dispatch does not refuse a heater change; after
+ // dispatch it leaves the outcome unconfirmed.
+ r.arguments["target"]=0;receipt=b.submit(r);assert(receipt.state=="pending");s["owner"]="openace";b.observe(s);b.deliver(http);b.observe(s);assert(http.posts==2&&s["receipts"][receipt.id]["state"]=="unknown");
+ s["owner"]="standalone";b.observe(s);
+ receipt=b.submit(r);b.invalidate();b.deliver(http);b.observe(s);assert(http.posts==2&&s["receipts"][receipt.id]["state"]=="refused");
+ receipt=b.submit(r);http.fail=true;b.deliver(http);b.deliver(http);b.observe(s);assert(http.posts==3&&s["receipts"][receipt.id]["state"]=="unknown");
  // Heater configuration changes invalidate a rendered request, unlike telemetry.
  status["extruder2"]["temperature"]=80.0;assert(native::project(status,Json::object(),false,"session")["revision"]==s["revision"]);
  status["configfile"]["settings"]["extruder2"]["max_temp"]=280;assert(native::project(status,Json::object(),false,"session")["revision"]!=s["revision"]);
 
  // Physical temperature is shared across modes, with no virtual-tool command.
- // openACE manual heating is available only with explicit idle-operation evidence.
+ // The printer retains physical heater controls when openACE is not moving filament.
  {
   Json ace={{"session_id",42},{"operation",nullptr}};
   auto state=native::project(status,ace,true,"unused");
@@ -347,38 +448,200 @@ int main(){
   assert(state["receipts"][result.id]["owner"]=="openace");
   heat.arguments["target"]=300;assert(routed.submit(heat).state=="refused");heat.arguments["target"]=0;
   result=routed.submit(heat);assert(result.state=="pending");
+  // Heater changes are never blocked, including during an openACE change.
   state["heater_manual_ready"]=false;heater.observe(state);heater.deliver(wire);heater.observe(state);
-  assert(wire.posts==1&&state["receipts"][result.id]["state"]=="refused");
+  assert(wire.posts==2&&state["receipts"][result.id]["state"]=="pending");
+  state["heads"][0]["target"]=0;heater.observe(state);
   for(const auto&operation: {Json("loading"),Json::object()}) {
    ace["operation"]=operation;auto blocked=native::project(status,ace,true,"unused");
-   heater.observe(blocked);assert(!routed.unavailable("temperature").empty());
+   heater.observe(blocked);assert(routed.unavailable("temperature").empty());
   }
   ace.erase("operation");auto missing=native::project(status,ace,true,"unused");heater.observe(missing);
-  assert(!routed.unavailable("temperature").empty());
-  ace["operation"]=nullptr;auto printing=status;printing["print_stats"]["state"]="printing";
-  auto blocked=native::project(printing,ace,true,"unused");heater.observe(blocked);
-  assert(!routed.unavailable("temperature").empty());
+  assert(routed.unavailable("temperature").empty());
+  ace["operation"]=nullptr;
+  for(const auto*job_state:{"printing","paused"}){
+   auto print=status;print["print_stats"]["state"]=job_state;
+   auto view=native::project(print,ace,true,"unused");heater.observe(view);
+   assert(routed.unavailable("temperature").empty());
+  }
   state=native::project(status,ace,true,"unused");heater.observe(state);
   result=routed.submit(heat);assert(result.state=="pending");ace["session_id"]=43;
   state=native::project(status,ace,true,"unused");heater.observe(state);heater.deliver(wire);
-  assert(wire.posts==1);
+  assert(wire.posts==3);
   Request forbidden={"step",state["revision"],"openace",{{"head","h2"},{"mm",5}}};
   assert(heater.submit(forbidden).state=="refused");
  }
 
  StandaloneBackend motion;Http mh;
- status["wm_material"]={{"attachment",{{"state","attached"},{"head","h2"}}}};status["toolhead"]={{"extruder","extruder2"}};status["extruder2"]["can_extrude"]=true;status["gcode_macro WMP_EXTRUDER_STEP"]=Json::object();
+ status["wm_material"]={{"session_id","session"},{"extruder_service_protocol",1},{"extruder_service_ready",true},{"extruder_service_reverse",true},{"attachment",{{"state","attached"},{"head","h2"}}}};status["toolhead"]={{"extruder","extruder2"}};status["extruder2"]["can_extrude"]=true;status["gcode_macro WMP_EXTRUDER_STEP"]=Json::object();
  auto ms=native::project(status,Json::object(),false,"session");motion.observe(ms);
  Request step={"step",ms.at("revision"),"standalone",{{"head","h2"},{"mm",-20}}};
  auto mr=motion.submit(step);assert(mr.state=="pending"&&motion.machine_request_pending());motion.deliver(mh);motion.observe(ms);
- assert(!motion.machine_request_pending());
- assert(mh.script=="WMP_EXTRUDER_STEP HEAD=2 MM=-20");assert(ms["receipts"][mr.id]["state"]=="complete");
+ assert(mh.script=="WMP_EXTRUDER_SERVICE HEAD=2 MM=-20 ID="+mr.id+" SESSION=session");
+ assert(ms["receipts"][mr.id]["state"]=="pending");assert(motion.machine_request_pending()); // HTTP acknowledgement is not motion completion.
+ ms["extruder_service"]={{"id",mr.id},{"session","session"},{"head","h2"},{"requested_mm",-20},{"settled_mm",-20},{"motion_settled",true},{"state","complete"}};
+ motion.observe(ms);assert(ms["receipts"][mr.id]["state"]=="complete");assert(!motion.machine_request_pending());
  step.arguments["mm"]=51;assert(motion.submit(step).state=="refused");step.arguments["mm"]=20;
  ms["heads"][0]["can_extrude"]=false;motion.observe(ms);assert(motion.submit(step).state=="refused");ms["heads"][0]["can_extrude"]=true;
  ms["job"]["state"]="printing";motion.observe(ms);assert(motion.submit(step).state=="refused");
  ms["job"]["state"]="idle";motion.observe(ms);mr=motion.submit(step);assert(mr.state=="pending");ms["attachment"]["head"]="h1";motion.observe(ms);motion.deliver(mh);assert(mh.posts==1);
  ms["attachment"]["head"]="h2";ms["heads"][0]["active"]=false;motion.observe(ms);mr=motion.submit(step);assert(mr.state=="pending");motion.deliver(mh);assert(mh.posts==2);
  ms["job"]["state"]="paused";motion.observe(ms);assert(motion.submit(step).state=="refused");ms["job"]["state"]="idle";
+
+ // Settled native failure is a failed attempt, not success or an endless
+ // unknown hold. Its distance remains unknown and only a new tap can move.
+ {
+  StandaloneBackend service;Http wire;auto data=ms;
+  data["extruder_service"]=Json::object();service.observe(data);
+  Request request={"step",data["revision"],"standalone",{{"head","h2"},{"mm",10}}};
+  auto receipt=service.submit(request);assert(receipt.state=="pending");service.deliver(wire);
+  data["extruder_service"]={{"id",receipt.id},{"session","session"},{"head","h2"},{"requested_mm",10},{"settled_mm",nullptr},
+    {"state","interrupted"},{"motion_settled",true},{"assist_cleanup","not_needed"},{"reason","Native movement failed"}};
+  service.observe(data);assert(data["receipts"][receipt.id]["state"]=="failed");
+  service.deliver(wire);assert(wire.posts==1);
+  auto next=service.submit(request);assert(next.state=="pending"&&next.id!=receipt.id);
+  service.deliver(wire);assert(wire.posts==2);
+ }
+ // The same request path works with openACE and never repeats a lost reply.
+ {
+  StandaloneBackend service;Http wire;
+  auto data=ms;data["owner"]="openace";data["session"]="ace-session";
+  data["extruder_service"]=Json::object();data["step_reverse"]=false;
+  data["heads"][0]["active"]=true;service.observe(data);
+  Request request={"step",data["revision"],"openace",{{"head","h2"},{"mm",10}}};
+  auto receipt=service.submit(request);assert(receipt.state=="pending");
+  wire.fail=true;service.deliver(wire);service.observe(data);
+  assert(data["receipts"][receipt.id]["state"]=="unknown");
+  assert(service.unavailable("step").empty());service.deliver(wire);assert(wire.posts==1);
+  data["extruder_service"]={{"id",receipt.id},{"session","session"},{"head","h2"},{"requested_mm",10},{"state","running"}};
+  for(int poll=0;poll<20;++poll)service.observe(data);
+  assert(data["receipts"][receipt.id]["state"]=="pending");
+  assert(service.submit(request).state=="refused");
+  data["extruder_service"]={{"id",receipt.id},{"session","session"},{"head","h2"},{"requested_mm",10},{"settled_mm",10},{"motion_settled",true},{"state","complete"}};
+  service.observe(data);assert(data["receipts"][receipt.id]["state"]=="complete");
+  request.arguments["mm"]=-10;assert(service.submit(request).state=="refused");
+  request.arguments["mm"]=10;wire.fail=false;
+  receipt=service.submit(request);assert(receipt.state=="pending");service.deliver(wire);
+  data["extruder_service"]={{"id",receipt.id},{"session","session"},{"head","h2"},{"requested_mm",10},{"settled_mm",10},{"motion_settled",true},{"assist_cleanup","unconfirmed"},{"reason","Operator stopped movement"},{"state","interrupted"}};
+  service.observe(data);assert(data["receipts"][receipt.id]["state"]=="unknown");
+  data["extruder_service"]["assist_cleanup"]="confirmed";
+  service.observe(data);assert(data["receipts"][receipt.id]["state"]=="failed");
+  assert(data["receipts"][receipt.id]["message"]=="Operator stopped movement");
+  assert(service.submit(request).state=="pending");
+ }
+
+ // Reverse eligibility is head-scoped, and signed movement/result correlation
+ // uses the same command path as forward movement.
+ {
+  StandaloneBackend service;Http wire;auto data=ms;data["owner"]="openace";
+  data["heads"][0]["active"]=true;data["extruder_service"]=Json::object();
+  data["step_reverse"]=true;data["step_reverse_heads"]={{"h1",true},{"h2",false}};
+  Request request={"step",data["revision"],"openace",{{"head","h2"},{"mm",-10}}};
+  service.observe(data);assert(service.submit(request).state=="refused");
+  data["step_reverse"]=false;data["step_reverse_heads"]["h2"]=true;service.observe(data);
+  const auto receipt=service.submit(request);assert(receipt.state=="pending");service.deliver(wire);
+  assert(wire.script=="WMP_EXTRUDER_SERVICE HEAD=2 MM=-10 ID="+receipt.id+" SESSION=session");
+  data["extruder_service"]={{"id",receipt.id},{"session","session"},{"head","h2"},{"requested_mm",-10},{"settled_mm",10},{"motion_settled",true},{"state","complete"}};
+  service.observe(data);assert(data["receipts"][receipt.id]["state"]=="unknown");
+  data["extruder_service"]["settled_mm"]=-10;service.observe(data);
+  assert(data["receipts"][receipt.id]["state"]=="complete");service.deliver(wire);assert(wire.posts==1);
+ }
+
+ // A normal pre-dispatch refusal resolves a lost/error HTTP reply with its
+ // actual reason, rather than trapping the screen in an uncertain operation.
+ {
+  StandaloneBackend service;auto data=ms;data["owner"]="openace";data["heads"][0]["active"]=true;
+  data["extruder_service"]=Json::object();service.observe(data);Http wire;wire.fail=true;
+  Request request={"step",data["revision"],"openace",{{"head","h2"},{"mm",10}}};
+  const auto receipt=service.submit(request);assert(receipt.state=="pending");service.deliver(wire);
+  data["extruder_service"]={{"id",receipt.id},{"session",data.at("extruder_service_session")},{"head","h2"},{"requested_mm",10},
+   {"state","refused"},{"reason","Heat the selected nozzle before extruding or retracting"},{"settled_mm",0}};
+  service.observe(data);assert(data["receipts"][receipt.id]["state"]=="refused");
+  assert(data["receipts"][receipt.id]["message"]==data["extruder_service"]["reason"]);
+  assert(service.submit(request).state=="pending"); // A deliberate new request gets a new identity.
+ }
+
+ // Reconnect a newly started screen to existing motion without dispatching E.
+ for(const auto*owner:{"standalone","openace"}){
+  StandaloneBackend service;auto data=ms;data["owner"]=owner;
+  data["extruder_service_session"]="live-helper";
+  data["extruder_service"]={{"id","live-request"},{"session","live-helper"},{"head","h2"},{"requested_mm",10},{"state","running"}};
+  service.observe(data);assert(!service.resume_step("different"));assert(service.resume_step("live-request"));
+  assert(service.can_stop_step("live-request"));
+  struct StopOnly:wmp_openace::HttpPort{
+   unsigned posts=0;
+   std::string get(const std::string&)override{assert(false);return "";}
+   std::string post(const std::string&path,const std::string&raw)override{
+    assert(path=="/printer/wmp/extruder/cancel");++posts;
+    // Klipper stops the extrusion running now and answers with state alone.
+    assert(Json::parse(raw)==Json::object());
+    return R"({"result":{"state":"accepted"}})";
+   }
+  } wire;
+  service.deliver(wire);assert(wire.posts==0);
+  assert(service.cancel_filament("live-request"));assert(service.resume_step("live-request"));
+  assert(!service.can_stop_step("live-request")); // Rebinding cannot erase queued Stop.
+  service.deliver(wire);assert(wire.posts==1);
+  data["extruder_service"].update({{"state","interrupted"},{"settled_mm",10},{"motion_settled",true},{"assist_cleanup","not_needed"}});
+  service.observe(data);assert(data["receipts"]["live-request"]["state"]=="failed");
+  assert(!service.resume_step("live-request"));service.deliver(wire);assert(wire.posts==1);
+  data["extruder_service"]["state"]="running";data["extruder_service_session"]="restarted-helper";
+  service.observe(data);assert(!service.resume_step("live-request"));
+ }
+
+ // Restore an uncertain request from a previous helper session using lookup
+ // only. The HTTP acknowledgement still waits for correlated status readback.
+ {
+  StandaloneBackend service;auto data=ms;
+  data["owner"]="openace";data["session"]="new-ui-session";data["extruder_service_session"]="new-helper";
+  data["extruder_service"]={{"id","old-request"},{"session","old-helper"},{"head","h2"},{"requested_mm",10},{"state","unknown"},{"coordinated",true}};
+  struct RefreshHttp:wmp_openace::HttpPort{
+   unsigned posts=0;
+   std::string get(const std::string&)override{assert(false);return "";}
+   std::string post(const std::string&path,const std::string&raw)override{
+    assert(path=="/printer/wmp/extruder/refresh");++posts;assert(Json::parse(raw)==Json::object());
+    // Klipper answers with the current extrusion record.
+    return Json{{"result",{{"id","old-request"},{"session","old-helper"},{"head","h2"},{"requested_mm",10},{"state","complete"}}}}.dump();
+   }
+  } wire;
+  service.observe(data,std::chrono::steady_clock::now()-std::chrono::seconds(3));assert(!service.can_refresh_step());
+  service.observe(data);assert(service.can_refresh_step());assert(service.refresh_step());assert(!service.refresh_step());
+  service.deliver(wire);assert(wire.posts==1);service.observe(data);
+  assert(data["receipts"]["old-request"]["state"]=="unknown");
+  data["extruder_service"].update({{"state","complete"},{"settled_mm",10},{"motion_settled",true},{"assist_cleanup","confirmed"}});
+  service.observe(data);assert(data["receipts"]["old-request"]["state"]=="complete");
+  assert(!service.can_refresh_step());service.deliver(wire);assert(wire.posts==1);
+  data["extruder_service"]["state"]="unknown";service.observe(data);assert(service.refresh_step());
+  data["extruder_service_session"]="changed-again";service.observe(data);service.deliver(wire);assert(wire.posts==1);
+ }
+
+ // Standalone reconciliation is offered only from explicit current-helper
+ // evidence. A reply alone cannot clear the unknown receipt or repeat E.
+ {
+  StandaloneBackend service;auto data=ms;
+  data["owner"]="standalone";data["extruder_service_session"]="live-helper";
+  data["extruder_service"]={{"id","unsettled-step"},{"session","live-helper"},{"head","h2"},{"requested_mm",10},
+    {"state","unknown"},{"coordinated",false},{"standalone_refresh_available",false}};
+  struct DrainHttp:wmp_openace::HttpPort{
+   unsigned posts=0;
+   std::string get(const std::string&)override{assert(false);return "";}
+   std::string post(const std::string&path,const std::string&raw)override{
+    assert(path=="/printer/wmp/extruder/refresh");++posts;assert(Json::parse(raw)==Json::object());
+    return Json{{"result",{{"id","unsettled-step"},{"session","live-helper"},{"head","h2"},{"requested_mm",10},{"state","interrupted"}}}}.dump();
+   }
+  } wire;
+  service.observe(data);assert(!service.can_refresh_step());
+  data["extruder_service"]["standalone_refresh_available"]=true;
+  service.observe(data);assert(service.can_refresh_step());assert(service.refresh_step());
+  service.deliver(wire);service.observe(data);assert(wire.posts==1);
+  assert(data["receipts"]["unsettled-step"]["state"]=="unknown");
+  data["extruder_service"].update({{"state","interrupted"},{"settled_mm",nullptr},{"motion_settled",true},{"assist_cleanup","not_needed"}});
+  service.observe(data);assert(data["receipts"]["unsettled-step"]["state"]=="failed");
+  assert(!service.can_refresh_step());service.deliver(wire);assert(wire.posts==1);
+  data["extruder_service"]["state"]="unknown";
+  data["extruder_service_session"]="restarted-helper";
+  service.observe(data);assert(!service.can_refresh_step());
+ }
 
  StandaloneBackend profiles;Http ph;
  ms["identity_revision"]=std::string(64,'a');ms["capabilities"]["save_identity"]=true;profiles.observe(ms);
@@ -388,6 +651,35 @@ int main(){
  assert(ph.script.find("WMP_SET_FILAMENT HEAD=2 EXPECT="+std::string(64,'a')+" PROFILE=")==0);
  assert(ms["receipts"][pr.id]["state"]=="pending");ms["sources"][0]["identity"]=draft["identity"];profiles.observe(ms);assert(ms["receipts"][pr.id]["state"]=="complete");
  save.arguments["draft"]["identity"]["color"]="red\nG28";assert(profiles.submit(save).state=="refused");
+ // Multi-colour identities: "color" is the primary, "additional_colors" the others.
+ {
+  const auto hex_of=[](const std::string&text){std::string out;const char*digits="0123456789abcdef";for(unsigned char ch:text){out+=digits[ch>>4];out+=digits[ch&15];}return out;};
+  const auto colours=[](int n){Json list=Json::array();for(int i=0;i<n;++i)list.push_back("#0000"+std::string(1,char('0'+i))+"0");return list;};
+  struct Case{const char*appearance;int extra;bool ok;};
+  for(const auto&c:{Case{"gradient",4,true},Case{"gradient",5,false},Case{"co-extrusion",2,true},Case{"co-extrusion",3,false},
+                    Case{"standard",0,true},Case{"standard",1,true},Case{"translucent",2,true},Case{"",1,true}}){
+   StandaloneBackend backend;Http wire;backend.observe(ms);
+   auto multi=ms["sources"][0];multi["identity"]={{"brand","Generic"},{"material","PETG"},{"color","#aabbcc"},{"additional_colors",colours(c.extra)}};
+   if(*c.appearance)multi["identity"]["appearance"]=c.appearance;
+   auto result=backend.submit({"save_identity",ms.at("revision"),"standalone",{{"draft",multi}}});
+   assert(result.state==(c.ok?"pending":"refused"));backend.deliver(wire);assert(wire.posts==(c.ok?1:0));
+   if(!c.ok)assert(result.message.find("at most")!=std::string::npos);
+   // Standard and translucent clear the extra colours on write.
+   const bool palette=std::string(c.appearance)=="gradient"||std::string(c.appearance)=="co-extrusion";
+   if(c.ok)assert((wire.script.find(hex_of("additional_colors"))!=std::string::npos)==palette);
+  }
+  for(const Json&bad:{Json("#00ff00"),Json::array({"00ff00"}),Json::array({"#00ff0"}),Json::array({7})}){
+   StandaloneBackend backend;backend.observe(ms);
+   auto multi=ms["sources"][0];multi["identity"]={{"brand","Generic"},{"material","PETG"},{"color","#aabbcc"},{"appearance","gradient"},{"additional_colors",bad}};
+   assert(backend.submit({"save_identity",ms.at("revision"),"standalone",{{"draft",multi}}}).state=="refused");
+  }
+  // The status snapshot carries the extra colours to the screen.
+  auto shown=ms;shown["sources"][0]["identity"]={{"brand","Generic"},{"material","PETG"},{"color","#aabbcc"},{"appearance","gradient"},{"additional_colors",colours(2)}};
+  StandaloneBackend viewer;viewer.observe(shown);App app(viewer);app.update(shown);
+  assert(app.data().value("fresh",false)&&app.data()["sources"][0]["identity"]["additional_colors"]==colours(2));
+  auto broken=shown;broken["sources"][0]["identity"]["additional_colors"]=Json::array({7});
+  App broken_app(viewer);broken_app.update(broken);assert(!broken_app.data().value("fresh",false));
+ }
 
  // Only explicit backend evidence permits recipe changes to an unused head
  // during an active job. The ordinary editor still requires explicit Save.
@@ -423,6 +715,25 @@ int main(){
   if(wire.posts)assert(wire.script.find(" PAUSE_ORIGIN=")==std::string::npos);
  }
 
+ // Extra colours: Gradient up to 4 (5 in total), Co-extrusion up to 2,
+ // Standard and Translucent none. They reach Klipper in the identity payload.
+ {
+  auto current=ms;current["job"]["state"]="idle";
+  const auto save=[&](const char*appearance,const Json&extra){
+   auto updated=current["sources"][0];updated["identity"]["appearance"]=appearance;updated["identity"]["additional_colors"]=extra;
+   StandaloneBackend settings;Http wire;settings.observe(current);
+   auto result=settings.submit({"save_identity",current.at("revision"),"standalone",{{"draft",updated}}});
+   settings.deliver(wire);assert(wire.posts==(result.state=="pending"?1:0));
+   return result.state;
+  };
+  assert(save("gradient",Json::array({"#111111","#222222","#333333","#444444"}))=="pending");
+  assert(save("gradient",Json::array({"#111111","#222222","#333333","#444444","#555555"}))=="refused");
+  assert(save("co-extrusion",Json::array({"#111111","#222222"}))=="pending");
+  assert(save("co-extrusion",Json::array({"#111111","#222222","#333333"}))=="refused");
+  assert(save("standard",Json::array())=="pending");
+  assert(save("translucent",Json::array({"#111111"}))=="pending"); // Cleared on write, not refused.
+  assert(save("gradient",Json::array({"red"}))=="refused");
+ }
  // Idle recipe edits conflict only with service using that same head.
  for(const auto*active_head:{"h0","h2","","bad"})for(const auto*state:{"pending","running","unknown"}){
   auto current=ms;current["job"]["state"]="idle";current["filament_operation"]={{"state",state},{"head",active_head}};
@@ -461,6 +772,18 @@ int main(){
   context["routes"]=Json::array({{{"id","T7"},{"tool",7},{"head","h2"},{"source","external:h2"},{"eligible",true},{"sliced_rows",Json::array({"0"})}}});
   context["files"]=Json::array({{{"id","part.gcode"},{"metadata_error",""},{"sliced",Json::array({{{"id","0"}}})},{"file_identity",{{"size",1234},{"modified",100.0}}}}});
   Request request={"start_print",context["revision"],"openace",{{"file","part.gcode"},{"routes",{{"0","T7"}}},{"options",{{"leveling",false},{"timelapse",true}}}}};
+  for(const auto*operation:{"filament_operation","toolhead_operation","extruder_service"})for(const auto*state:{"pending","running"}){
+   auto busy=context;busy[operation]={{"state",state},{"physical_owner","wm"}};
+   StandaloneBackend guarded;Http no_send;int staged=0;
+   guarded.print_context([&](const Json&){++staged;return true;});guarded.observe(busy);
+   assert(!guarded.unavailable("start_print").empty());
+   assert(guarded.submit(request).state=="refused");guarded.deliver(no_send);
+   assert(no_send.posts==0&&staged==0);
+   StandaloneBackend queued;Http late_wire;
+   queued.print_context([&](const Json&){++staged;return true;});queued.observe(context);
+   assert(queued.submit(request).state=="pending");queued.observe(busy);queued.deliver(late_wire);
+   assert(late_wire.posts==0&&staged==0);
+  }
   StandaloneBackend transport;wmp_openace::UiChannel channel;OpenAceBackend management(channel);NativeBackend router(management,transport);router.owner("openace");
   Http wire;std::string settled;int prepared=0;
   transport.print_context([&](const Json&options){++prepared;assert(options["timelapse"]==true);return true;},[&](const std::string&state){settled=state;});
@@ -476,22 +799,22 @@ int main(){
   transport.observe(context);assert(context["receipts"][result.id]["state"]=="pending");
   context["ace_job"]["config_revision"]=7;transport.observe(context);
   assert(context["receipts"][result.id]["state"]=="complete"&&settled=="complete");
-  // Freeze file identity at the click even if a caller accidentally retains
-  // revision while refreshing metadata. No flags or command may be staged.
+  // File metadata that changes between the press and dispatch does not
+  // refuse the start: the request describes the file as it is now.
   {
    auto ready=context;ready["job"]["state"]="idle";
-   StandaloneBackend changed;Http no_send;int staged=0;
+   StandaloneBackend changed;Http sent;int staged=0;
    changed.print_context([&](const Json&){++staged;return true;});changed.observe(ready);
    auto ticket=changed.submit(request);assert(ticket.state=="pending");
-   ready["files"][0]["file_identity"]["size"]=4321;changed.observe(ready);changed.deliver(no_send);changed.observe(ready);
-   assert(no_send.posts==0&&staged==0&&ready["receipts"][ticket.id]["state"]=="refused");
+   ready["files"][0]["file_identity"]["size"]=4321;changed.observe(ready);changed.deliver(sent);
+   assert(sent.posts==1&&staged==1);
   }
   // Lost response remains unresolved, sends no retry, then reconciles from
   // the matching helper receipt and frozen openACE job.
   StandaloneBackend lost;Http timeout;timeout.fail=true;lost.print_context([](const Json&){return true;});
   context["job"]["state"]="idle";context["print_submission"]=Json::object();context["ace_job"]=nullptr;lost.observe(context);
   result=lost.submit(request);assert(result.state=="pending");lost.deliver(timeout);lost.deliver(timeout);lost.observe(context);
-  assert(timeout.posts==1&&context["receipts"][result.id]["state"]=="unknown");assert(lost.submit(request).state=="refused");
+  assert(timeout.posts==1&&context["receipts"][result.id]["state"]=="unknown");assert(lost.unavailable("start_print").empty());
   context["print_submission"]={{"id",result.id},{"session","helper-1"},{"file","part.gcode"},{"state","submitted"}};
   context["job"]["state"]="paused";context["ace_job"]={{"active",true},{"source","override"},{"file","part.gcode"},{"pairs",payload["pairs"]},{"config_revision",7}};
   lost.observe(context);assert(context["receipts"][result.id]["state"]=="complete");
@@ -500,7 +823,7 @@ int main(){
   context["job"]["state"]="idle";context["print_submission"]=Json::object();context["ace_job"]=nullptr;failed.observe(context);
   auto f=failed.submit(request);assert(f.state=="pending");failed.deliver(error);
   context["print_submission"]={{"id",f.id},{"session","42"},{"file","part.gcode"},{"state","not_started"},{"error","File changed during preparation"}};
-  failed.observe(context);assert(failed.machine_request_pending()&&terminal=="unknown");
+  failed.observe(context);assert(!failed.machine_request_pending()&&terminal=="unknown");
   context["print_submission"]["session"]="helper-1";failed.observe(context);
   assert(!failed.machine_request_pending()&&terminal=="refused"&&error.posts==1);
   assert(context["receipts"][f.id]["message"].get<std::string>().find("File changed during preparation")!=std::string::npos);
@@ -553,8 +876,8 @@ int main(){
   auto ready=ps;StandaloneBackend changed;Http no_send;int staged=0;
   changed.print_context([&](const Json&){++staged;return true;});changed.observe(ready);
   auto ticket=changed.submit(start);assert(ticket.state=="pending");
-  ready["files"][0]["file_identity"]["modified"]=101.0;changed.observe(ready);changed.deliver(no_send);changed.observe(ready);
-  assert(no_send.posts==0&&staged==0&&ready["receipts"][ticket.id]["state"]=="refused");
+  ready["files"][0]["file_identity"]["modified"]=101.0;changed.observe(ready);changed.deliver(no_send);
+  assert(no_send.posts==1&&staged==1); // The current file identity is sent.
  }
  StandaloneBackend refusal;Http rh;refusal.observe(ps);int settlements=0;refusal.print_context([](const Json&){return false;},[&](const std::string&){++settlements;});auto rr=refusal.submit(start);assert(rr.state=="pending");refusal.deliver(rh);refusal.observe(ps);assert(rh.posts==0&&settlements==0&&ps["receipts"][rr.id]["state"]=="refused");
  StandaloneBackend uncertain;Http uh;uncertain.observe(ps);uncertain.print_context([](const Json&){throw std::runtime_error("context uncertain");return true;});auto ur=uncertain.submit(start);uncertain.deliver(uh);uncertain.observe(ps);assert(uh.posts==0&&ps["receipts"][ur.id]["state"]=="unknown");
@@ -604,7 +927,7 @@ int main(){
   prep.observe(data);
   assert(!flags.armed()&&screen==0&&selected==1&&!prep.machine_request_pending()&&prep.unresolved_request_id().empty());
   assert(data["receipts"][ticket.id]["state"]=="refused");
-  assert(data["receipts"][ticket.id]["message"].get<std::string>().find("may have changed")!=std::string::npos);
+  assert(data["receipts"][ticket.id]["message"].get<std::string>().find("Print was not started.")==0);
   prep.deliver(wire);assert(wire.posts==1); // No automatic retry.
   data["job"]["state"]="paused";prep.observe(data);assert(prep.submit(start).state=="refused");
   data["job"]["state"]="idle";prep.observe(data);auto next=prep.submit(start);
@@ -648,42 +971,35 @@ int main(){
  assert(!projected["procedures"][0].contains("target"));
  assert(projected["procedure_errors"]["h2:unload"]=="Heat Head 3 to 235 C before unload");
  assert(native::project(status,Json::object(),false,"session")["capabilities"]["load"]==false);
- // Material sequence IDs remain bounded across many requests and use the
- // advertised high-water mark, local unsent gaps, and current session.
+ // Load, Unload, Take and Dock send no SESSION or SEQUENCE, even when an
+ // older printer still advertises request sequences; the screen's own ID
+ // names the result.
  for(bool filament:{false,true}){
   auto data=cs;data["job"]["state"]="idle";data["material_request_sequence_protocol"]=1;
   data["filament_request_sequence"]=1050;data["toolhead_request_sequence"]=2050;
   data["capabilities"][filament?"load":"toolhead_action"]=true;
   data["attachment"]={{"state","attached"},{"head","h1"}};
-  std::string procedure(64,'b');
-  data["procedures"]=Json::array({{{"action","load"},{"head","h2"},{"source","external:h2"},{"token",procedure},{"revision",data["revision"]}}});
+  data["procedures"]=Json::array({{{"action","load"},{"head","h2"},{"source","external:h2"},{"revision",data["revision"]}}});
   Request request={filament?"load":"take",data["revision"],"standalone",filament?
-   Json{{"head","h2"},{"source","external:h2"},{"procedure_token",procedure}}:
-   Json{{"head","h2"},{"attached","h1"}}};
-  StandaloneBackend backend;Http wire;const std::string kind=filament?"filament":"toolhead";
-  for(int index=1;index<=3;++index){
-   if(index==3){data["session"]="new-session";data["filament_request_sequence"]=0;data["toolhead_request_sequence"]=0;}
+   Json{{"head","h2"},{"source","external:h2"}}:Json{{"head","h2"},{"attached","h1"}}};
+  StandaloneBackend backend;Http wire;
+  for(int index=1;index<=2;++index){
    backend.observe(data);auto receipt=backend.submit(request);
-   const auto number=index==3?1:(filament?1050:2050)+index;
-   assert(receipt.state=="pending"&&receipt.id==kind+"_"+std::to_string(number));
+   assert(receipt.state=="pending"&&receipt.id.compare(0,3,"wm-")==0);
    backend.deliver(wire);
-   assert(wire.script.find(" SEQUENCE="+std::to_string(number))!=std::string::npos);
-   assert(wire.script.find(" SESSION="+data["session"].get<std::string>())!=std::string::npos);
-   if(index==3){
-    data[filament?"filament_operation":"toolhead_operation"]={{"id",receipt.id},{"session",data["session"]},{"previous_session","old-session"},{"head","h2"},{"action",filament?"load":"take"},{"state","complete"}};
-    backend.observe(data);assert(data["receipts"][receipt.id]["state"]=="pending");
-   }
+   assert(wire.script.find(" SEQUENCE=")==std::string::npos&&wire.script.find(" ID="+receipt.id)!=std::string::npos);
+   assert(!filament||wire.script.find(" SESSION=")==std::string::npos);
    data[filament?"filament_operation":"toolhead_operation"]={{"id",receipt.id},{"session",data["session"]},{"head","h2"},{"action",filament?"load":"take"},{"state","complete"}};
-   backend.observe(data);assert(!backend.machine_request_pending());
+   backend.observe(data);assert(!backend.machine_request_pending()&&data["receipts"][receipt.id]["state"]=="complete");
   }
  }
  // Sequence timeouts never resend; a later matching backend receipt reconciles.
  StandaloneBackend sequences;Http seqhttp;auto seqstate=cs;seqstate["job"]["state"]="idle";
- seqstate["capabilities"]["load"]=true;std::string token(64,'b');
- seqstate["procedures"]=Json::array({{{"action","load"},{"head","h2"},{"source","external:h2"},{"token",token},{"revision",seqstate["revision"]}}});
- sequences.observe(seqstate);Request seq={"load",seqstate["revision"],"standalone",{{"head","h2"},{"source","external:h2"},{"procedure_token",token}}};
+ seqstate["capabilities"]["load"]=true;
+ seqstate["procedures"]=Json::array({{{"action","load"},{"head","h2"},{"source","external:h2"},{"revision",seqstate["revision"]}}});
+ sequences.observe(seqstate);Request seq={"load",seqstate["revision"],"standalone",{{"head","h2"},{"source","external:h2"}}};
  auto sr=sequences.submit(seq);assert(sr.state=="pending");seqhttp.fail=true;sequences.deliver(seqhttp);sequences.observe(seqstate);
- assert(seqhttp.script=="WMP_FILAMENT_SEQUENCE HEAD=2 ACTION=load ID="+sr.id+" TOKEN="+token);
+ assert(seqhttp.script=="WMP_FILAMENT_SEQUENCE HEAD=2 ACTION=load ID="+sr.id+" SOURCE=external:h2");
  assert(seqstate["receipts"][sr.id]["state"]=="unknown");assert(!sequences.machine_request_pending());
  sequences.deliver(seqhttp);assert(seqhttp.posts==1);
  seqstate["filament_operation"]={{"id",sr.id},{"session",seqstate["session"]},{"head","h2"},{"action","load"},{"state","complete"}};
@@ -692,7 +1008,11 @@ int main(){
  seqstate["filament_operation"]["id"]=sr.id;seqstate["filament_operation"]["state"]="failed";
  sequences.observe(seqstate);assert(seqstate["receipts"][sr.id]["state"]=="failed");
  Request checked={"confirm_filament",seqstate["revision"],"standalone",{{"head","h2"},{"state","empty"}}};assert(sequences.submit(checked).state=="pending");
- seq.arguments["procedure_token"]=std::string(64,'c');assert(sequences.submit(seq).state=="refused");
+ // A plan token from an older screen request is never sent; SOURCE picks the slot.
+ auto tokened=seq;tokened.arguments["procedure_token"]=std::string(64,'c');sequences.deliver(seqhttp);
+ seqstate["filament_operation"]=Json::object();sequences.observe(seqstate);
+ auto passed=sequences.submit(tokened);assert(passed.state=="pending");
+ seqhttp.fail=false;sequences.deliver(seqhttp);assert(seqhttp.script.find(" TOKEN=")==std::string::npos);
 
  // Stop has a separate endpoint and retains the original pending receipt.
  {
@@ -708,7 +1028,7 @@ int main(){
    }
   } cancel_http;
   StandaloneBackend stopping;auto current=seqstate;current["filament_cancel_protocol"]=1;
-  current["filament_operation"]=Json::object();seq.arguments["procedure_token"]=token;
+  current["filament_operation"]=Json::object();
   stopping.observe(current);auto ticket=stopping.submit(seq);assert(ticket.state=="pending");
   assert(!stopping.cancel_filament(ticket.id));stopping.deliver(cancel_http);
   stopping.observe(current);assert(current["receipts"][ticket.id]["state"]=="unknown");
@@ -724,7 +1044,7 @@ int main(){
   stopping.observe(current);assert(current["receipts"][ticket.id]["state"]=="failed");assert(!stopping.cancel_filament(ticket.id));
  }
 
- // Tool Cancel reuses the procedure transport, with an immutable action binding.
+ // Tool Stop targets the running operation even with stale screen status.
  for(const auto*action:{"take","dock"})for(bool lost_reply:{false,true}){
   struct ToolCancelHttp:wmp_openace::HttpPort{
    unsigned commands=0,cancels=0;Json body;bool lost=false;
@@ -745,12 +1065,10 @@ int main(){
   auto receipt=backend.submit({action,"rev","standalone",{{"head",head},{"attached","h1"}}});
   assert(receipt.state=="pending");backend.deliver(wire);assert(wire.commands==1);
   data["toolhead_operation"]={{"id",receipt.id},{"session","tool-cancel"},{"head",head},{"action",action},{"state","running"}};
-  backend.observe(data);assert(!backend.cancel_operation(receipt.id));
-  data["toolhead_cancel_protocol"]=1;backend.observe(data);
-  auto bad=data;bad["toolhead_operation"]["action"]="other";backend.observe(bad);assert(!backend.cancel_operation(receipt.id));
-  bad=data;bad["fresh"]=false;backend.observe(bad);assert(!backend.cancel_operation(receipt.id));
-  backend.observe(data);assert(!backend.cancel_operation("old"));assert(backend.cancel_operation(receipt.id));
-  backend.deliver(wire);assert(wire.cancels==1&&wire.commands==1&&wire.body.at("action")==action);
+  backend.observe(data);
+  auto stale=data;stale["fresh"]=false;backend.observe(stale);
+  assert(!backend.cancel_operation("old"));assert(backend.cancel_operation(receipt.id));
+  backend.deliver(wire);assert(wire.cancels==1&&wire.commands==1&&wire.body.at("scope")=="current");
   assert(!backend.cancel_operation(receipt.id));
   data["toolhead_operation"]["state"]="unknown";data["toolhead_operation"]["cancelled"]=true;
   backend.observe(data);assert(data["receipts"][receipt.id]["state"]=="unknown");
@@ -763,14 +1081,14 @@ int main(){
    std::string get(const std::string&)override{return "{}";}
    std::string post(const std::string&path,const std::string&raw)override{
     assert(path=="/printer/gcode/script");last=Json::parse(raw).at("script").get<std::string>();
-    assert(last.find("WMP_CHECK_COMMAND_GENERATION SESSION=")==0);auto end=last.find('\n');assert(end!=std::string::npos);last=last.substr(end+1);
+    assert(last.find("WMP_CHECK_COMMAND_GENERATION")==std::string::npos);
     if(last.find("WMP_RECOVER_FILAMENT ")==0){++recoveries;if(fail)return R"({"error":{"message":"Not stopped"}})";}
     else {assert(last.find("WMP_FILAMENT_SEQUENCE ")==0);++loads;}
     return R"({"result":"ok"})";
    }
   } http;
   StandaloneBackend recovering;auto current=seqstate;current["filament_operation"]=Json::object();current["filament_recovery_protocol"]=1;
-  seq.arguments["procedure_token"]=token;recovering.observe(current);auto ticket=recovering.submit(seq);assert(ticket.state=="pending");recovering.deliver(http);
+  recovering.observe(current);auto ticket=recovering.submit(seq);assert(ticket.state=="pending");recovering.deliver(http);
   current["filament_operation"]={{"id",ticket.id},{"session",current["session"]},{"head","h2"},{"action","load"},{"state","unknown"},{"message","Heater stop uncertain"}};
   recovering.observe(current);assert(current["receipts"][ticket.id]["state"]=="unknown");assert(!recovering.recover_filament("old-id"));
   auto stale=current;stale["fresh"]=false;recovering.observe(stale);assert(!recovering.recover_filament(ticket.id));
@@ -843,34 +1161,32 @@ int main(){
   assert(current["capabilities"]["unload"]==true&&current["capabilities"]["load"]==false);
   StandaloneBackend physical;wmp_openace::UiChannel channel;OpenAceBackend management(channel);NativeBackend router(management,physical);router.owner("openace");
   physical.observe(current);Http wire;wire.fail=true;
-  Request unload={"unload",current["revision"],"openace",{{"head","h2"},{"source","ace0:1"},{"procedure_token",token}}};
+  Request unload={"unload",current["revision"],"openace",{{"head","h2"},{"source","ace0:1"}}};
   auto ticket=router.submit(unload);assert(ticket.state=="pending");physical.deliver(wire);physical.deliver(wire);physical.observe(current);
   assert(wire.posts==1&&current["receipts"][ticket.id]["state"]=="unknown");
-  assert(wire.script=="WMP_FILAMENT_SEQUENCE HEAD=2 ACTION=unload ID="+ticket.id+" TOKEN="+token);
+  assert(wire.script=="WMP_FILAMENT_SEQUENCE HEAD=2 ACTION=unload ID="+ticket.id+" SOURCE=ace0:1");
   current["filament_operation"]={{"id",ticket.id},{"session","42"},{"head","h2"},{"action","unload"},{"state","complete"}};
   physical.observe(current);assert(current["receipts"][ticket.id]["state"]=="unknown");
   current["filament_operation"]["session"]="helper-unload";physical.observe(current);
   assert(current["receipts"][ticket.id]["state"]=="complete");
-  current["heater_manual_ready"]=false;physical.observe(current);assert(router.submit(unload).state=="refused");
+  current["openace_busy"]=true;physical.observe(current);assert(router.submit(unload).state=="refused");
   raw["wm_material"]["openace_load_protocol"]=1;raw["wm_material"]["filament_procedures"][0]["action"]="load";
   auto loading=native::project(raw,ace,true,"unused");assert(loading["capabilities"]["load"]==true);
   StandaloneBackend loader;NativeBackend load_router(management,loader);load_router.owner("openace");loader.observe(loading);Http load_wire;
-  Request load={"load",loading["revision"],"openace",{{"head","h2"},{"source","ace0:1"},{"procedure_token",token}}};
+  Request load={"load",loading["revision"],"openace",{{"head","h2"},{"source","ace0:1"}}};
   auto load_ticket=load_router.submit(load);assert(load_ticket.state=="pending");loader.deliver(load_wire);loader.deliver(load_wire);
-  assert(load_wire.posts==1&&load_wire.script=="WMP_FILAMENT_SEQUENCE HEAD=2 ACTION=load ID="+load_ticket.id+" TOKEN="+token);
+  assert(load_wire.posts==1&&load_wire.script=="WMP_FILAMENT_SEQUENCE HEAD=2 ACTION=load ID="+load_ticket.id+" SOURCE=ace0:1");
   loading["filament_cancel_protocol"]=1;
   loading["filament_operation"]={{"id",load_ticket.id},{"session","helper-unload"},{"head","h2"},{"action","load"},{"state","running"}};
-  loader.observe(loading);assert(!loader.cancel_filament(load_ticket.id));
-  loading["filament_operation"]["openace_cancel_supported"]=true;
-  auto stale_helper=loading;stale_helper["print_helper_session"]="replacement";
-  loader.observe(stale_helper);assert(!loader.cancel_filament(load_ticket.id));
-  loader.observe(loading);assert(loader.cancel_filament(load_ticket.id));
+  loader.observe(loading);
+  auto stale_helper=loading;stale_helper["fresh"]=false;stale_helper["print_helper_session"]="replacement";
+  loader.observe(stale_helper);assert(loader.cancel_filament(load_ticket.id));
   struct AceStopHttp:wmp_openace::HttpPort{
    unsigned calls=0;
    std::string get(const std::string&)override{return "{}";}
    std::string post(const std::string&path,const std::string&raw)override{
     ++calls;assert(path=="/printer/wmp/filament/cancel");auto body=Json::parse(raw);
-    assert(body["session"]=="helper-unload"&&body["head"]=="h2");
+    assert(body["scope"]=="current"&&body["session"]=="helper-unload"&&body["head"]=="h2");
     return Json{{"result",{{"id",body["id"]},{"session",body["session"]},{"state","requested"}}}}.dump();
    }
   } stop_wire;
@@ -881,7 +1197,7 @@ int main(){
   assert(loading["receipts"][load_ticket.id]["message"]=="openACE verified the selected source loaded.");
   StandaloneBackend reconcile;
   loading["filament_recovery_protocol"]=1;
-  loading["filament_operation"]={{"id","direct-recovery"},{"session","helper-unload"},{"head","h2"},{"action","load"},{"state","unknown"}};
+  loading["filament_operation"]={{"id","direct-recovery"},{"session","helper-unload"},{"head","h2"},{"action","load"},{"state","unknown"},{"physical_owner","wm"},{"metadata_owner","openace"}};
   reconcile.observe(loading);assert(!reconcile.resume_filament("direct-recovery"));
   loading["filament_operation"]["openace_recovery_supported"]=true;
   reconcile.observe(loading);assert(reconcile.resume_filament("direct-recovery"));
@@ -889,13 +1205,51 @@ int main(){
   assert(!reconcile.recover_filament("direct-recovery"));reconcile.observe(loading);
   assert(reconcile.recover_filament("direct-recovery"));
   Http recovery_wire;reconcile.deliver(recovery_wire);
-  assert(recovery_wire.script=="WMP_RECOVER_FILAMENT ID=direct-recovery SESSION=helper-unload HEAD=2 GENERATION=0");
+  assert(recovery_wire.script=="WMP_RECOVER_FILAMENT ID=direct-recovery SESSION=helper-unload HEAD=2");
   reconcile.observe(loading);assert(loading["receipts"]["direct-recovery"]["state"]=="unknown");
-  loading["filament_operation"]["state"]="failed";loading["filament_operation"]["message"]="Stopped; heater off.";
+  loading["filament_operation"]["state"]="failed";loading["filament_operation"]["recovered"]=true;loading["filament_operation"]["message"]="Stopped; heater off.";
   reconcile.observe(loading);assert(loading["receipts"]["direct-recovery"]["state"]=="failed");
   assert(!reconcile.recover_filament("direct-recovery"));
 
  }
 
+ }
+ // Stop acts on the live movement record alone, with no remembered request.
+ {
+  struct StopWire:wmp_openace::HttpPort{
+   unsigned stops=0;Json body;
+   std::string get(const std::string&)override{return "{}";}
+   std::string post(const std::string&path,const std::string&raw)override{assert(path=="/printer/wmp/extruder/cancel");++stops;body=Json::parse(raw);return "{}";}
+  } wire;
+  StandaloneBackend backend;
+  assert(!backend.stop_live_step(Json{{"id","j1"},{"session","s"},{"head","h3"},{"state","complete"}}));
+  assert(backend.stop_live_step(Json{{"id","j1"},{"session","s"},{"head","h3"},{"state","running"}}));
+  backend.deliver_stop(wire);backend.deliver_stop(wire);
+  assert(wire.stops==1&&wire.body==Json::object());
+ }
+ // STOP NOW during an openACE held stop: one id-bound abort without intent.
+ {
+  struct AbortWire:wmp_openace::HttpPort{
+   unsigned aborts=0;Json body;
+   std::string get(const std::string&)override{return "{}";}
+   std::string post(const std::string&path,const std::string&raw)override{assert(path=="/printer/openace/abort");++aborts;body=Json::parse(raw);return "{}";}
+  } wire;
+  StandaloneBackend backend;assert(!backend.stop_openace_now(""));
+  assert(backend.stop_openace_now("swap_7"));backend.deliver_stop(wire);backend.deliver_stop(wire);
+  assert(wire.aborts==1&&wire.body.at("id")=="swap_7"&&!wire.body.contains("intent"));
+ }
+ // Stop of an operation the screen did not start: the first press asks
+ // openACE to finish a pull-back; the second stops at once.
+ {
+  struct AbortWire:wmp_openace::HttpPort{
+   std::vector<Json>bodies;
+   std::string get(const std::string&)override{return "{}";}
+   std::string post(const std::string&path,const std::string&raw)override{assert(path=="/printer/openace/abort");bodies.push_back(Json::parse(raw));return "{}";}
+  } wire;
+  StandaloneBackend backend;assert(!backend.stop_openace("",false));
+  assert(backend.stop_openace("oa-268000-4",false));backend.deliver_stop(wire);
+  assert(backend.stop_openace("oa-268000-4",true));backend.deliver_stop(wire);backend.deliver_stop(wire);
+  assert(wire.bodies.size()==2&&wire.bodies[0]==Json({{"id","oa-268000-4"},{"reason","Stopped from the printer screen"},{"intent","stop"}}));
+  assert(wire.bodies[1].at("id")=="oa-268000-4"&&!wire.bodies[1].contains("intent"));
  }
 }

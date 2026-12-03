@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "product": "openace",
+  "declaration_kind": "packaged_contracts",
+  "apis": {
+    "printer_services": {
+      "version": 1,
+      "host_attribute": "printer_services",
+      "methods": [
+        "register_provider",
+        "plan",
+        "execute",
+        "lookup",
+        "status",
+        "cancel"
+      ],
+      "operations": [
+        "forward_e",
+        "bounded_e",
+        "take",
+        "dock"
+      ],
+      "runtime_negotiation_required": true
+    },
+    "unit_management": {
+      "version": 1,
+      "host_attribute": "unit_management",
+      "methods": [
+        "preview_remove",
+        "remove"
+      ],
+      "runtime_negotiation_required": true
+    },
+    "filament_services": {
+      "version": 1,
+      "host_attribute": "filament_services",
+      "methods": [
+        "plan",
+        "execute",
+        "lookup",
+        "status",
+        "cancel",
+        "continue_operation"
+      ],
+      "runtime_negotiation_required": true,
+      "operations": [
+        "load",
+        "unload"
+      ]
+    },
+    "manual_filament": {
+      "version": 1,
+      "host_attribute": "manual_filament",
+      "methods": [
+        "begin",
+        "finish",
+        "lookup"
+      ],
+      "runtime_negotiation_required": true
+    },
+    "dryers": {
+      "version": 1,
+      "host_attribute": "dryers",
+      "methods": [
+        "start",
+        "stop",
+        "lookup",
+        "status"
+      ],
+      "runtime_negotiation_required": true
+    },
+    "print_control": {
+      "version": 1,
+      "host_attribute": "print_control",
+      "methods": [
+        "status",
+        "cancel",
+        "lookup"
+      ],
+      "runtime_negotiation_required": true
+    }
+  },
+  "targets": {
+    "zr_ultra": {
+      "profile": "install/profiles/zr_ultra.env",
+      "template": "config/openace-zr_ultra.cfg"
+    }
+  },
+  "owned_surfaces": {
+    "python_package": "openace",
+    "klipper_extra_pattern": "openace*.py",
+    "config_file": "openace.cfg",
+    "klipper_section": "openace",
+    "include": "[include openace.cfg]",
+    "moonraker_section": "update_manager openace",
+    "installer_manifest": "openace-install.manifest",
+    "shared_save_variables_keys": [
+      "openace_state"
+    ],
+    "klipper_section_prefixes": [
+      "openace_head ",
+      "openace_unit ",
+      "openace_path "
+    ],
+    "gcode_macro_prefixes": [
+      "_OPENACE_ZRU_"
+    ]
+  },
+  "coexistence": {
+    "shared_save_variables_file_owned": false,
+    "vendor_save_variables_restored_on_resume": [
+      "box_modify_t<n>"
+    ],
+    "include_order_qualified": false,
+    "automatic_installer_negotiation": false
+  },
+  "runtime_query": "compatibility",
+  "offline_discovery": {
+    "relative_to_klippy": "openace/compatibility.json",
+    "package_resource": "openace:compatibility.json"
+  }
+}

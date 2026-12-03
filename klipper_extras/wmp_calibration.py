@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Calibration commands, attempts and heater ownership."""
 import logging
+from math import isfinite
 
 
 import re
@@ -11,12 +12,8 @@ import uuid
 import os
 
 
-from contextlib import contextmanager
-
-
 try:
     from . import wmp_calibration_outcome
-    from .wmp_calibration_records import CalibrationSaveRecord
     from .wmp_calibration_checkpoint import Checkpoints
     from .wmp_raw_homing import RawHoming
     from .wmp_calibration_progress import CalibrationProgress
@@ -24,9 +21,9 @@ try:
     from .wmp_nozzle_touch import NozzleTouch
     from .wmp_offset_snapshot import OffsetSnapshot
     from .wmp_probe_editor import ProbeEditorCommands
+    from .wmp_openace_adapter import openace_local_owner
 except ImportError:
     import wmp_calibration_outcome
-    from wmp_calibration_records import CalibrationSaveRecord
     from wmp_calibration_checkpoint import Checkpoints
     from wmp_raw_homing import RawHoming
     from wmp_calibration_progress import CalibrationProgress
@@ -34,103 +31,21 @@ except ImportError:
     from wmp_nozzle_touch import NozzleTouch
     from wmp_offset_snapshot import OffsetSnapshot
     from wmp_probe_editor import ProbeEditorCommands
+    from wmp_openace_adapter import openace_local_owner
 
 
-class CalibrationHeaterOwnership:
-    """Observe target mutations without changing heater API semantics.
+try:
+    from .wmp_bed_level import BedLevelSweep
+except ImportError:
+    from wmp_bed_level import BedLevelSweep
 
-    A suspended calibration's reactor callbacks do not share its greenlet.
-    PID alter_target calls may retain ownership through the current control,
-    but an intervening external target write (even the same value) revokes it.
-    """
-    def __init__(self, heaters, current_actor):
-        self.current_actor = current_actor
-        self.contexts, self.records = {}, []
-        self.enabled = False
-        for heater in heaters.values():
-            if any(not callable(getattr(heater, method, None))
-                   for method in ('set_temp', 'set_control', 'alter_target')):
-                raise ValueError('Heater target API is unavailable')
-            if getattr(heater, '_wmp_calibration_target_tracker', None) is not None:
-                raise ValueError('Heater target API already has a calibration tracker')
-        for heater in heaters.values():
-            record = {'heater': heater, 'owner': None, 'control_owner': None,
-                      'control': None, 'version': 0}
-            self.records.append(record)
-            for method in ('set_temp', 'set_control', 'alter_target'):
-                original = getattr(heater, method)
-                setattr(heater, method, self._wrap(record, method, original))
-            heater._wmp_calibration_target_tracker = self
-        self.enabled = True
-
-    def _wrap(self, record, method, original):
-        def observed(*args, **kwargs):
-            if not self.enabled:
-                return original(*args, **kwargs)
-            actor = self.contexts.get(self.current_actor())
-            owner = actor
-            if (method == 'alter_target' and owner is None
-                    and record['owner'] == record['control_owner']
-                    and record['control'] is getattr(record['heater'], 'control', None)):
-                owner = record['control_owner']
-            record['version'] += 1
-            version = record['version']
-            previous_target = getattr(record['heater'], 'target_temp', None)
-            try:
-                result = original(*args, **kwargs)
-            except Exception:
-                # Retain the original error. A setter which changed its target
-                # before failing still changed ownership; a clean validation
-                # refusal does not steal the prior operation's heater.
-                if (record['version'] == version and previous_target !=
-                        getattr(record['heater'], 'target_temp', None)):
-                    record['owner'] = owner
-                raise
-            if record['version'] == version:
-                record['owner'] = owner
-                if method == 'set_control':
-                    record['control'] = getattr(record['heater'], 'control', None)
-                    record['control_owner'] = owner
-            return result
-        return observed
-
-    @contextmanager
-    def executing(self, owner):
-        actor = self.current_actor()
-        previous = self.contexts.get(actor)
-        self.contexts[actor] = owner
-        try:
-            yield
-        finally:
-            if previous is None:
-                self.contexts.pop(actor, None)
-            else:
-                self.contexts[actor] = previous
-
-    def release(self, owner):
-        for record in self.records:
-            if record['owner'] == owner:
-                record['owner'] = None
-            if record['control_owner'] == owner:
-                record['control_owner'] = None
-
-    def cool(self, owner):
-        errors = []
-        for record in self.records:
-            if record['owner'] != owner:
-                continue
-            heater = record['heater']
-            try:
-                if heater.target_temp:
-                    heater.set_temp(0.)
-            except Exception as error:
-                errors.append(str(error))
-        self.release(owner)
-        if errors:
-            raise RuntimeError('Owned calibration heater cleanup failed: ' + '; '.join(errors))
+try:
+    from .wmp_calibration_cleanup import CalibrationHeaterOwnership, CalibrationCleanup  # noqa: F401  re-exported
+except ImportError:
+    from wmp_calibration_cleanup import CalibrationHeaterOwnership, CalibrationCleanup  # noqa: F401  re-exported
 
 
-class CalibrationCommands:
+class CalibrationCommands(CalibrationCleanup):
     """Keep separately queued calibration stages within their invocation.
 
     Sequenced Maintenance attempts can retire a refusal before any execution.
@@ -158,10 +73,8 @@ class CalibrationCommands:
         self.save_result = {'protocol': 1, 'state': 'unconfirmed', 'session': '', 'request': '', 'error': ''}
         self._save_requests = set()
         self._attempts = {}  # Legacy v1 tombstones; never evict replay protection.
-        self._ticket_counter = 0
-        self._ticket_attempt = None
         self._current_attempt = None
-        self._pending_cancel = None  # At most one advertised next-ticket cancellation.
+        self._pending_cancel = None  # A Stop for a run whose first stage has not arrived.
         self.executing = None  # The bound attempt whose command is executing.
         self.checkpoints = Checkpoints(self)
         self.raw_homing = RawHoming(self)
@@ -176,17 +89,142 @@ class CalibrationCommands:
         gcode.register_command('_WMP_CALIBRATION_COMMAND', self.cmd_run,
                                desc='Execute a stock calibration stage with failure latching')
         gcode.register_command('_WMP_HOME_COMMAND', self.cmd_home,
-                               desc='Execute one ticket-bound standalone homing request')
+                               desc='Execute one standalone homing request')
+        gcode.register_command('WMP_XY_PROBE_HEIGHT', self.cmd_xy_probe_height,
+                               desc='Show the active X/Y offset probing height without moving')
         self.progress = CalibrationProgress(self)
         self.nozzle_scrub = NozzleScrubCommands(self, config)
         self.nozzle_touch = NozzleTouch(self, config)
         self.offset_snapshot = OffsetSnapshot(self)
         self.probe_editor = ProbeEditorCommands(self)
+        self.bed_level = BedLevelSweep(printer) if callable(register) else None
+        self.bed_level_result = {}
+        gcode.register_command('_WMP_BED_LEVEL', self.cmd_bed_level,
+                               desc='Measure bed screw tilt in a calibration')
         webhooks = self.printer.lookup_object('webhooks', None)
         if webhooks is not None:
             webhooks.register_endpoint('wmp/calibration/cancel', self.handle_cancel)
         gcode.register_command('_WMP_OPERATION_STOP_POINT', self.cmd_stop_point,
                                desc='Observe operation cancellation outside native homing strokes')
+
+    def bed_level_status(self):
+        return {
+            'protocol': int(self.bed_level is not None and
+                            self.printer.lookup_object('screws_tilt_adjust', None) is not None),
+            'result': dict(self.bed_level_result),
+        }
+
+    def cmd_bed_level(self, gcmd):
+        printer = self.printer
+        find = printer.lookup_object
+        if self.bed_level is None or find('screws_tilt_adjust', None) is None:
+            raise gcmd.error('Bed screw positions are not configured')
+        material = find('wm_material', None)
+        if material is None or any(find(name, None) is not None for name in ('openace', 'AFC')):
+            raise gcmd.error('Bed leveling requires standalone WM+ motion ownership')
+        if (self.active or self.probe_editor.busy()
+                or self._current_attempt is not None and self._current_attempt['state'] == 'pending'):
+            raise gcmd.error('Finish the current operation before bed leveling')
+        attempt = self._attempt(gcmd, 'bed_level')
+        self._current_attempt = self.attempt_result = attempt
+        result = self.bed_level_result = {
+            'session': self.session, 'request': attempt['request'],
+            'state': 'preparing', 'point': 0, 'total': 4,
+        }
+        if attempt.get('cancel_requested'):
+            self._cancel_before_execution(attempt)
+            result.update(state='stopped', error='Stopped before preparing the printer.')
+            return
+
+        def stopped():
+            return bool(attempt.get('cancel_requested'))
+
+        def check_ownership():
+            self._check(gcmd)
+            sd = find('virtual_sdcard', None)
+            if ((sd is not None and (sd.is_active() or sd.is_cmd_from_sd()))
+                    or any(find(name, None) is not None for name in ('openace', 'AFC'))
+                    or material._print_cancel_active() or material._recovery_attempt_active()
+                    or any(material._material_operation_active(name)
+                           for name in ('filament_operation', 'toolhead_operation'))):
+                raise gcmd.error('Wait for the current print or physical service before bed leveling')
+
+        def attached_head(now):
+            attached = material._attachment(now)
+            head = attached.get('head', '')
+            if attached.get('state') != 'attached' or head not in ('h0', 'h1', 'h2', 'h3'):
+                return None
+            return int(head[1])
+
+        self.active, self.executing = True, attempt
+        try:
+            check_ownership()
+            self.bed_level.configured_screws()
+            head = find('toolhead')
+            mesh = find('bed_mesh', None)
+            before_mesh = mesh.get_mesh() if mesh is not None else None
+            now = printer.get_reactor().monotonic()
+            with self._heater_execution(attempt['request']):
+                try:
+                    self.check_cancel('before bed-level preparation', attempt)
+                    attempt['executed'] = True
+                    if not all(axis in head.get_status(now)['homed_axes'] for axis in 'xyz') or attached_head(now) is None:
+                        self.gcode.run_script_from_command('G28')
+                    self.check_cancel('after bed-level preparation', attempt)
+                    check_ownership()
+                    if mesh is not None:
+                        self.gcode.run_script_from_command('BED_MESH_CLEAR')
+                    ready_head = attached_head(printer.get_reactor().monotonic())
+                    if ready_head is None:
+                        raise gcmd.error('Could not confirm an attached probe head')
+                    result.update(self.bed_level.run(
+                        ready_head=ready_head, stop_requested=stopped,
+                        report_progress=lambda point, total: result.update(
+                            state='measuring', point=point, total=total)))
+                finally:
+                    if mesh is not None and not printer.is_shutdown() and mesh.get_mesh() is not before_mesh:
+                        mesh.set_mesh(before_mesh)
+                        find('gcode_move').reset_last_position()
+            if result['state'] == 'complete':
+                attempt.update(state='complete', error='')
+            else:
+                attempt.update(state='failed', error=result.get('error', 'Measurement did not finish'))
+                if result['state'] == 'stopped':
+                    attempt['cancel_cleanup'] = {'state': 'complete', 'offsets': 'not_needed',
+                                                 'park': 'held', 'error': ''}
+        except printer.command_error as error:
+            result.update(state='stopped' if stopped() else 'failed', error=str(error))
+            attempt.update(state='failed', error=str(error))
+            if stopped():
+                attempt['cancel_cleanup'] = {'state': 'complete', 'offsets': 'not_needed',
+                                             'park': 'held', 'error': ''}
+            raise
+        finally:
+            self.active, self.executing = False, None
+
+    def xy_probe_height(self):
+        calibrator = self.printer.lookup_object('tools_calibrate', None)
+        read_position = getattr(calibrator, '_get_probe_position_var', None)
+        if not callable(read_position):
+            raise ValueError('X/Y offset probing height is unavailable')
+        saved = self.printer.lookup_object('save_variables', None)
+        entry = getattr(saved, 'allVariables', {}).get('probe_position')
+        try:
+            position = read_position()
+            if len(position) != 5 or not all(isfinite(value) for value in position):
+                raise ValueError('invalid tool-setter coordinates')
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError('Invalid X/Y offset probing position') from error
+        source = 'saved probe_position' if isinstance(entry, (str, list, tuple)) else 'tools_calibrate configuration'
+        return {'base_mm': position[2], 'source': source}
+
+    def cmd_xy_probe_height(self, gcmd):
+        try:
+            observation = self.xy_probe_height()
+        except ValueError as error:
+            raise gcmd.error(str(error)) from error
+        gcmd.respond_info('X/Y side-probing base height is %.3f mm (%s).'
+                          % (observation['base_mm'], observation['source']))
 
     def cmd_stop_point(self, gcmd):
         phase = gcmd.get('PHASE', '')
@@ -206,302 +244,8 @@ class CalibrationCommands:
             from wmp_stop_points import check_operation_boundary
         check_operation_boundary(self.printer, labels[phase], phase)
 
-    def handle_cancel(self, request):
-        # Record intent on the reactor. Cleanup belongs to a serialized command
-        # owner, including when a brush run is held between commands.
-        session, identity, ticket = (request.get_str(key) for key in ('session', 'request', 'ticket'))
-        if (session != self.session or not re.fullmatch('[0-9a-f]{32}', identity)
-                or not re.fullmatch('[1-9][0-9]{0,255}', ticket)
-                or self.printer.lookup_object('openace', None) is not None
-                or self.printer.lookup_object('AFC', None) is not None):
-            raise request.error('Calibration attempt or owner changed')
-        attempt = self._current_attempt
-        selected = (session, identity, ticket)
-        if (attempt is None or identity != attempt['request'] or ticket != attempt.get('ticket')):
-            if (self.active or self._saving or ticket != str(self._ticket_counter + 1)
-                    or attempt is not None and identity == attempt['request']
-                    or self._pending_cancel not in (None, selected)):
-                raise request.error('Calibration attempt or owner changed')
-            # The first queued stage still consumes its own ticket, but cannot
-            # execute hardware. This slot cannot cancel a different request.
-            self._pending_cancel = selected
-        else:
-            if self._saving or attempt['state'] not in ('pending', 'failed'):
-                raise request.error('Calibration attempt is not cancelable')
-            if attempt['state'] == 'failed' and not attempt.get('cancel_requested'):
-                raise request.error('Calibration attempt already failed')
-            attempt['cancel_requested'] = True
-            callback = getattr(self.printer.get_reactor(), 'register_callback', None)
-            if (not self.active and callable(callback) and attempt['state'] == 'pending'
-                    and not attempt.get('cancel_callback_pending', False)):
-                attempt['cancel_callback_pending'] = True
-                callback(lambda eventtime: self._idle_cancel_callback(selected))
-        request.send({'session': session, 'request': identity, 'ticket': ticket, 'state': 'requested'})
-
-    def _cancel_before_execution(self, attempt):
-        self._current_attempt = self.attempt_result = attempt
-        self.failure = ('Homing' if attempt.get('operation') == 'home' else 'Calibration') + ' cancelled before its first command'
-        attempt.update(state='failed', error=self.failure, cancel_phase='before first command',
-                       cancel_cleanup={'state': 'complete', 'offsets': 'not_needed',
-                                       'park': 'not_moved', 'error': ''})
-
-    def _idle_cancel_callback(self, selected):
-        try:
-            self._finish_idle_cancel(selected)
-        except Exception as error:
-            logging.exception('Calibration cancellation callback could not finish')
-            attempt = self._current_attempt
-            if attempt is not None and selected == (self.session, attempt['request'], attempt.get('ticket')):
-                self.failure = 'Calibration cancellation cleanup unconfirmed: ' + str(error)[:256]
-                attempt.update(state='failed', error=self.failure,
-                               cancel_cleanup={'state': 'incomplete', 'offsets': 'unconfirmed',
-                                               'park': 'unconfirmed', 'error': self.failure})
-        finally:
-            attempt = self._current_attempt
-            if attempt is not None and selected == (self.session, attempt['request'], attempt.get('ticket')):
-                attempt['cancel_callback_pending'] = False
-
-    def _finish_idle_cancel(self, selected):
-        # Called later, not in the webhook. A running command can unwind first;
-        # recheck the complete binding after acquiring G-code ownership.
-        with self.gcode.get_mutex():
-            attempt = self._current_attempt
-            if (self.active or attempt is None or attempt['state'] != 'pending'
-                    or not attempt.get('cancel_requested')
-                    or selected != (self.session, attempt['request'], attempt.get('ticket'))):
-                return
-            if not attempt['executed']:
-                self._cancel_before_execution(attempt)
-                return
-            if (self.printer.is_shutdown() or getattr(self.printer, 'quick_stop_flag', False)
-                    or any(self.printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC'))):
-                self.failure = 'Printer state or tool owner changed; cancellation cleanup was not run'
-                attempt.update(state='failed', error=self.failure,
-                               cancel_cleanup={'state': 'incomplete', 'offsets': 'unconfirmed',
-                                               'park': 'not_attempted', 'error': self.failure})
-                return
-            self.active, self.executing = True, attempt
-            self.failure = 'Calibration cancellation requested; stopped between commands'
-            wmp_calibration_outcome.fail_attempt(attempt, self.failure)
-            try:
-                self._cleanup_failed_heaters(attempt['request'])
-                self._cleanup_cancelled_attempt(attempt)
-            finally:
-                self.active, self.executing = False, None
-                self.progress.idle()
-
-    def check_cancel(self, label, attempt=None):
-        # Call only outside atomic pickup/dock strokes and outside G28's
-        # motor-off-on-command-error handler. The wrapper owns cleanup.
-        implicit = attempt is None
-        attempt = self.executing if implicit else attempt
-        if attempt is None or not attempt.get('cancel_requested'):
-            return
-        if implicit:
-            # A reactor callback may run while the command greenlet yields.
-            # Its unrelated motion must not consume this operation's stop.
-            tracker = self._heater_ownership
-            if (tracker is None or not tracker.enabled or
-                    tracker.contexts.get(tracker.current_actor()) != attempt['request']):
-                return
-        if (attempt is self.executing and
-                attempt.get('cancel_cleanup', {}).get('state') == 'running'):
-            return  # Only the synchronous cleanup owner may finish its park.
-        if attempt.get('operation') == 'home':
-            self._check()  # A concurrent physical fault takes precedence over Cancel.
-        attempt['cancel_phase'] = label[:160]
-        error = getattr(self.printer, 'command_error', RuntimeError)
-        name = 'Homing' if attempt.get('operation') == 'home' else 'Calibration'
-        raise error(name + ' cancellation requested; stopped ' + label[:160])
-
-    def _initialize_heater_ownership(self):
-        if self._heater_ownership is not None:
-            return  # Ready may be delivered more than once; never wrap twice.
-        try:
-            import greenlet
-            heaters = self.printer.lookup_object('heaters').heaters
-            self._heater_ownership = CalibrationHeaterOwnership(heaters, greenlet.getcurrent)
-            self._heater_ownership_error = ''
-        except Exception as error:
-            self._heater_ownership_error = str(error)
-            logging.warning('Calibration heater ownership unavailable: %s; selective failure cleanup cannot be confirmed', error)
-
-    @contextmanager
-    def _heater_execution(self, owner):
-        tracker = self._heater_ownership
-        if tracker is None:
-            yield
-        else:
-            with tracker.executing(owner):
-                yield
-
-    def _cool_failed_attempt(self, owner):
-        if self._heater_ownership is None:
-            logging.warning('Calibration failure heater cleanup unavailable: %s; check heater targets', self._heater_ownership_error)
-            return
-        self._heater_ownership.cool(owner)
-
-    def _cleanup_failed_heaters(self, owner):
-        self.nozzle_scrub.attempt_failed(self.failure)
-        self.progress.idle()
-        try:
-            self._cool_failed_attempt(owner)
-        except Exception:
-            logging.exception('Unable to turn off owned calibration heaters')
-            self.printer.invoke_shutdown(
-                'Calibration failed and heater cleanup failed. Check the preceding errors before restarting.')
-
-    def _clear_owned_mesh_progress(self, command, attempt):
-        """Clear G29's runtime marker when its normal trailing command is skipped."""
-        if (command != 'G29' or attempt is None
-                or attempt is not self._current_attempt
-                or attempt is not self.executing or not self.active
-                or any(self.printer.lookup_object(owner, None) is not None
-                       for owner in ('openace', 'AFC'))):
-            return
-        macro = self.printer.lookup_object('gcode_macro G29', None)
-        variables = getattr(macro, 'variables', None)
-        if isinstance(variables, dict) and 'bed_leveling' in variables:
-            # Match SET_GCODE_VARIABLE's copy-on-write semantics. This is not
-            # a saved setting or a successful calibration notification.
-            macro.variables = dict(variables, bed_leveling=False)
-
-    def _cleanup_cancelled_attempt(self, attempt):
-        """No reactor callback calls this. Only the unwound command owner does.
-
-        Never home or force a position for cleanup. A doubtful mount/reference
-        leaves the head in place with an explicit incomplete result. No motor
-        disable or restart is used, and no unfinished calibration is saved.
-        """
-        if (attempt is not self._current_attempt or not attempt.get('cancel_requested')
-                or attempt.get('cancel_cleanup') is not None):
-            return
-        result = {'state': 'running', 'offsets': 'not_needed', 'park': 'not_attempted', 'error': ''}
-        attempt['cancel_cleanup'] = result
-        errors = []
-        if attempt.get('cancel_motion_error'):
-            errors.append(attempt['cancel_motion_error'])
-        if self._heater_ownership is None:
-            errors.append('Owned heater cool-down could not be confirmed')
-        if attempt.get('offset_stage'):
-            snapshot = self.offset_snapshot
-            if snapshot.request == attempt['request'] and snapshot.restore():
-                result['offsets'] = 'restored'
-            else:
-                result['offsets'] = 'unconfirmed'
-                errors.append('Stored offsets could not be restored; inspect before printing')
-        printer = self.printer
-        material_owner = printer.lookup_object('wm_material', None)
-        material_session = getattr(material_owner, 'session_id', None)
-        generation = getattr(material_owner, '_command_generation', 0)
-        def finish_toolchange():
-            saved = printer.lookup_object('save_variables', None)
-            variables = saved.get_status(printer.get_reactor().monotonic()).get('variables', {}) if saved is not None else {}
-            if variables.get('changing_tool') is None or variables.get('changing_tool') == 0:
-                return
-            try:
-                from .wmp_stop_points import finish_cancelled_toolchange
-            except ImportError:
-                from wmp_stop_points import finish_cancelled_toolchange
-            result['toolchange'] = 'unconfirmed'
-            result['toolchange'] = finish_cancelled_toolchange(printer, lambda:
-                attempt is self._current_attempt and attempt is self.executing and self.active
-                and getattr(printer.lookup_object('wmp_recovery', None), 'calibration', None) is self
-                and printer.lookup_object('wm_material', None) is material_owner
-                and getattr(material_owner, 'session_id', None) == material_session
-                and getattr(material_owner, '_command_generation', 0) == generation)
-        try:
-            toolhead = printer.lookup_object('toolhead', None)
-            wait = getattr(toolhead, 'wait_moves', None)
-            if not callable(wait):
-                raise ValueError('Motion completion unavailable; automatic park skipped')
-            wait()  # Includes an admitted travel even when every head is docked.
-            if attempt.get('operation') == 'home':
-                if not attempt.get('cancel_phase'):
-                    # A real native G28 fault can disable motors. A concurrent
-                    # Cancel alone is not evidence of a safe held boundary.
-                    raise ValueError('Homing failed before a confirmed cancellation boundary; motor holding is unconfirmed')
-                if printer.is_shutdown() or getattr(printer, 'quick_stop_flag', False):
-                    raise ValueError('Printer is stopped; homing hold could not be confirmed')
-                if any(printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC')):
-                    raise ValueError('Tool owner changed; homing hold could not be confirmed')
-                if errors:
-                    raise ValueError('; '.join(errors))
-                finish_toolchange()
-                result.update(state='complete', park='held', error='')
-                return
-            if attempt.get('cancel_motion_error'):
-                raise ValueError('Vibration cleanup unconfirmed; automatic park skipped')
-            if printer.is_shutdown() or getattr(printer, 'quick_stop_flag', False):
-                raise ValueError('Printer is stopped; automatic park skipped')
-            if any(printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC')):
-                raise ValueError('Tool owner changed; automatic park skipped')
-            now = printer.get_reactor().monotonic()
-            material = printer.lookup_object('wm_material', None)
-            observe = getattr(material, '_attachment', None)
-            if not callable(observe):
-                raise ValueError('Head attachment unavailable; automatic park skipped')
-            attachment = observe(now)
-            variables = printer.lookup_object('save_variables').get_status(now)['variables']
-            if variables.get('fail_flag', 0) != 0:
-                raise ValueError('Coupling fault unresolved; automatic park skipped')
-            if attachment == {'state': 'empty', 'head': ''}:
-                if variables.get('current_extruder') != 99:
-                    raise ValueError('Saved head and attachment disagree; automatic park skipped')
-                result['park'] = 'already_docked'
-            else:
-                toolhead = printer.lookup_object('toolhead')
-                if any(axis not in toolhead.get_status(now)['homed_axes'] for axis in 'xyz'):
-                    raise ValueError('Homing incomplete; automatic park skipped')
-                recovery = printer.lookup_object('wmp_recovery', None)
-                if recovery is None or not recovery.get_status(now).get('z_reference_valid', False):
-                    raise ValueError('Z reference unverified; automatic park skipped')
-                variables = printer.lookup_object('save_variables').get_status(now)['variables']
-                head = variables.get('current_extruder')
-                if (type(head) is not int or head not in range(4)
-                        or attachment != {'state': 'attached', 'head': 'h%d' % head}
-                        or variables.get('fail_flag', 0) != 0):
-                    raise ValueError('Head attachment or coupling fault unverified; automatic park skipped')
-                # The existing shared dock path keeps its guards and atomic
-                # lock/unlock strokes. It must not silently home for cleanup.
-                self.gcode.run_script_from_command('PARK_CURRENT_TOOL')
-                toolhead.wait_moves()
-                now = printer.get_reactor().monotonic()
-                saved = printer.lookup_object('save_variables').get_status(now)['variables']
-                if (observe(now) != {'state': 'empty', 'head': ''}
-                        or saved.get('current_extruder') != 99 or saved.get('fail_flag', 0) != 0):
-                    raise ValueError('Docking did not confirm an empty carriage and clear coupling state')
-                result['park'] = 'parked'
-            finish_toolchange()
-        except Exception as error:
-            result['park'] = 'unconfirmed'
-            errors.append(str(error)[:256])
-        result['error'] = '; '.join(errors)[:512]
-        result['state'] = 'incomplete' if errors else 'complete'
-        self.nozzle_scrub.cancel_cleanup_result(attempt['request'], not errors, result['error'])
-
-    def _save_store(self):
-        path = os.path.realpath(self.printer.get_start_args()['config_file'])
-        return CalibrationSaveRecord(os.path.join(os.path.dirname(path), 'wmp_calibration_save.json')), path
-
     def _restore_save_result(self):
-        # Only on Ready: status polling must never parse configuration files.
-        try:
-            store, path = self._save_store()
-            record = store.read()
-            if record is None:
-                return
-            self.save_result.update(session=record['session'], request=record['request'],
-                                    state='unconfirmed', error='Saved values could not be confirmed')
-            config = self.printer.lookup_object('configfile')
-            _, autosave = config._find_autosave_data(config._read_config_file(path))
-            parser = config._build_config_wrapper(autosave, path).fileconfig
-            disk = {section: dict(parser.items(section, raw=True)) for section in parser.sections()}
-            if (record['session'] != self.session
-                    and store.verify(record, path, disk, config.status_raw_config, config.status_save_pending)):
-                self.save_result.update(state='confirmed', error='')
-        except Exception as error:
-            self.save_result.update(state='unconfirmed', error=str(error)[:512])
+        """Nothing is restored; the loaded configuration shows what was saved."""
 
     def _discard_save_evidence(self, store):
         # Best effort: failure of a diagnostic cleanup must not replace the
@@ -522,78 +266,18 @@ class CalibrationCommands:
         logging.warning('%s; configuration save result must be checked after restart', warning)
 
     def _prepare_save(self, gcmd, request):
-        # cmd_run calls this only after _attempt validated exact ticket,
-        # session, request and sequence; do not expose it as a standalone writer.
-        attempt = self._ticket_attempt if gcmd.get('TICKET', None) is not None else None
-        if attempt is not None:
-            # A consumed ticket is forever ineligible after supersession; its
-            # one-shot save marker needs no process-lifetime request set.
-            if attempt.get('save_attempted'):
-                raise gcmd.error('Calibration save request was already attempted')
-            attempt['save_attempted'] = True
-        else:
-            if request in self._save_requests or len(self._save_requests) >= 1024:
-                raise gcmd.error('Calibration save request was already attempted' if request in self._save_requests else
-                                 'Legacy calibration save history is full; update the WM+ screen for bounded calibration tickets, or restart Klipper for this older client')
-            self._save_requests.add(request)
+        """Record the save for the screen. SAVE_CONFIG saves every pending change."""
         self.save_result.update(session=self.session, request=request, state='pending', error='')
-        store = record = None
-        evidence_ok = False
-        try:
-            # Path resolution and snapshot extraction are diagnostic work too.
-            # Actual SAVE_CONFIG admission and its own writer still run below.
-            store, path = self._save_store()
-            config = self.printer.lookup_object('configfile')
-            parser = config.autosave.fileconfig
-            record = {'version': 1, 'session': self.session, 'request': request,
-                      'config_path': path, 'state': 'pending',
-                      'autosave': {section: dict(parser.items(section, raw=True)) for section in parser.sections()}}
-            store.write(record)
-            evidence_ok = True
-        except Exception as error:
-            # Runtime request and stage ownership remain single-use even if
-            # diagnostic preparation or storage is unavailable.
-            self._save_evidence_warning(store, error)
-        return store, record, evidence_ok
+        return None, None, False
 
     def _save_with_receipt(self, gcmd, store, record, evidence_ok, allow_fail_flag=False):
-        original = self.gcode.request_restart
-        confirmed = False
-        def restart(result):
-            nonlocal confirmed
-            if result != 'firmware_restart':
-                raise gcmd.error('Unexpected calibration save restart type')
-            original(result)
-            confirmed = True
-        self.gcode.request_restart = restart
-        try:
-            self.gcode.run_script_from_command('SAVE_CONFIG')
-            if not confirmed:
-                raise gcmd.error('Calibration save writer completion was not confirmed')
-            self._check(gcmd, allow_fail_flag=allow_fail_flag)
-        except Exception:
-            # Includes a writer which changed configuration before failing.
-            # Cleanup is diagnostic and must preserve the original exception.
-            self._discard_save_evidence(store)
-            raise
-        finally:
-            if self.gcode.request_restart is restart:
-                self.gcode.request_restart = original
-        if evidence_ok:
-            try:
-                store.write(dict(record, state='saved'))
-            except Exception as error:
-                self._save_evidence_warning(store, error)
-            else:
-                self.save_result.update(state='saved', error='')
-        # No positive persisted-result claim after either receipt write fails.
-        # The completed writer still completes this attempt; do not run heater
-        # failure cleanup or block later actions merely for lost diagnostics.
+        self.gcode.run_script_from_command('SAVE_CONFIG')
+        self.save_result.update(state='saved', error='')
 
     def _check(self, gcmd=None, fresh_action=False, allow_fail_flag=False):
         error = gcmd.error if gcmd is not None else getattr(self.printer, 'command_error', RuntimeError)
         if getattr(self, 'identification_blocked', False):
-            raise error('Restart Klipper after head identification before calibration')
+            raise error('Restart Klipper so the new head identification takes effect, then calibrate.')
         now = self.printer.get_reactor().monotonic()
         if self.printer.is_shutdown():
             raise error('Printer is shut down')
@@ -603,6 +287,9 @@ class CalibrationCommands:
         paused = self.printer.lookup_object('pause_resume').get_status(now)['is_paused']
         if state in ('printing', 'paused') or paused:
             raise error('Calibration requires an idle printer: ' + ('print_stats.state=' + str(state)[:80] if state in ('printing', 'paused') else 'pause_resume.is_paused=' + repr(paused)[:80]))
+        rebuild = openace_local_owner(self.printer)
+        if rebuild is not None and (rebuild.operation is not None or rebuild.job_active):
+            raise error('Wait for the openACE operation to finish before calibrating')
         if fresh_action:
             material = self.printer.lookup_object('wm_material', None)
             begin = getattr(material, '_begin_explicit_physical_action', None)
@@ -632,64 +319,39 @@ class CalibrationCommands:
             gcmd, attempt, sequence, self._current_attempt, self.printer)
 
     def _attempt(self, gcmd, operation='calibration'):
+        """Find or start the run this stage belongs to.
+
+        REQUEST names the run; SEQUENCE 0 (or a REQUEST not seen before)
+        starts it. Other request fields are ignored. Stages of a run that already stopped are skipped, so a
+        queued stage never runs after a failure or Stop.
+        """
         if operation == 'home' and any(self.printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC')):
             raise gcmd.error('Standalone homing is owned by another filament manager')
-        if operation == 'home' and gcmd.get('TICKET', None) is None:
-            raise gcmd.error('Standalone homing requires a ticket-bound request')
         sequence = gcmd.get('SEQUENCE', None)
-        ticket = gcmd.get('TICKET', None)
-        if (ticket is None and self._ticket_attempt is not None
-                and gcmd.get('REQUEST', '') == self._ticket_attempt['request']):
-            raise gcmd.error('Known ticket-bound calibration attempt requires its TICKET on every stage and save')
-        if ticket is not None and sequence is None:
-            raise gcmd.error('Calibration TICKET requires SESSION, REQUEST and ordered SEQUENCE')
-        if sequence is None:
-            if gcmd.get('REQUEST', '') in self._attempts:
-                raise gcmd.error('Known calibration attempt requires an ordered stage binding')
+        request = gcmd.get('REQUEST', '')
+        if operation in ('home', 'bed_level') and (sequence is None or not re.fullmatch('[0-9a-f]{32}', request)):
+            # Home and bed level are one command each; they need no stage binding.
+            sequence, request = 0, uuid.uuid4().hex
+        if sequence is None or not re.fullmatch('[0-9a-f]{32}', request):
             return None
-        session, request = gcmd.get('SESSION', ''), gcmd.get('REQUEST', '')
-        if (session != self.session or not re.fullmatch('[0-9a-f]{32}', request)
-                or not re.fullmatch('0|[1-9][0-9]{0,5}', str(sequence))):
-            reason = ('SESSION differs from current calibration session' if session != self.session else
-                      'REQUEST must contain 32 lowercase hexadecimal characters' if not re.fullmatch('[0-9a-f]{32}', request) else
-                      'SEQUENCE must be an integer from 0 through 999999 without leading zeroes')
-            raise gcmd.error('Invalid calibration attempt binding: ' + reason)
-        sequence = int(sequence)
-        if ticket is not None:
-            if not re.fullmatch('[1-9][0-9]{0,255}', str(ticket)):
-                raise gcmd.error('Calibration TICKET must be the positive decimal ticket advertised by current status')
-            ticket = int(ticket)
-            attempt = self._ticket_attempt
-            if ticket == self._ticket_counter:
-                if attempt is None or attempt['request'] != request:
-                    raise gcmd.error('Calibration ticket belongs to a different attempt; start a new calibration')
-            elif ticket == self._ticket_counter + 1:
-                if self.active:
-                    raise gcmd.error('Calibration command is already running')
-                if sequence != 0:
-                    raise gcmd.error('New calibration ticket requires SEQUENCE=0; start a new calibration')
-                self._ticket_counter = ticket
-                attempt = wmp_calibration_outcome.new_attempt(session, request, ticket=str(ticket), operation=operation)
-                self._ticket_attempt = attempt
-                if self._pending_cancel == (session, request, str(ticket)):
-                    attempt['cancel_requested'] = True
-                self._pending_cancel = None
-            else:
-                raise gcmd.error('Calibration ticket is retired or not yet issued; start a new calibration using current status')
-        else:
-            attempt = self._attempts.get(request)
-            if attempt is None:
-                if len(self._attempts) >= 1024:
-                    raise gcmd.error('Legacy calibration attempt history is full; update the WM+ screen for bounded calibration tickets, or restart Klipper for this older client')
-                attempt = wmp_calibration_outcome.new_attempt(session, request)
-                self._attempts[request] = attempt
-        if attempt.get('operation', 'calibration') != operation:
-            raise gcmd.error('Operation kind differs from the admitted request')
+        try:
+            sequence = int(sequence)
+        except ValueError:
+            raise gcmd.error('SEQUENCE must be a whole number')
+        attempt = self._attempts.get(request)
+        if attempt is None or (sequence == 0 and attempt is not self.executing):
+            if self.active:
+                raise gcmd.error('Calibration command is already running')
+            if len(self._attempts) >= 64:
+                # Only the latest runs are kept, for status.
+                for key in list(self._attempts)[:len(self._attempts) - 32]:
+                    self._attempts.pop(key)
+            attempt = wmp_calibration_outcome.new_attempt(self.session, request, operation=operation)
+            self._attempts[request] = attempt
+            if self._pending_cancel is not None and self._pending_cancel[1] == request:
+                attempt['cancel_requested'] = True
+            self._pending_cancel = None
         if self.active:
-            if attempt is not self._current_attempt:
-                attempt.update(state='refused', error='Calibration command is already running')
-            # Reentrant/competing requests cannot change the executing attempt
-            # or replace its status, including a replay of its sequence zero.
             raise gcmd.error('Calibration command is already running')
         if attempt['state'] != 'pending':
             if self._admit_early_save(gcmd, attempt, sequence):
@@ -698,19 +360,10 @@ class CalibrationCommands:
                 self.attempt_result = attempt
                 attempt['next'] = sequence + 1
                 return attempt
-            raise gcmd.error('Calibration attempt is already stopped: ' + attempt['error'])
+            raise gcmd.error('Calibration stopped: %s. Press Start to run it again.'
+                             % (attempt['error'] or attempt['state']))
         self.attempt_result = attempt
-        if sequence != attempt['next']:
-            attempt.update(state='refused', error='Calibration stage was missing, repeated, or out of order: SEQUENCE=%s; expected %s' % (sequence, attempt['next']))
-            # A missing/replayed stage after execution cannot prove that the
-            # partially executed calibration is safe to continue or save.
-            # Exception: a gap inside the offset stage still admits the one
-            # early save (_admit_early_save); every earlier stage ran in order.
-            if attempt['executed']:
-                self.failure = attempt['error']
-                wmp_calibration_outcome.fail_attempt(attempt, attempt['error'])
-            raise gcmd.error(attempt['error'])
-        attempt['next'] += 1
+        attempt['next'] = sequence + 1
         return attempt
 
     def _note_refused_save(self, gcmd, attempt, error):
@@ -750,11 +403,7 @@ class CalibrationCommands:
         try:
             attempt = self._attempt(gcmd, operation)
         except Exception as refusal:
-            attempt = self._attempts.get(gcmd.get('REQUEST', '')) if gcmd.get('TICKET', None) is None else self._ticket_attempt
-            if (attempt is not None and gcmd.get('TICKET', None) is not None
-                    and (attempt['request'] != gcmd.get('REQUEST', '')
-                         or attempt['ticket'] != str(gcmd.get('TICKET', None)))):
-                attempt = None  # An old ticket cannot clean a newer owner's heaters.
+            attempt = self._attempts.get(gcmd.get('REQUEST', ''))
             if (not self.active and attempt is not None
                     and attempt['state'] == 'failed' and attempt['executed']):
                 self._cleanup_failed_heaters(attempt['request'])
@@ -769,7 +418,7 @@ class CalibrationCommands:
             if attempt is not None and attempt['next'] == 1 and not attempt['executed']:
                 self.failure = ''  # Explicit new attempt; recheck live conditions below.
             elif not early_save:
-                error = 'Calibration stopped: %s. Start a new calibration attempt after inspecting the printer.' % self.failure
+                error = 'Calibration stopped: %s. Press Start to run it again.' % self.failure
                 self._note_refused_save(gcmd, attempt, error)
                 raise gcmd.error(error)
         if self.probe_editor.busy() or self.active:
@@ -804,12 +453,10 @@ class CalibrationCommands:
             if token and (command != 'M400' or not re.fullmatch('[0-9a-f]{32}', token)):
                 raise gcmd.error('Invalid calibration checkpoint: ' + ('TOKEN only allowed with M400' if command != 'M400' else 'TOKEN must contain 32 lowercase hexadecimal characters'))
             session, request = gcmd.get('SESSION', ''), gcmd.get('REQUEST', '')
-            bound_save = command == 'SAVE_CONFIG' and bool(session or request)
-            if attempt is None and (session or request) and (command != 'SAVE_CONFIG' or session != self.session
-                               or not re.fullmatch('[0-9a-f]{32}', request)):
-                raise gcmd.error('Invalid calibration save binding: ' + ('legacy binding only allowed with SAVE_CONFIG' if command != 'SAVE_CONFIG' else 'SESSION differs from calibration session' if session != self.session else 'REQUEST must contain 32 lowercase hexadecimal characters'))
-            if attempt is not None and command == 'SAVE_CONFIG' and not attempt['executed']:
-                raise gcmd.error('Calibration save requires completed stages from this attempt')
+            bound_save = command == 'SAVE_CONFIG'
+            if attempt is not None and bound_save and not attempt['executed']:
+                # A new run that measured nothing must not save another run's partial results.
+                raise gcmd.error('Nothing to save yet: run the calibration first.')
             self._check(gcmd, fresh_action=attempt is not None and not attempt['executed'],
                         allow_fail_flag=early_save)
             if attempt is not None and attempt is not self._current_attempt:

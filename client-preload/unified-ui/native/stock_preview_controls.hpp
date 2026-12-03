@@ -82,7 +82,7 @@ public:
    // state from the parent action. Keep their appearance in sync with admission.
    if((c.action==3||c.action==4)&&stock_function<unsigned(*)(void*)>(lv_obj_get_child_cnt)(c.object)==1){
     auto*caption=stock_function<void*(*)(void*,int)>(lv_obj_get_child)(c.object,0);
-    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(caption,enabled?0xffeeeeeeU:0xff888888U,0);
+    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(caption,enabled?lv::theme::text:lv::theme::muted,0);
    }
   }
  }
@@ -95,15 +95,7 @@ private:
  static bool fail(void*content){if(stock_object_valid(content))stock_function<void(*)(void*)>(lv_obj_del)(content);return false;}
  static bool detach(void*object,std::uintptr_t handler){bool removed=false;while(stock_function<bool(*)(void*,void(*)(void*))>(lv_obj_remove_event_cb)(object,reinterpret_cast<void(*)(void*)>(handler)))removed=true;return removed;}
  static bool visible(void*object,void*content){
-  bool contained=false;
-  auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(stock_function<void*(*)()>(lv_disp_get_default)());
-  for(unsigned depth=0;object&&depth<32;++depth){
-   if(!stock_object_valid(object)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(object,1))return false;
-   if(object==content)contained=true;
-   if(object==screen)return contained;
-   object=stock_function<void*(*)(void*)>(lv_obj_get_parent)(object);
-  }
-  return false;
+  return lv::on_active_screen(object)&&lv::inside(object,content);
  }
  static void pressed(void*event)noexcept{try{
   auto*c=static_cast<Control*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(event));if(!c)return;

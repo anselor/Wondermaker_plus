@@ -154,3 +154,20 @@ def test_optional_timelapse_does_not_block_bridge_or_mutate_selection(mode):
     assert api.cameras == before[0] and api.selected == 'operator new selection'
     assert not any(path == settings.TIMELAPSE for _, path, _ in api.writes)
     assert receipt['fixer_policy'] == ('preserve' if mode in ('absent', 'unavailable') else 'disable')
+
+
+def test_moonraker_conf_touchscreen_webcam_is_left_as_found(capsys):
+    api = API()
+    receipt = settings.prepare(api)
+    settings.apply(api, receipt, lambda r: None)
+    # The owner moved the Touchscreen webcam into moonraker.conf after install.
+    api.cameras = [c for c in api.cameras if c['name'] != 'Touchscreen']
+    api.cameras.append(dict(settings.SCREEN, uid='conf-screen', source='config', target_fps=7))
+    cameras = copy.deepcopy(api.cameras)
+    settings.restore(api, receipt, lambda r: None)
+    assert api.cameras == cameras
+    assert api.selected == 'previous camera name'
+    assert 'moonraker.conf' in capsys.readouterr().out
+    count = len(api.writes)
+    settings.restore(api, receipt, lambda r: None)  # Repeating is quiet and changes nothing.
+    assert len(api.writes) == count and api.cameras == cameras

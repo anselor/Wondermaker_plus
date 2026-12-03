@@ -15,12 +15,13 @@ struct Http:wmp_openace::HttpPort{
  void release(){std::lock_guard<std::mutex>lock(mutex);released=true;wake.notify_all();}
 };
 struct StopHttp:Http{
- Json request;
+ Json request;std::string target;
  std::string post(const std::string&path,const std::string&body)override{
   std::unique_lock<std::mutex>lock(mutex);assert(path=="/printer/wmp/probe_editor/stop");
   request=Json::parse(body);++calls;entered=true;wake.notify_all();
   wake.wait(lock,[this]{return released;});if(lost)throw std::runtime_error("lost stop reply");
-  return Json{{"result",{{"session",request["session"]},{"request",request["request"]},{"state","requested"}}}}.dump();
+  // Klipper answers with state and the run it stopped; nothing is echoed.
+  return Json{{"result",{{"state","requested"},{"target_request",target}}}}.dump();
  }
 };
 void stop_done(ProbeEditorWorker&w){auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);while(w.result()["stop_delivery_pending"].get<bool>()&&std::chrono::steady_clock::now()<end)std::this_thread::yield();assert(w.result()["stop_delivery_pending"]==false);}
@@ -30,13 +31,13 @@ int main(){
  const Json base={{"fresh",true},{"owner","standalone"},{"calibration_session",session},{"command_generation",0},
   {"probe_editor",{{"available",true},{"session",session},{"request",""},{"state","idle"},{"sequence",-1},{"binding_valid",true}}}};
  for(bool lost:{false,true}){
-  Http command;StopHttp stop;stop.lost=lost;ProbeEditorWorker worker(command,&stop);
+  Http command;StopHttp stop;stop.lost=lost;stop.target=request;ProbeEditorWorker worker(command,&stop);
   worker.observe(base);assert(worker.begin(request,true));command.wait();
   auto data=base;auto&o=data["probe_editor"];o["request"]=request;o["sequence"]=0;o["state"]="preparing";
   worker.observe(data);assert(!worker.stop()&&worker.result()["actions"]["STOP"]==false);
   o["stop_protocol"]=1;worker.observe(data);assert(worker.result()["actions"]["STOP"]==true);
   assert(worker.stop());stop.wait(); // separate port/thread works while BEGIN is blocked
-  assert(stop.request==Json({{"session",session},{"request",request}}));
+  assert(stop.request==Json::object()); // The body names nothing.
   assert(!worker.stop()&&stop.calls==1&&worker.result()["pending"]==true);
   if(lost){stop.release();stop_done(worker);assert(worker.result()["pending"]==true);
    assert(worker.result()["stop_message"].get<std::string>().find("unconfirmed")!=std::string::npos);assert(!worker.stop());}
@@ -46,6 +47,15 @@ int main(){
   o["state"]="aborted";worker.observe(data);assert(worker.result()["pending"]==false);
   stop.release();stop_done(worker);assert(worker.result()["stop_message"]=="");
   command.release();done(worker);assert(!worker.stop()&&stop.calls==1&&command.calls==1);
+ }
+ // A reply naming another run reports that the running preparation stops.
+ {
+  Http command;StopHttp stop;stop.target=std::string(32,'d');ProbeEditorWorker worker(command,&stop);
+  worker.observe(base);assert(worker.begin(request,true));command.wait();
+  auto data=base;auto&o=data["probe_editor"];o["request"]=request;o["sequence"]=0;o["state"]="preparing";o["stop_protocol"]=1;
+  worker.observe(data);assert(worker.stop());stop.wait();stop.release();stop_done(worker);
+  assert(worker.result()["stop_message"]=="Stopping the probe preparation that is currently running.");
+  command.release();done(worker);
  }
  for(bool lost:{false,true}){
   Http http;http.lost=lost;ProbeEditorWorker worker(http);assert(!worker.begin(request,true));

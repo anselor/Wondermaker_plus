@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "stock_api.hpp"
-#include "stock_header_action.hpp"
+#include "ui/procedure_view.hpp"
 #include "stock_progress_panel.hpp"
 #include "stock_dialog_backdrop.hpp"
 #include "nozzle_scrub_view.hpp"
@@ -54,16 +54,22 @@ inline std::string calibration_stop_location(const std::string&phase){
 }
 // A failed or unobservable calibration must not expose vendor completion ticks.
 // This panel never submits commands or offers a retry. DONE exits a result;
-// BACK leaves the page while it waits for status or for the save.
+// BACK leaves the page while it waits for status or for the save. Both header
+// actions are ActionBars (120x40): CANCEL on the vendor page while no panel is
+// shown, and the panel's CANCEL/DONE/BACK action.
 class StockCalibrationStatus {
  StockProgressPanel progress_;
- void*page_=nullptr,*panel_=nullptr,*body_=nullptr,*action_=nullptr,*cancel_button_=nullptr;bool cancel_available_=false,action_cancel_=false;std::string rendered_,failure_,session_,request_;bool setup_=false,restarted_=false,waiting_=false;
+ void*stock_card_=nullptr,*stock_title_=nullptr;
+ // Vendor card children suspended under the panel: made transparent and
+ // unclickable, and hidden when they were shown.
+ struct Suspended{void*object;bool hidden,clickable;};
+ std::vector<Suspended> hidden_stock_children_;
+ void*page_=nullptr,*panel_=nullptr,*body_=nullptr,*cancel_button_=nullptr;ActionBar page_bar_,panel_bar_;bool cancel_available_=false;std::string rendered_,failure_,session_,request_;bool setup_=false,restarted_=false,waiting_=false;
  // A save of this run was requested (fresh status of its session); kept
  // until the page is begun or created again, so stale status keeps the
  // saving text and a restart after it reports the save.
  bool save_requested_=false;
  std::string checkpoint_note_;Json checkpoint_records_=Json::array();
- bool action_done_=false;                          // the header action reads DONE
  // This run's offset stage stopped before every head was measured; probing
  // had started. Both come from status bound to this run's attempt; progress
  // counts only when it is published for this run's request.
@@ -74,23 +80,64 @@ class StockCalibrationStatus {
  // (progress measured; a backend without it: the last head was probed).
  bool measured_=false,all_heads_=false;
  void forget(){failure_.clear();checkpoint_note_.clear();checkpoint_records_=Json::array();restarted_=stopped_=probed_=measured_=all_heads_=save_requested_=false;}
- static void place(void*p,int x,int y,int w,int h){stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(p,w,h);stock_function<void(*)(void*,int,int,int)>(lv_obj_align)(p,1,x,y);}
  static void label(void*p,const std::string&s){stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,0xffffffffU,0);stock_function<void(*)(void*,const char*)>(lv_label_set_text)(p,s.c_str());stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(p,reinterpret_cast<void*>(MyriadPro_Regular_22),0);}
  bool visible()const{
-  auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);auto*p=page_;
-  for(unsigned i=0;p&&i<20;++i){if(!stock_object_valid(p)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(p,1))return false;if(p==screen)return true;p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);}return false;
+  if(!lv::on_active_screen(page_,20))return false;
+  // The stock page manager closes a page by moving it above its area
+  // (y = -height) and deleting its children; the page object stays, unhidden.
+  // It runs the page setup again only for a page without children, so
+  // nothing may be added to a closed page.
+  struct Area{short x1,y1,x2,y2;};Area area{0,0,0,0};
+  stock_function<void(*)(void*,Area*)>(lv_obj_get_coords)(page_,&area);
+  return area.y1>=0;
  }
- void clear(bool controls=true){progress_.close();auto*p=panel_;panel_=body_=action_=nullptr;rendered_.clear();if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);if(controls){auto*c=cancel_button_;cancel_button_=nullptr;cancel_available_=false;if(stock_object_valid(c))stock_function<void(*)(void*)>(lv_obj_del)(c);}}
+ void restore_stock_card(){
+  for(const auto&item:hidden_stock_children_){
+   auto*child=item.object;
+   if(!stock_object_valid(child)||stock_function<void*(*)(void*)>(lv_obj_get_parent)(child)!=stock_card_)continue;
+   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_opa)(child,255,0);
+   if(item.clickable)stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(child,2);
+   if(item.hidden)stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(child,1);
+  }
+  hidden_stock_children_.clear();
+ }
+ // While the panel covers the vendor card, suspend the card's other children.
+ // screen_auto_checking_refresh (0x4b718c) clears HIDDEN on its OK button
+ // (btn_ok 0x385fd20, a child of this card) on every refresh once its worker
+ // has finished, so the flag alone does not keep it covered: the button is
+ // also made transparent and unclickable, which the vendor does not change.
+ void hide_stock_children(){
+  if(!stock_object_valid(panel_)||!stock_object_valid(stock_card_)
+     ||stock_function<void*(*)(void*)>(lv_obj_get_parent)(panel_)!=stock_card_)return;
+  const auto has=stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag);
+  const auto count=stock_function<unsigned(*)(void*)>(lv_obj_get_child_cnt)(stock_card_);
+  for(unsigned i=0;i<count;++i){
+   auto*child=stock_function<void*(*)(void*,int)>(lv_obj_get_child)(stock_card_,int(i));
+   if(child==panel_||child==stock_title_)continue;
+   auto found=std::find_if(hidden_stock_children_.begin(),hidden_stock_children_.end(),[child](const Suspended&s){return s.object==child;});
+   if(found==hidden_stock_children_.end()){
+    hidden_stock_children_.push_back({child,false,has(child,2)});
+    found=hidden_stock_children_.end()-1;
+    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_opa)(child,0,0);
+    stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(child,2);
+   }
+   if(!has(child,1)){found->hidden=true;stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(child,1);}
+  }
+ }
+ void clear(bool controls=true){progress_.close();restore_stock_card();panel_bar_.clear();auto*p=panel_;panel_=body_=nullptr;rendered_.clear();if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);if(controls){page_bar_.clear();cancel_button_=nullptr;cancel_available_=false;}}
+ // The header CANCEL on the vendor page, drawn on the card colour.
  void update_cancel(){
-  if(stock_object_valid(panel_)||!cancel_available_){auto*c=cancel_button_;cancel_button_=nullptr;if(stock_object_valid(c))stock_function<void(*)(void*)>(lv_obj_del)(c);return;}
-  if(stock_object_valid(cancel_button_))return;
-  auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
-  const int w=stock_function<int(*)(void*)>(lv_obj_get_width)(screen);
-  cancel_button_=stock_header_action(page_,"CANCEL",w-142,setup_?0:55,120);
-  if(!cancel_button_)return;
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(cancel_button_,0xff3c3f43U,0);
+  if(stock_object_valid(panel_)||!cancel_available_){page_bar_.set({});cancel_button_=nullptr;return;}
+  if(!stock_object_valid(cancel_button_)){
+   auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
+   const int w=stock_function<int(*)(void*)>(lv_obj_get_width)(screen);
+   page_bar_.attach(page_,w-22,setup_?0:55,120,40);
+  }
+  page_bar_.set({ActionBar::Action("cancel","CANCEL")});
+  auto*button=page_bar_.button("cancel");if(!button||button==cancel_button_)return;
+  cancel_button_=button;
+  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(cancel_button_,lv::theme::card,0);
   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(cancel_button_,255,0);
-  stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(cancel_button_,&pressed,7,this);
  }
 public:
  std::function<void()> back,cancel;
@@ -99,11 +146,12 @@ public:
  bool result_shown()const{return stock_object_valid(panel_)&&!rendered_.empty()&&!waiting_;}
 
  void created(void*page,bool setup=false,void*factory_title=nullptr){
-  clear();page_=nullptr;setup_=setup;forget();session_.clear();request_.clear();
-  if(stock_object_valid(page)&&stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(page,&deleted,33,this))page_=page;
+  clear();page_=stock_card_=stock_title_=nullptr;setup_=setup;forget();session_.clear();request_.clear();
+  page_bar_.pressed=panel_bar_.pressed=[this](const std::string&){pressed();};
+  if(stock_object_valid(page)&&lv::on_event<StockCalibrationStatus,&StockCalibrationStatus::deleted>(page,33,this))page_=page;
   // Normal Maintenance leaves this original header label blank. Reuse only
   // the verified constructor's label beneath this exact page; never add a
-  // duplicate title or borrow a stale page's global. Result overlays cover it.
+  // duplicate title or borrow a stale page's global.
   if(setup_||!page_||!stock_object_valid(factory_title)
      ||!stock_function<bool(*)(void*,const void*)>(lv_obj_check_type)(factory_title,reinterpret_cast<void*>(lv_label_class)))return;
   auto*p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(factory_title);auto*card=p;
@@ -111,7 +159,8 @@ public:
    if(!stock_object_valid(p))return;
    p=stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);
   }
-  if(p!=page_||!card)return;
+  if(p!=page_||!card||card==page_)return;
+  stock_card_=card;stock_title_=factory_title;
   stock_function<void(*)(void*)>(lv_obj_update_layout)(card);
   const int width=stock_function<int(*)(void*)>(lv_obj_get_content_width)(card);
   stock_function<void(*)(void*,const char*)>(lv_label_set_text)(factory_title,"Calibration");
@@ -178,14 +227,19 @@ public:
   const auto attempt=data.value("calibration_attempt",Json::object());
   const bool refused=fresh&&attempt.value("session","")==session_&&attempt.value("request","")==request_
    &&!request_.empty()&&attempt.value("state","")=="refused";
-  // A receipt confirmed in a new session: the saved values were loaded.
-  const bool loaded=matched&&fresh&&session!=session_&&!session.empty()&&receipt.value("state","")=="confirmed";
-  const bool confirmed=loaded&&failure_.empty();
   // maintenance_save_requested is local (the run's save was sent) and counts
   // whatever the status; a pending or saved receipt counts from fresh status
   // of this run's session.
   if(!request_.empty()&&(data.value("maintenance_save_requested",false)
     ||(fresh&&session==session_&&matched&&(receipt.value("state","")=="pending"||receipt.value("state","")=="saved"))))save_requested_=true;
+  // A receipt confirmed in a new session: the saved values were loaded.
+  // The backend keeps no receipt across the restart (the loaded configuration
+  // is the result), so a restart after this run's save request, in fresh
+  // status, also counts unless this run's receipt reported the save unconfirmed.
+  const bool restart_saved=restarted_&&save_requested_&&fresh&&!session.empty()
+   &&!(matched&&receipt.value("state","")=="unconfirmed");
+  const bool loaded=(matched&&fresh&&session!=session_&&!session.empty()&&receipt.value("state","")=="confirmed")||restart_saved;
+  const bool confirmed=loaded&&failure_.empty();
   const bool saving=save_requested_;
   const std::string saving_text="Saving calibration settings...\nRestarting Klipper...",restarted_text="Restarting Klipper... Done.\n";
   // The "Offset calibration stopped" results belong to a wire-brush run
@@ -257,7 +311,11 @@ public:
     const auto location=calibration_stop_location(attempt.value("cancel_phase",""));
     if(!location.empty())text+="\n\n"+location;
    }else if(own&&cleanup.value("state","")=="incomplete"){
-    text="Calibration stopped. Cleanup is incomplete.\n\n"+cleanup.value("error","")+"\n\nInspect the printer before retrying.";waiting_=false;
+    // The user's own stop: name only what the next run needs.
+    const auto error=cleanup.value("error","");
+    if(error.find("Homing incomplete")==0||error.find("Z reference unverified")==0)text="Calibration stopped. Home the axes before the next run.";
+    else text="Calibration stopped. Cleanup is incomplete.\n\n"+error+"\n\nInspect the printer before retrying.";
+    waiting_=false;
    }else{waiting_=true;text=data.value("maintenance_cancel_message","");if(text.empty())text="Cancelling... Waiting for the printer to stop.";}
   }
   if(!checkpoint_note_.empty()&&!waiting_&&!confirmed&&!saving&&!restarted_&&!text.empty()
@@ -276,38 +334,46 @@ public:
   if(!stock_object_valid(panel_)){
    auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
    const int w=stock_function<int(*)(void*)>(lv_obj_get_width)(screen),h=stock_function<int(*)(void*)>(lv_obj_get_height)(screen);
-   const int panel_w=setup_?w:w-100,panel_h=setup_?h:h-65;
-   panel_=stock_function<void*(*)(void*)>(lv_obj_create)(page_);if(!panel_)return;
-   stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(panel_,&deleted,33,this);
-   // Cover the complete factory content card, including its OK header, while
-   // retaining the surrounding tabs/sidebar. One shared background and header.
+   const bool reuse=stock_object_valid(stock_card_)&&stock_object_valid(stock_title_)
+    &&stock_function<void*(*)(void*)>(lv_obj_get_parent)(stock_title_)==stock_card_;
+   const int panel_w=reuse?stock_function<int(*)(void*)>(lv_obj_get_content_width)(stock_card_):(setup_?w:w-100);
+   const int panel_h=reuse?stock_function<int(*)(void*)>(lv_obj_get_content_height)(stock_card_):(setup_?h:h-65);
+   panel_=stock_function<void*(*)(void*)>(lv_obj_create)(reuse?stock_card_:page_);if(!panel_)return;
+   lv::on_event<StockCalibrationStatus,&StockCalibrationStatus::deleted>(panel_,33,this);
    stock_dialog_backdrop(panel_);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(panel_,0xff3c3f43U,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(panel_,255,0);
-   place(panel_,setup_?0:90,setup_?0:55,panel_w,panel_h);
-   auto*title=stock_function<void*(*)(void*)>(lv_label_create)(panel_);label(title,"Calibration");place(title,12,8,panel_w-160,30);
-   action_=stock_header_action(panel_,terminal?"DONE":"BACK",panel_w-132,0,120);action_done_=terminal;action_cancel_=false;
-   if(!action_){clear();return;}
-   stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(action_,&pressed,7,this);
-   auto*rule=stock_function<void*(*)(void*)>(lv_obj_create)(panel_);stock_dialog_backdrop(rule);place(rule,12,40,panel_w-24,1);
+   if(!reuse){
+    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(panel_,lv::theme::card,0);
+    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(panel_,255,0);
+    auto*title=stock_function<void*(*)(void*)>(lv_label_create)(panel_);label(title,"Calibration");lv::place_aligned(title,12,8,panel_w-160,30);
+   }
+   lv::place_aligned(panel_,reuse||setup_?0:90,reuse||setup_?0:55,panel_w,panel_h);
+   panel_bar_.attach(panel_,panel_w-12,0,120,40);panel_bar_.set({ActionBar::Action("action",terminal?"DONE":"BACK")});
+   if(!panel_bar_.button("action")){clear();return;}
+   auto*rule=stock_function<void*(*)(void*)>(lv_obj_create)(panel_);stock_dialog_backdrop(rule);lv::place_aligned(rule,12,40,panel_w-24,1);
    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(rule,0xff606060U,0);stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(rule,255,0);
-   body_=stock_function<void*(*)(void*)>(lv_label_create)(panel_);place(body_,20,60,panel_w-40,panel_h-80);stock_function<void(*)(void*,int)>(lv_label_set_long_mode)(body_,0);
-   progress_.attach(panel_,20,60,panel_w-40,panel_h-80);
+   if(!progress_.attach(panel_,20,60,panel_w-40,panel_h-80)){
+    body_=stock_function<void*(*)(void*)>(lv_label_create)(panel_);
+    if(!body_){clear();return;}
+    lv::place_aligned(body_,20,60,panel_w-40,panel_h-80);
+    stock_function<void(*)(void*,int)>(lv_label_set_long_mode)(body_,0);
+   }
   }
-  if(stock_object_valid(body_)&&text!=rendered_){
-   label(body_,text);rendered_=text;
-   if(progress_.attached()){progress_.update({{"instruction",text},{"steps",Json::array()}});stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(body_,1);}
+  hide_stock_children();
+  if(text!=rendered_){
+   if(progress_.attached())progress_.update({{"instruction",text},{"steps",Json::array()}});
+   else if(stock_object_valid(body_))label(body_,text);
+   rendered_=text;
   }
   // The caption follows the worker as well as the text.
   update_cancel();
-  if(stock_object_valid(action_)&&(terminal!=action_done_||cancel_available_!=action_cancel_)){stock_header_action_caption(action_,cancel_available_?"CANCEL":terminal?"DONE":"BACK");action_done_=terminal;action_cancel_=cancel_available_;}
+  panel_bar_.set({ActionBar::Action("action",cancel_available_?"CANCEL":terminal?"DONE":"BACK")});
  }
 private:
- static void deleted(void*e)noexcept{try{auto*o=static_cast<StockCalibrationStatus*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(!o)return;
+ void deleted(void*e){auto*o=this;if(!o)return;
   auto*p=stock_function<void*(*)(void*)>(lv_event_get_target)(e);
-  if(p==o->page_){o->page_=o->cancel_button_=nullptr;o->forget();o->session_.clear();}
-  if(p==o->panel_){o->panel_=o->body_=o->action_=nullptr;o->rendered_.clear();}
- }catch(...){} }
- static void pressed(void*e)noexcept{try{auto*o=static_cast<StockCalibrationStatus*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(e);if(o&&o->visible()&&stock_object_valid(target)&&(target==o->cancel_button_||target==o->action_)){if(o->cancel_available_&&o->cancel)o->cancel();else if(stock_object_valid(o->panel_)&&o->back)o->back();}}catch(...){} }
+  if(p==o->page_){o->page_=o->cancel_button_=o->stock_card_=o->stock_title_=nullptr;o->page_bar_.forget();o->hidden_stock_children_.clear();o->forget();o->session_.clear();}
+  if(p==o->panel_){o->restore_stock_card();o->panel_bar_.forget();o->panel_=o->body_=nullptr;o->rendered_.clear();}
+ }
+ void pressed(){if(!visible())return;if(cancel_available_&&cancel)cancel();else if(stock_object_valid(panel_)&&back)back();}
 };
 }}

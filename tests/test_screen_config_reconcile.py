@@ -12,17 +12,10 @@ from test_deploy import deploy  # Tool import path.
 from components.material import HELPERS as MATERIAL_HELPERS
 import preload_bundle as bundle
 import reconcile_screen_config as reconcile
+import config_publication
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / 'analysis/fw_1.1.13_payload/root/home/t13dp/klipper/klippy/configfile.py'
-
-
-@pytest.fixture(autouse=True)
-def offline_owner_admission(monkeypatch):
-    # These fixtures exercise config publication without a running Moonraker.
-    # Disk-owner refusal is tested below; live-owner admission is in test_preflight.
-    import preflight
-    monkeypatch.setattr(preflight, 'standalone_owner', lambda ctx: None)
 
 
 @pytest.fixture
@@ -64,10 +57,10 @@ def interrupted_publication(printer, monkeypatch):
             # Bypass in-process Exception rollback, as process death would.
             raise SystemExit('simulated process loss after first live rename')
 
-    monkeypatch.setattr(reconcile, '_atomic', power_loss)
+    monkeypatch.setattr(config_publication, '_atomic', power_loss)
     with pytest.raises(SystemExit):
         reconcile.publish(printer, planned)
-    monkeypatch.setattr(reconcile, '_atomic', original)
+    monkeypatch.setattr(config_publication, '_atomic', original)
     backups = list(printer.glob('.wmp-config-backup-*'))
     assert len(backups) == 1
     assert json.loads((backups[0] / 'journal.json').read_text())['state'] == 'prepared'
@@ -240,7 +233,7 @@ def test_publish_refuses_changes_after_review(printer, name):
     with (printer / name).open('ab') as stream:
         stream.write(b'\n# concurrent edit\n')
     before = {p.name: p.read_bytes() for p in printer.iterdir() if p.is_file()}
-    with pytest.raises(ValueError, match='changed since review'):
+    with pytest.raises(ValueError, match='changed during installation'):
         reconcile.publish(printer, planned)
     assert before == {p.name: p.read_bytes() for p in printer.iterdir() if p.is_file()}
     assert not list(printer.glob('.wmp-config-backup-*'))
@@ -262,7 +255,7 @@ def test_publish_failure_restores_original_configuration(printer, monkeypatch, a
             raise OSError('injected publication failure')
         return atomic(path, data)
 
-    monkeypatch.setattr(reconcile, '_atomic', fail)
+    monkeypatch.setattr(config_publication, '_atomic', fail)
     with pytest.raises(OSError, match='injected'):
         reconcile.publish(printer, planned)
     assert (printer / 'printer.cfg').read_bytes() == before
@@ -282,7 +275,7 @@ def test_publish_failure_does_not_overwrite_concurrent_edit(printer, monkeypatch
             raise OSError('injected failure')
         return atomic(path, data)
 
-    monkeypatch.setattr(reconcile, '_atomic', fail)
+    monkeypatch.setattr(config_publication, '_atomic', fail)
     with pytest.raises(RuntimeError, match='rollback needs inspection'):
         reconcile.publish(printer, planned)
     assert (printer / reconcile.FILENAME).read_bytes() == edited
@@ -307,7 +300,7 @@ def test_upgrade_failure_restores_previous_managed_layer(printer, monkeypatch):
             raise OSError('injected upgrade failure')
         return atomic(path, data)
 
-    monkeypatch.setattr(reconcile, '_atomic', fail)
+    monkeypatch.setattr(config_publication, '_atomic', fail)
     with pytest.raises(OSError, match='upgrade failure'):
         reconcile.publish(printer, planned)
     assert (printer / reconcile.FILENAME).read_bytes() == previous
@@ -331,7 +324,7 @@ def test_publication_rejects_new_wildcard_include(printer):
         stream.write('\n[include operator-*.cfg]\n')
     planned = reconcile.plan(ROOT, printer)
     (printer / 'operator-new.cfg').write_text('[printer]\nmax_velocity: 99\n')
-    with pytest.raises(ValueError, match='include membership changed'):
+    with pytest.raises(ValueError, match='includes changed during installation'):
         reconcile.publish(printer, planned)
     assert not (printer / reconcile.FILENAME).exists()
 
@@ -484,7 +477,6 @@ def test_unified_installer_uses_preservation_instead_of_bulk_upload(printer, mon
     from components import config, material
     monkeypatch.setattr(bundle, 'bundle_relative', lambda root: bundle.CURRENT_BUNDLE)
     # Source-manifest integrity is exercised by the current delivery tests.
-    monkeypatch.setattr(bundle, 'verify_source_binding', lambda root: None)
     monkeypatch.setattr(config, '_sync', lambda *a, **kw: pytest.fail('bulk config upload'))
     events = []
     monkeypatch.setattr(material, 'install', lambda ctx, **kwargs: events.append('helper'))
@@ -503,21 +495,11 @@ def test_unified_installer_uses_preservation_instead_of_bulk_upload(printer, mon
     assert vendor_parser(printer).get('gcode_macro RESUME', 'variable_zhop') == '4.2'
 
 
-@pytest.mark.parametrize('config_only,files', [(True, []), (False, ['macros.cfg'])])
-def test_unified_installer_rejects_bulk_update_options(monkeypatch, config_only, files):
-    import preflight
-    monkeypatch.setattr(bundle, 'bundle_relative', lambda root: bundle.CURRENT_BUNDLE)
-    ctx = SimpleNamespace(config_only=config_only, files=files, DeployError=deploy.DeployError)
-    with pytest.raises(deploy.DeployError, match='updates managed behavior through SSH'):
-        preflight.config_plan(ctx)
-
-
 @pytest.mark.parametrize('outcome,restores', [('failed-confirmed', True), ('failed-unknown', False), ('lost-reply', False)])
 def test_config_failure_restores_helpers_only_with_confirmed_rollback(monkeypatch, outcome, restores):
     import preflight
     from components import config, material
     monkeypatch.setattr(bundle, 'bundle_relative', lambda root: bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(bundle, 'verify_source_binding', lambda root: None)
     receipt = object()
     monkeypatch.setattr(material, 'install', lambda ctx, **kw: receipt)
     rolled_back = []
@@ -590,11 +572,11 @@ def test_restore_write_failure_is_explicit_and_retryable(printer, monkeypatch, a
                 atomic(path, data)
             raise OSError('lost write acknowledgement')
         atomic(path, data)
-    monkeypatch.setattr(reconcile, '_atomic', fail)
+    monkeypatch.setattr(config_publication, '_atomic', fail)
     with pytest.raises(reconcile.RollbackUnconfirmed):
         reconcile.restore(printer, planned, backup)
     assert json.loads((backup/'journal.json').read_text())['state'] == 'rollback-unconfirmed'
-    monkeypatch.setattr(reconcile, '_atomic', atomic)
+    monkeypatch.setattr(config_publication, '_atomic', atomic)
     reconcile.restore(printer, planned, backup)
     assert (printer/'printer.cfg').read_bytes() == original
     assert not (printer/reconcile.FILENAME).exists()
@@ -609,7 +591,7 @@ def test_restore_detects_edit_between_restoration_writes(printer, monkeypatch):
         if path == printer/'printer.cfg':
             # The next restoration operation must see the changed sibling.
             (printer/reconcile.FILENAME).write_bytes(b'# concurrent edit\n')
-    monkeypatch.setattr(reconcile, '_atomic', edit_after_restore)
+    monkeypatch.setattr(config_publication, '_atomic', edit_after_restore)
     with pytest.raises(reconcile.RollbackUnconfirmed):
         reconcile.restore(printer, planned, backup)
     assert (printer/reconcile.FILENAME).read_bytes() == b'# concurrent edit\n'
@@ -637,7 +619,6 @@ def test_config_receipt_restores_config_before_helpers(printer, monkeypatch):
     import preflight
     from components import config, material
     monkeypatch.setattr(bundle, 'bundle_relative', lambda root: bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(bundle, 'verify_source_binding', lambda root: None)
     before = (printer/'printer.cfg').read_bytes()
     helper_receipt = object()
     monkeypatch.setattr(material, 'install', lambda ctx, **kw: helper_receipt)
@@ -691,7 +672,6 @@ def test_config_install_and_rollback_with_real_helper_publication(printer, tmp_p
     ctx.ssh = lambda: None
     ctx.DeployError = deploy.DeployError
     monkeypatch.setattr(bundle, 'bundle_relative', lambda root: bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(bundle, 'verify_source_binding', lambda root: None)
     def remote(ctx, script, **kw):
         script=script.replace("directory = pathlib.Path('/home/printer/printer_data/config')",
                               'directory = pathlib.Path(%r)' % str(directory))
@@ -699,7 +679,7 @@ def test_config_install_and_rollback_with_real_helper_publication(printer, tmp_p
                               "'"+str(directory)+'/.wmp-config-backup-')
         result=run_remote_script(script)
         if lost_reply and json.loads(result).get('state')=='published':
-            raise SystemExit('lost installer after configuration publication')
+            raise OSError('SSH reply lost after configuration publication')
         return result
     monkeypatch.setattr(preflight, 'remote', remote)
     def snapshot():
@@ -708,16 +688,14 @@ def test_config_install_and_rollback_with_real_helper_publication(printer, tmp_p
     before = snapshot()
     preflight.config_plan(ctx)
     if lost_reply:
-        from install_journal import Journal
-        journal=Journal(tmp_path/'installer.json')
-        journal.create('printer','printer',['config']);journal.begin('config')
-        ctx.rollback_backend=SimpleNamespace(journal=journal)
-        ctx.host='printer';ctx.printing_now=lambda:False
-        with pytest.raises(SystemExit):config.install(ctx)
-        assert Journal(journal.path).load('printer','printer').value['inflight']=='config'
-        deploy.recover_installation(ctx,journal.path)
-        assert snapshot()==before
-        assert Journal(journal.path).load('printer','printer').value['state']=='restored'
+        import re
+        with pytest.raises(deploy.DeployError, match='Run the install again') as error:
+            config.install(ctx)
+        backup = re.search(r'publication \((\S+)\)', str(error.value)).group(1)
+        backup = backup.replace('/home/printer/printer_data/config', str(directory))
+        # The lost reply followed a completed publication: recovery keeps it.
+        config.recover(ctx, backup)
+        assert (directory/reconcile.FILENAME).is_file()
         return
     receipt = config.install(ctx)
     assert {Path(row[0]).name for row in receipt['helpers']} == set(MATERIAL_HELPERS) | {
@@ -742,10 +720,10 @@ def test_named_backup_recovers_process_loss_during_publication(printer,monkeypat
             if after_write:atomic(path,data)
             raise SystemExit('process lost during publish')
         return atomic(path,data)
-    monkeypatch.setattr(reconcile,'_atomic',interrupted)
+    monkeypatch.setattr(config_publication,'_atomic',interrupted)
     with pytest.raises(SystemExit):reconcile.publish(printer,planned,backup)
     assert (backup/'journal.json').is_file()
-    monkeypatch.setattr(reconcile,'_atomic',atomic)
+    monkeypatch.setattr(config_publication,'_atomic',atomic)
     reconcile.restore(printer,planned,backup)
     for name,expected in before.items():
         path=printer/name
@@ -760,40 +738,6 @@ def test_named_backup_never_reuses_existing_directory(printer):
     with pytest.raises(FileExistsError):reconcile.publish(printer,planned,backup)
     assert (backup/'operator.txt').read_text()=='keep'
     assert (printer/'printer.cfg').read_bytes()==before
-
-
-@pytest.mark.parametrize('existing',[False,True])
-@pytest.mark.parametrize('position',[1,3,5])
-@pytest.mark.parametrize('after_rename',[False,True])
-def test_config_helper_phase_process_loss_is_recoverable(tmp_path,monkeypatch,existing,position,after_rename):
-    import preflight
-    from components import config
-    from install_journal import Journal
-    from test_material_install import setup,snapshot
-    ctx,sftp,extra,cfg=setup(tmp_path/'remote',existing=existing)
-    ctx.config_only=False;ctx.files=[];ctx.screen_config_plan={'changes':[]}
-    ctx.DeployError=deploy.DeployError;ctx.host='printer';ctx.printing_now=lambda:False
-    journal=Journal(tmp_path/'install.json')
-    journal.create('printer','printer',['config']);journal.begin('config')
-    ctx.rollback_backend=SimpleNamespace(journal=journal)
-    monkeypatch.setattr(bundle,'bundle_relative',lambda root:bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(bundle,'verify_source_binding',lambda root:None)
-    monkeypatch.setattr(preflight,'remote',lambda *args,**kw:pytest.fail('config touched during helper phase'))
-    before=snapshot(tmp_path/'remote')
-    rename=sftp.posix_rename;attempts=[]
-    def interrupted(source,destination):
-        attempts.append(destination)
-        if len(attempts)!=position:return rename(source,destination)
-        if after_rename:rename(source,destination)
-        raise SystemExit('helper process lost')
-    monkeypatch.setattr(sftp,'posix_rename',interrupted)
-    with pytest.raises(SystemExit):config.install(ctx)
-    saved=Journal(journal.path).load('printer','printer')
-    assert saved.recovery_receipts()[0][1]['kind']=='config-helpers'
-    monkeypatch.setattr(sftp,'posix_rename',rename)
-    deploy.recover_installation(ctx,journal.path)
-    assert snapshot(tmp_path/'remote')==before
-    assert Journal(journal.path).load('printer','printer').value['state']=='restored'
 
 
 @pytest.mark.parametrize('spacing', ['\n', '\n\n', ' \t\n'])
@@ -823,19 +767,21 @@ def test_existing_include_moves_after_new_executable_configuration(printer):
 
 
 @pytest.mark.parametrize('owner', ['openace', 'AFC'])
-def test_standalone_plan_refuses_included_manager_without_writes(printer, owner):
+def test_plan_merges_around_an_included_filament_manager(printer, owner):
     manager = printer / 'optional-manager.cfg'
     manager.write_text('[' + owner + ']\n')
     main = printer / 'printer.cfg'
     main.write_text('[include optional-manager.cfg]\n' + main.read_text())
-    before = {p.name: p.read_bytes() for p in printer.iterdir() if p.is_file()}
-    with pytest.raises(ValueError, match='standalone WM.*active ' + owner):
-        reconcile.plan(ROOT, printer)
-    assert {p.name: p.read_bytes() for p in printer.iterdir() if p.is_file()} == before
+    planned = reconcile.plan(ROOT, printer)
+    assert 'optional-manager.cfg' in planned['read_hashes']
+    assert all(c['file'] != 'optional-manager.cfg' for c in planned['changes'])
+    apply_plan(printer, planned)
+    assert manager.read_text() == '[' + owner + ']\n'
+    assert reconcile.plan(ROOT, printer)['changes'] == []
 
 
 @pytest.mark.parametrize('owner', ['openace', 'AFC'])
-def test_standalone_plan_preserves_disabled_manager(printer, owner):
+def test_plan_preserves_disabled_manager(printer, owner):
     manager = printer / 'optional-manager.cfg'
     manager.write_text('[' + owner + ']\n')
     main = printer / 'printer.cfg'
@@ -848,7 +794,7 @@ def test_standalone_plan_preserves_disabled_manager(printer, owner):
 def test_exported_plan_roundtrips_utf8_on_ascii_host(printer, tmp_path, monkeypatch):
     # Simulate a Windows/non-UTF8 host when exporting both Python and config.
     exported = tmp_path / 'exported'
-    for name in ('tools/preload_bundle.py', 'tools/config_factory.py', 'tools/reconcile_screen_config.py', *bundle.CONFIG_BASELINES):
+    for name in ('tools/preload_bundle.py', 'tools/config_factory.py', 'tools/config_publication.py', 'tools/reconcile_screen_config.py', *bundle.CONFIG_BASELINES):
         target = exported / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((ROOT / name).read_bytes() + '\n# café 日本\n'.encode('utf-8'))
@@ -1138,58 +1084,6 @@ def test_missing_sensor_with_custom_consumer_still_requires_repair(printer):
         reconcile.plan(ROOT, printer)
 
 
-def test_legacy_artifact_distinguishes_package_body_from_user_default(printer, monkeypatch):
-    read = bundle.read_active_config
-    with (printer/'custom.cfg').open('a') as stream:
-        stream.write('\n[gcode_macro G29]\nvariable_user_origin: 77\n[gcode_macro USER_CARRIED]\ngcode: RESPOND MSG=user\n')
-    def old_release(path, **kwargs):
-        parsed = read(path, **kwargs)
-        if Path(path) == ROOT/'config/live/printer.cfg':
-            parsed.add_section('gcode_macro OLD_PACKAGE_HOOK')
-            parsed.set('gcode_macro OLD_PACKAGE_HOOK', 'gcode', 'RESPOND MSG=old_package')
-        return parsed
-    with monkeypatch.context() as patch:
-        patch.setattr(bundle, 'read_active_config', old_release)
-        planned = reconcile.plan(ROOT, printer)
-        for change in planned['changes']:
-            if change['file'] == reconcile.FILENAME:
-                change['after'] = b''.join(line for line in change['after'].splitlines(keepends=True) if not line.startswith(reconcile.OWNERSHIP.encode()))
-                # Older output could carry a user/default variable into generated
-                # config. Its published artifact hash is not ownership evidence.
-                change['after'] += b'\n[gcode_macro USER_CARRIED]\nvariable_setting = 77\n'
-        reconcile.publish(printer, planned)
-    planned = reconcile.plan(ROOT, printer)
-    apply_plan(printer, planned)
-    parsed = vendor_parser(printer)
-    assert not parsed.has_section('gcode_macro OLD_PACKAGE_HOOK')
-    assert parsed.get('gcode_macro USER_CARRIED', 'variable_setting') == '77'
-    assert any('USER_CARRIED' in warning for warning in planned['warnings'])
-
-
-def test_legacy_provenance_is_not_an_active_include(printer):
-    planned = reconcile.plan(ROOT, printer)
-    for change in planned['changes']:
-        if change['file'] == reconcile.FILENAME:
-            change['after'] = b''.join(line for line in change['after'].splitlines(keepends=True) if not line.startswith(reconcile.OWNERSHIP.encode()))
-    reconcile.publish(printer, planned)
-    result = json.loads(run_remote_script(reconcile.remote_script(ROOT, printer)))
-    provenance = result['plan']['provenance_files']
-    assert provenance and all(name in result['plan']['read_hashes'] for name in provenance)
-    assert all(name not in result['texts'] for name in provenance)
-    assert all('.wmp-config-backup-' not in pattern for pattern in result['plan']['include_matches'])
-
-
-@pytest.mark.parametrize('distance,minimum,target', [('50.0',50.,125.),('150.0',50.,125.),('80.0',80.,0.),('0',0.,0.),('-5',0.,0.)])
-def test_finish_bed_drop_upgrade_migrates_defaults_and_preserves_custom_drop(printer, distance, minimum, target):
-    with (printer / 'custom.cfg').open('a') as stream:
-        stream.write('\n[gcode_macro PRINT_END]\nvariable_bed_drop: ' + distance + '\n')
-    for _ in range(3):
-        apply_plan(printer, reconcile.plan(ROOT, printer))
-        current = bundle.read_active_config(printer / 'printer.cfg')
-        assert current.getfloat('gcode_macro PRINT_END', 'variable_bed_drop_minimum') == minimum
-        assert current.getfloat('gcode_macro PRINT_END', 'variable_bed_drop_target_z') == target
-
-
 def test_install_and_upgrade_preserve_all_extruder_rotation_distances(printer):
     import re
     values = {'extruder': 21.6485, 'extruder1': 21.6485,
@@ -1208,18 +1102,6 @@ def test_install_and_upgrade_preserve_all_extruder_rotation_distances(printer):
                 for section in values} == values
         managed = (printer / reconcile.FILENAME).read_text()
         assert 'rotation_distance' not in managed
-
-
-@pytest.mark.parametrize('rate,expected', [('200.0',500.),('300.0',300.),('350.0',350.),('500.0',500.)])
-def test_print_return_upgrade_migrates_old_default_only(printer, rate, expected):
-    with (printer / 'custom.cfg').open('a') as stream:
-        stream.write('\n[gcode_macro _WMP_TOOL_RETURN_BEGIN]\nvariable_return_speed: ' + rate + '\n')
-    original = (printer / 'custom.cfg').read_bytes()
-    for _ in range(2):
-        apply_plan(printer, reconcile.plan(ROOT, printer))
-        current = vendor_parser(printer)
-        assert current.getfloat('gcode_macro _WMP_XY_TRAVEL', 'variable_hot_travel_speed') == expected
-        assert (printer / 'custom.cfg').read_bytes() == original
 
 
 def test_shared_travel_settings_override_legacy_and_survive_upgrade(printer):
@@ -1262,10 +1144,34 @@ def test_upgrade_drops_only_obsolete_print_mesh(printer):
     assert not reconcile.plan(ROOT, printer)['changes']
 
 
-
 def test_uninstall_removes_runtime_mesh(printer):
     apply_plan(printer, reconcile.plan(ROOT, printer))
     mesh = printer / reconcile.MESH_FILE
     mesh.write_bytes(reconcile.MESH_HEADER + b'[bed_mesh wmp_print]\npoints = 0.1, 0.2\n')
     apply_plan(printer, reconcile.removal_plan(ROOT, printer))
     assert not mesh.exists()
+
+
+def save_config(main):
+    """What Klipper's SAVE_CONFIG writes: body.rstrip(), one blank line, the marker."""
+    body, marker, saved = main.read_text().partition(reconcile.SAVE_MARKER.decode())
+    main.write_text(body.rstrip() + '\n\n' + marker + saved)
+
+
+@pytest.mark.parametrize('gap', ['', '\n', '\n\n'])
+@pytest.mark.parametrize('saves', [False, True])
+def test_install_uninstall_install_leaves_printer_cfg_byte_identical(printer, gap, saves):
+    main = printer / 'printer.cfg'
+    body, marker, saved = main.read_text().partition(reconcile.SAVE_MARKER.decode())
+    main.write_text(body.rstrip('\n') + '\n# <<< other include <<<\n' + gap + marker + saved)
+    reconcile.publish(printer, reconcile.plan(ROOT, printer))
+    if saves:
+        save_config(main)
+    first = main.read_bytes()
+    for _ in range(3):
+        reconcile.publish(printer, reconcile.removal_plan(ROOT, printer))
+        assert reconcile.BLOCK not in main.read_text()
+        reconcile.publish(printer, reconcile.plan(ROOT, printer))
+        if saves:
+            save_config(main)
+        assert main.read_bytes() == first

@@ -11,6 +11,11 @@ import logging
 import math
 import re
 
+try:
+    from .wmp_openace_adapter import openace_local_owner
+except ImportError:
+    from wmp_openace_adapter import openace_local_owner
+
 
 def finish_cancelled_toolchange(printer, owned):
     """Clear only an owned, drained and mechanically confirmed transient flag.
@@ -155,6 +160,7 @@ class StopPoints:
         self.material = material
         self._stop_waits = None
         self._resume_scope = None
+        self._openace_print_stop = None
         self._wait_wrappers_installed = False
         self._stop_note_error_installed = False
 
@@ -166,6 +172,7 @@ class StopPoints:
         self.material._install_wait_wrappers()
         self.material._install_mesh_stop()
         self.material._install_stop_note_error()
+        self._install_quiet_stop_errors()
         self._install_resonance_stop()
         toolheads = getattr(self.material, '_toolheads', None)
         if callable(toolheads):
@@ -192,7 +199,10 @@ class StopPoints:
         An unrelated wait must keep vendor semantics even during calibration.
         Cleanup also runs in the command context, but must finish its own park.
         """
-        if self._stop_owner_present():
+        printer = self.material.printer
+        if (printer.lookup_object('AFC', None) is not None
+                or (printer.lookup_object('openace', None) is not None
+                    and openace_local_owner(printer) is None)):
             return None
         recovery = self.material.printer.lookup_object('wmp_recovery', None)
         calibration = getattr(recovery, 'calibration', None)
@@ -225,9 +235,57 @@ class StopPoints:
         printer = self.material.printer
         return any(printer.lookup_object(owner, None) is not None for owner in ("openace", "AFC"))
 
+    def request_openace_print_stop(self, ace):
+        printer = self.material.printer
+        sd = printer.lookup_object("virtual_sdcard", None)
+        if sd is None or sd.current_file is None:
+            return False
+        handle = sd.current_file
+        if self._openace_print_stop is handle:
+            return True
+
+        self._openace_print_stop = handle
+        if sd.is_active():
+            sd.must_pause_work = True
+        if getattr(ace, "operation", None) is not None:
+            try:
+                ace.abort_operation("print cancelled by the operator")
+            except Exception:
+                logging.exception("Unable to signal openACE filament abort")
+
+        reactor = printer.get_reactor()
+        gcode = printer.lookup_object("gcode")
+
+        def finish(eventtime):
+            if sd.current_file is handle:
+                if sd.is_cmd_from_sd() or sd.is_active():
+                    return eventtime + 0.05
+                with gcode.get_mutex():
+                    if sd.current_file is handle:
+                        try:
+                            gcode.run_script_from_command("CANCEL_PRINT")
+                        except gcode.error:
+                            logging.exception("Print cancellation cleanup failed")
+            if self._openace_print_stop is handle:
+                self._openace_print_stop = None
+            reactor.unregister_timer(timer)
+            return reactor.NEVER
+
+        timer = reactor.register_timer(finish, reactor.NOW)
+        return True
+
+    def _openace_stop_requested(self):
+        handle = self._openace_print_stop
+        if handle is None:
+            return False
+        sd = self.material.printer.lookup_object("virtual_sdcard", None)
+        return sd is not None and sd.current_file is handle
+
     def stop_requested(self):
         """Return the bound pending cancel for the open job, else None. No side effects."""
         material = self.material
+        if self._openace_stop_requested():
+            return {"scope": "print"}
         if not material._print_cancel_active() or self._stop_owner_present():
             return None
         live = getattr(material._cancellation(), "_print_cancel_live_binding", None)
@@ -300,22 +358,26 @@ class StopPoints:
             self.check_resume_boundary('before resume heater wait')
             return True
         region = self._stop_waits
-        sd = self.material.printer.lookup_object("virtual_sdcard", None)
-        if region is None or sd is None or self._stop_owner_present():
+        printer = self.material.printer
+        sd = printer.lookup_object("virtual_sdcard", None)
+        if (region is None or sd is None or sd.current_file is None
+                or region["handle"] is not sd.current_file
+                or region["session"] != self.material.session_id):
             return False
-        return (sd.current_file is not None and region["session"] == self.material.session_id
-                and region["handle"] is sd.current_file)
+        return (printer.lookup_object("AFC", None) is None
+                and region["openace"] == (printer.lookup_object("openace", None) is not None))
 
     def _close_stop_waits(self, *args):
         self._stop_waits = None
 
     def _record_stop_point(self, phase, label, state):
+        if self._openace_stop_requested():
+            return
         # Version 3 only adds stop_point to the version 2 record; stages stay.
         cancellation = self.material._cancellation()
         record = cancellation._print_cancel
         record["version"] = 3
         record["stop_point"] = {"phase": phase, "label": label, "state": state}
-        cancellation._record_print_cancel()
 
     def check_stop_point(self, phase, label, state):
         if self.material.stop_requested() is None:
@@ -394,14 +456,73 @@ class StopPoints:
         helper._move_next = move_next
         helper._invoke_callback = invoke_callback
 
+    def _install_quiet_stop_errors(self):
+        """Report a stop-point unwind of a requested cancel as one plain line.
+
+        The stop raises gcode.error so the macro unwinds; the vendor dispatcher
+        reports it as "!!" at every nesting level, which the screen lists as an
+        error. With a live print cancel, or a calibration or homing run whose
+        Stop was requested, our stop texts become one "// Print cancelled ...",
+        "// Calibration cancelled ..." or "// Homing cancelled ..." line per
+        cancel. Everything else, including
+        real faults during a cancel, still goes to the original as "!!". The
+        error itself and gcode:command_error are unchanged.
+        """
+        import inspect
+        gcode = self.material.printer.lookup_object("gcode", None)
+        original = getattr(gcode, "_respond_error", None)
+        if not callable(original) or getattr(gcode, "_wmp_quiet_stop_errors", False):
+            return
+        try:
+            if len(inspect.signature(original).parameters) != 1:
+                return  # not the dispatcher method this wrap was written for
+        except (TypeError, ValueError):
+            return
+        reported = set()
+        def cancelled(msg):
+            """(key, plain line) for a stop text of a requested cancel, else None."""
+            if not isinstance(msg, str):
+                return None
+            if msg.startswith(self.STOP_ERROR_PREFIX):
+                cancel = self.material.stop_requested()
+                if cancel is not None:
+                    return (("print", cancel.get("cancel_id"), msg),
+                            "Print cancelled " + msg[len(self.STOP_ERROR_PREFIX):])
+            for name in ("Calibration", "Homing"):
+                prefix = name + " cancellation requested; stopped "
+                if msg.startswith(prefix):
+                    recovery = self.material.printer.lookup_object("wmp_recovery", None)
+                    calibration = getattr(recovery, "calibration", None)
+                    attempt = (getattr(calibration, "executing", None)
+                               or getattr(calibration, "_current_attempt", None))
+                    if isinstance(attempt, dict) and attempt.get("cancel_requested"):
+                        return (("calibration", attempt.get("request"), msg),
+                                name + " cancelled " + msg[len(prefix):])
+            return None
+        def respond_error(msg):
+            try:
+                quiet = cancelled(msg)
+            except Exception:
+                logging.exception("Unable to check the cancel for a stop message")
+                quiet = None
+            if quiet is None:
+                return original(msg)
+            key, line = quiet
+            if key in reported:
+                return None
+            reported.add(key)
+            gcode.respond_info(line)
+            return None
+        gcode._respond_error = respond_error
+        gcode._wmp_quiet_stop_errors = True
+
     def _install_stop_note_error(self):
         """Record a stop-point unwind as a cancelled print, not a failed one.
 
         The SD worker reports the stop raise through print_stats.note_error(),
         which clears print_start_time, so the cleanup's later note_cancel() is a
         no-op and history would show an error. Only our stop texts with a live
-        cancel still bound to this job (session, file, handle) are translated;
-        stop_requested() is None with openACE/AFC present.
+        cancel still bound to this job are translated.
         """
         stats = self.material.printer.lookup_object("print_stats", None)
         if stats is None or self._stop_note_error_installed:
@@ -515,4 +636,5 @@ class StopPoints:
             return
         sd = self.material.printer.lookup_object("virtual_sdcard", None)
         self._stop_waits = {"session": self.material.session_id,
+                            "openace": self.material.printer.lookup_object("openace", None) is not None,
                             "handle": getattr(sd, "current_file", None)}

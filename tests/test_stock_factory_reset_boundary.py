@@ -12,11 +12,13 @@ CLIENT = Path(__file__).resolve().parents[1] / (
     'analysis/fw_1.1.13_payload/root/home/t13dp/TM_T1/bin/client')
 
 
-def install_bounded_string_imports(cpu, artifact, base):
-    """Model only string scratch storage and diagnostic imports, never effects.
+def install_bounded_string_imports(cpu, artifact, base, scratch=()):
+    """Model only string scratch storage, comparison and diagnostic imports,
+    never effects.
 
     All other unresolved imports remain unmapped and fail execution. Heap writes
-    stay within a fixed arena; diagnostics are captured for exact assertions.
+    stay within a fixed arena; memcpy may also write the (start, size) ranges in
+    `scratch` (the caller's stack). Diagnostics are captured for exact assertions.
     """
     import struct
     import subprocess
@@ -48,8 +50,8 @@ def install_bounded_string_imports(cpu, artifact, base):
         if 'R_AARCH64_JUMP_SLOT' not in row:
             continue
         name = words[4].split('@')[0]
-        kind = next((key for key in ('_M_constructIPc', '_M_create', '_M_mutate') if key in name), name)
-        if kind not in ('_M_constructIPc', '_M_create', '_M_mutate', '_ZdlPv', 'memcmp', 'fprintf'):
+        kind = next((key for key in ('_M_constructIPc', '_M_create', '_M_mutate', '7compareEPKc') if key in name), name)
+        if kind not in ('_M_constructIPc', '_M_create', '_M_mutate', '7compareEPKc', '_ZdlPv', 'memcmp', 'memcpy', 'fprintf'):
             continue
         address = base + len(handlers)*16
         handlers[address] = kind
@@ -85,12 +87,24 @@ def install_bounded_string_imports(cpu, artifact, base):
             # _M_mutate changes capacity/data; caller publishes new length.
             machine.mem_write(a, struct.pack('<Q', pointer))
             machine.mem_write(a+16, struct.pack('<Q', capacity))
+        elif kind == '7compareEPKc':
+            # std::string::compare(const char*): read-only, sign of the result.
+            pointer, length = struct.unpack('<QQ', machine.mem_read(a, 16))
+            assert length <= 4096
+            left, right = bytes(machine.mem_read(pointer, length)), cstring(b).encode()
+            result = (left > right)-(left < right)
         elif kind == '_ZdlPv':
             assert a in allocated
         elif kind == 'memcmp':
             assert c <= 4096
             left, right = bytes(machine.mem_read(a,c)), bytes(machine.mem_read(b,c))
             result = (left > right)-(left < right)
+        elif kind == 'memcpy':
+            # Inlined string construction copies into the arena or the stack.
+            assert c <= 4096 and any(start <= a and a+c <= start+size
+                for start, size in ((base, 0x20000),)+tuple(scratch)), 'Unexpected memcpy target'
+            machine.mem_write(a, bytes(machine.mem_read(b, c)))
+            result = a
         elif kind == 'fprintf':
             assert a == base+0x1100
             logs.append((cstring(b), cstring(c), cstring(d)))
@@ -172,14 +186,14 @@ def test_factory_reset_entry_is_profiled_and_replaced_without_trampoline():
 
 
 @pytest.mark.parametrize('runtime_present', [False, True])
-def test_built_arm_reset_guard_only_queues_notice(runtime_present):
+def test_built_arm_reset_guard_only_queues_notice(runtime_present, native_candidate):
     import json
     import struct
     unicorn = pytest.importorskip('unicorn')
     elf = pytest.importorskip('elftools.elf.elffile')
     from unicorn.arm64_const import UC_ARM64_REG_SP, UC_ARM64_REG_X30
     root = Path(__file__).resolve().parents[1]
-    directory = root / 'analysis/unified-ui-native'
+    directory = native_candidate  # the packaged screen.so and its manifest
     artifact = directory / 'libwmp_unified_screen_candidate.so'
     manifest = json.loads((directory / 'manifest.json').read_text())
     for name, digest in manifest['source_inputs'].items():
@@ -203,7 +217,7 @@ def test_built_arm_reset_guard_only_queues_notice(runtime_present):
     cpu.mem_write(storage, struct.pack('<Q', obj if runtime_present else 0))
     cpu.reg_write(UC_ARM64_REG_SP, stack + 0xf000)
     cpu.reg_write(UC_ARM64_REG_X30, sentinel)
-    logs = install_bounded_string_imports(cpu, artifact, 0x73000000)
+    logs = install_bounded_string_imports(cpu, artifact, 0x73000000, scratch=((stack, 0x10000),))
     writes = []
     def write(machine, access, address, size, value, data):
         if obj <= address < obj + 0x100000:

@@ -16,6 +16,7 @@ PHASES = (
     ('chamber', 'Heat chamber'),
     ('stabilizing', 'Stabilize temperatures'),
     ('mesh', 'Prepare bed mesh'),
+    ('initial_tool', 'Select initial tool'),
     ('nozzle', 'Heat print nozzle'),
     ('purging', 'Prime nozzle'),
 )
@@ -27,6 +28,7 @@ class PrintPreparation:
         self.state = {}
         self._job_file = None
         self._submission = None
+        self._resume_attempt = None
 
     @property
     def printer(self):
@@ -84,6 +86,17 @@ class PrintPreparation:
             progress = self.state['file_progress']
             progress['bytes'] = min(progress['total'], max(0, completed))
 
+    def _openace_startup_replay(self):
+        owner = self.printer.lookup_object('openace', None)
+        transaction = getattr(owner, 'resume_transaction', None)
+        scoped = getattr(transaction, 'replaying_file_command', None)
+        attempt = getattr(transaction, 'pending', None)
+        replay = getattr(attempt, 'replay', None)
+        if (isinstance(replay, dict) and replay.get('macro') == 'START_PRINT'
+                and not replay.get('replayed') and callable(scoped) and scoped()):
+            return attempt
+        return None
+
     def cmd_BEGIN(self, gcmd):
         chamber = gcmd.get_float('CHAMBER', 0., minval=0.)
         if not math.isfinite(chamber):
@@ -104,8 +117,14 @@ class PrintPreparation:
         steps = ([{'phase': 'file', 'label': 'Read/process G-code'}] if continued_scan else [])
         steps += [{'phase': key, 'label': label} for key, label in PHASES
                   if chamber > 0 or key not in ('chamber', 'stabilizing')]
+        if gcmd.get('MESH', 'probe') == 'load':
+            for step in steps:
+                if step['phase'] == 'mesh':
+                    step.update(phase='mesh_load', label='Load saved bed mesh')
+                    break
         self._job_file = stream
         self._submission = None
+        self._resume_attempt = self._openace_startup_replay()
         self.state = {'protocol': 1, 'id': attempt,
                       'file': filename, 'phase': 'preheat', 'active': True,
                       'steps': steps,
@@ -118,9 +137,34 @@ class PrintPreparation:
         if phase == 'printing':
             self.state.update(active=False, phase=phase)
         elif phase in {step['phase'] for step in self.state['steps']}:
+            if phase == 'initial_tool':
+                tool = gcmd.get_int('TOOL', minval=0)
+                publication = self._initial_tool_progress()
+                operation = publication.get('operation') or {}
+                self.state['initial_tool'] = {
+                    'tool': tool, 'session': publication.get('session'),
+                    'previous': operation.get('id'),
+                }
+            elif phase == 'nozzle' and self.state.get('phase') == 'initial_tool':
+                selection = self.state['initial_tool']
+                publication = self._initial_tool_progress()
+                operation = publication.get('operation') or {}
+                head = operation.get('head')
+                if (selection['session'] and publication.get('session') == selection['session']
+                        and head in ('h0', 'h1', 'h2', 'h3')
+                        and operation.get('id') and operation['id'] != selection['previous']
+                        and operation.get('kind') == 'select' and operation.get('tool') == selection['tool']
+                        and operation.get('result') == 'complete'
+                        and any(phase.get('key') in ('unload', 'feed', 'capture')
+                                and phase.get('state') == 'done' for phase in operation.get('phases', ()))):
+                    selection['completed_head'] = head
             self.state.update(phase=phase, instruction='', note='')
         else:
             logging.warning('Ignored unknown print progress phase: %r', phase)
+
+    def _initial_tool_progress(self):
+        progress = self.printer.lookup_object('openace_progress', None)
+        return progress.get_status(self.printer.get_reactor().monotonic()) if progress is not None else {}
 
     def get_status(self, now):
         result = dict(self.state)
@@ -135,9 +179,14 @@ class PrintPreparation:
                                 and not sd.is_active()
                                 and stats.get('state') not in ('printing', 'paused'))
             return result
-        result['active'] = (stats.get('state') == 'printing' and stats.get('filename') == result['file']
+        print_state = stats.get('state')
+        replaying = (print_state == 'paused' and getattr(self, '_resume_attempt', None) is not None
+                     and self._openace_startup_replay() is self._resume_attempt)
+        result['active'] = ((print_state == 'printing' or replaying) and stats.get('filename') == result['file']
                             and self._job_file is not None and getattr(sd, 'current_file', None) is self._job_file)
         if result['active']:
+            if replaying:
+                result['resume_replay'] = True
             if result.get('phase') == 'mesh':
                 progress = self._mesh_progress()
                 if progress is not None:
@@ -180,6 +229,40 @@ class PrintPreparation:
             raise gcmd.error('Print cancelled during chamber preparation')
         if self.printer.is_shutdown() or getattr(self.printer, 'quick_stop_flag', False):
             raise gcmd.error('Printer stopped during chamber preparation')
+
+    def cmd_WAIT_START_BED(self, gcmd):
+        target = gcmd.get_float('TARGET', minval=0.)
+        if not math.isfinite(target):
+            raise gcmd.error('TARGET must be a finite temperature')
+        run = self.printer.lookup_object('gcode').run_script_from_command
+        # Keep the requested heater target. A slightly wider upper band
+        # prevents low-temperature starts from waiting near chamber ambient.
+        wait = 'M140 S%.17g' % target
+        upper = target + 2.
+        if target:
+            wait += '\nTEMPERATURE_WAIT SENSOR=heater_bed MINIMUM=%.17g MAXIMUM=%.17g' % (target - 1., upper)
+        fan = self.printer.lookup_object('fan_generic auxiliary_fan', None)
+        if target == 0 or fan is None:
+            run(wait)
+            return
+        now = self.printer.get_reactor().monotonic()
+        bed = self.printer.lookup_object('heaters').lookup_heater('heater_bed')
+        actual, _ = bed.get_temp(now)
+        # Klipper reports applied PWM, while SET_FAN_SPEED accepts a fraction
+        # of max_power. Restore the command that yields the previous PWM.
+        max_power = getattr(getattr(fan, 'fan', None), 'max_power', 1.)
+        speed = min(1., fan.get_status(now)['speed'] / max_power)
+        if actual <= upper or speed >= 1.:
+            run(wait)
+            return
+        # Always release the temporary fan setting, including when a stop
+        # interrupts the owner's existing temperature wait.
+        try:
+            run('SET_FAN_SPEED FAN=auxiliary_fan SPEED=1')
+            run(wait)
+        finally:
+            if not self.printer.is_shutdown():
+                run('SET_FAN_SPEED FAN=auxiliary_fan SPEED=%.17g' % speed)
 
     def cmd_WAIT_CHAMBER(self, gcmd):
         target = gcmd.get_float('TARGET', 0., minval=0.)

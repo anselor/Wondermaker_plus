@@ -39,9 +39,10 @@ def harness(fail_home=False):
                  command_error=ValueError,
                  register_event_handler=lambda name, cb: events.setdefault(name, []).append(cb),
                  get_reactor=lambda: NS(monotonic=lambda: 0),
-                 invoke_shutdown=lambda why: calls.append(('shutdown', why)))
+                 invoke_shutdown=lambda why: calls.append(('shutdown', why)),
+                 get_state_message=lambda: ('Klipper shut down', 'shutdown'))
     extra = module.load_config(NS(get_printer=lambda: printer, getfloat=lambda name, default=None, **kwargs: default))
-    gcmd = NS(error=ValueError, respond_info=lambda s: calls.append(('message', s)))
+    gcmd = NS(error=ValueError, respond_info=lambda s: calls.append(('message', s)), get=lambda name, default=None: default)
     return extra, gcmd, calls, objects, events, callbacks, th, settings
 
 

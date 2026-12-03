@@ -18,22 +18,28 @@ class ProbeEditorWorker {
  wmp_openace::HttpPort*stop_http_=nullptr;std::thread stop_thread_;
  Json stop_request_;bool stop_queued_=false,stop_busy_=false;std::string stop_message_;
  bool refuse(const std::string&why){refusal_=why;report_rejection("probe editor",why);return false;}
- bool can_stop()const{return stop_http_&&fresh()&&stop_request_.is_null()&&!flow_.stop_request(data_).is_null();}
+ bool can_stop()const{return stop_http_&&stop_request_.is_null()&&!flow_.stop_request(data_).is_null();}
  void stop_loop()noexcept{
   for(;;){Json request;
    {std::unique_lock<std::mutex>lock(mutex_);wake_.wait(lock,[this]{return quit_||stop_queued_;});if(quit_)return;
     stop_queued_=false;request=stop_request_;
-    if(!fresh()||flow_.stop_request(data_)!=request){stop_message_="Preparation changed before STOP delivery; no request sent.";continue;}
     stop_busy_=true;}
-   bool confirmed=false;
+   bool confirmed=false;std::string message;
    try{
-    const auto reply=Json::parse(stop_http_->post("/printer/wmp/probe_editor/stop",request.dump()));
+    // Klipper stops the preparation running now and echoes nothing; one Stop
+    // is in flight at a time, so this reply answers it. target_request names
+    // the run it stopped, compared with the run this Stop was pressed for.
+    const auto reply=Json::parse(stop_http_->post("/printer/wmp/probe_editor/stop","{}"));
     const auto result=reply.value("result",Json::object());
-    confirmed=!reply.contains("error")&&result.value("session","")==request.value("session","")
-      &&result.value("request","")==request.value("request","")&&result.value("state","")=="requested";
+    confirmed=!reply.contains("error")&&result.value("state","")=="requested";
+    if(confirmed&&result.value("target_request",request.value("request",""))!=request.value("request",""))
+     message="Stopping the probe preparation that is currently running.";
+    const auto error=reply.value("error",Json());
+    if(error.is_object())message=error.value("message",message);
+    else if(error.is_string())message=error.get<std::string>();
    }catch(...){}
    {std::lock_guard<std::mutex>lock(mutex_);stop_busy_=false;
-    if(stop_request_==request)stop_message_=confirmed?"Stop requested; waiting for preparation to stop.":"STOP delivery is unconfirmed. Waiting for printer status; it will not be repeated.";}
+    if(stop_request_==request)stop_message_=!message.empty()?message:confirmed?"Stop requested; waiting for preparation to stop.":"STOP delivery is unconfirmed. Waiting for printer status; it will not be repeated.";}
   }
  }
 
@@ -71,7 +77,17 @@ public:
  ~ProbeEditorWorker(){{std::lock_guard<std::mutex>lock(mutex_);quit_=true;}wake_.notify_all();thread_.join();if(stop_thread_.joinable())stop_thread_.join();}
  ProbeEditorWorker(const ProbeEditorWorker&)=delete;ProbeEditorWorker&operator=(const ProbeEditorWorker&)=delete;
  void observe(const Json&data){
-  std::lock_guard<std::mutex>lock(mutex_);const bool pending=flow_.pending();data_=data;observed_=Clock::now();flow_.observe(data_);if(pending&&!flow_.pending())refusal_.clear();
+  Json evidence=Json::object();
+  for(const auto*field:{"fresh","owner","calibration_session","command_generation","calibration_active","probe_editor"}){
+   const auto value=data.find(field);
+   if(value!=data.end())evidence[field]=*value;
+  }
+  std::lock_guard<std::mutex>lock(mutex_);
+  const bool pending=flow_.pending();
+  data_=std::move(evidence);
+  observed_=Clock::now();
+  flow_.observe(data_);
+  if(pending&&!flow_.pending())refusal_.clear();
   const auto op=data_.value("probe_editor",Json::object());
   if(data_.value("fresh",false)&&op.value("save_review_required",false)){
    auto evidence=op.value("save_review",Json::object());evidence.erase("token");
@@ -94,7 +110,6 @@ public:
   std::lock_guard<std::mutex>lock(mutex_);
   refusal_.clear();
   if(!stop_http_)return refuse("Probe STOP transport is unavailable.");
-  if(!fresh())return refuse("Probe STOP requires fresh status; maximum age_ms=2000.");
   if(!stop_request_.is_null())return refuse("Probe STOP was already requested.");
   if(flow_.stop_request(data_).is_null())return refuse(flow_.stop_reason(data_));
   stop_request_=flow_.stop_request(data_);stop_queued_=true;stop_message_="Sending STOP.";wake_.notify_all();return true;
@@ -114,7 +129,7 @@ public:
   std::lock_guard<std::mutex>lock(mutex_);
   if(!fresh()||queued_||busy_||stop_queued_||stop_busy_)return false;
   const auto op=data_.value("probe_editor",Json::object());
-  if(!op.value("save_review_required",false)||data_.value("owner","")!="standalone")return false;
+  if(!op.value("save_review_required",false)||!op.value("available",false))return false;
   auto evidence=op.value("save_review",Json::object());evidence.erase("token");
   Json context={{"session",data_.value("calibration_session","")},{"request",op.value("request","")},{"evidence",evidence}};
   if(context==review_context_&&op.value("save_review_confirmable",false)&&!flow_.pending())return false;

@@ -21,7 +21,6 @@ import preflight
 import preload_bundle as bundle
 import touchscreen_runtime as runtime
 import touchscreen_transaction as transaction
-from install_journal import Journal
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -29,7 +28,7 @@ ROOT=Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize('patch_moonraker',[False,True])
 @pytest.mark.parametrize('existing',[False,True])
 @pytest.mark.parametrize('conflict',[False,True])
-def test_later_component_failure_restores_or_preserves_conflict(tmp_path,monkeypatch,existing,conflict,patch_moonraker):
+def test_later_component_failure_restores_or_preserves_conflict(tmp_path,monkeypatch,capsys,existing,conflict,patch_moonraker):
     printer=tmp_path/'printer'
     directory=printer/'home/printer/printer_data/config'
     shutil.copytree(ROOT/'config/stock',directory)
@@ -58,7 +57,6 @@ def test_later_component_failure_restores_or_preserves_conflict(tmp_path,monkeyp
     service_events=tmp_path/'moonraker-events'
     sftp=SFTP(printer)
     ctx=SimpleNamespace(user='printer',files=[],config_only=False,no_restart=False,diff=False,
-        qualify_unreleased_screen=False,
         DeployError=deploy.DeployError,ssh=lambda:None,sftp=lambda:sftp,
         moonraker=lambda path: json.dumps({"result":{"status":{"configfile":{"settings":{}}}}}),
         printing_now=lambda:False,close=lambda:None,
@@ -72,11 +70,6 @@ def test_later_component_failure_restores_or_preserves_conflict(tmp_path,monkeyp
                 and 'wmp/backups/' not in str(p.relative_to(printer))}
     before=snapshot()
     monkeypatch.setattr(deploy,'Context',lambda args:ctx)
-    def journal_factory(ctx,components):
-        journal=Journal(tmp_path/'installer.json')
-        journal.create('modeled-printer','printer',[component.NAME for component in components])
-        return journal
-    monkeypatch.setattr(deploy,'create_install_journal',journal_factory)
     # Exercise rollback after every real file publisher. Production ordering
     # activates preload before the optional bridge; dependency order has its
     # own assertion in test_preload_install.py. This fault fixture deliberately
@@ -84,7 +77,6 @@ def test_later_component_failure_restores_or_preserves_conflict(tmp_path,monkeyp
     monkeypatch.setattr(deploy,'ORDER',['config','touchscreen','material','moonraker','preload'])
     monkeypatch.setattr(sys,'argv',['deploy.py','install','all'])
     monkeypatch.setattr(bundle,'bundle_relative',lambda root:bundle.CURRENT_BUNDLE)
-    monkeypatch.setattr(bundle,'verify_source_binding',lambda root:None)
     monkeypatch.setattr(moonraker,'_enabled',lambda ctx:patch_moonraker)
     monkeypatch.setattr(preflight,'require_paths',lambda *args,**kwargs:None)
     monkeypatch.setattr(config,'preflight',preflight.config_plan)
@@ -136,6 +128,9 @@ MoonrakerService=FakeService
         if result.returncode:raise RuntimeError(result.stderr)
         return result.stdout
     monkeypatch.setattr(preflight,'remote',remote)
+    # Printer cleanup has its own tests; never let it scan this host's /tmp or /opt.
+    import printer_cleanup
+    monkeypatch.setattr(printer_cleanup,'run',lambda ctx,component,action:[])
     def fail_preload(ctx):
         assert (directory/'wmp-screen-runtime.cfg').is_file()
         assert (directory/'wm_material.cfg').is_file()
@@ -144,7 +139,7 @@ MoonrakerService=FakeService
         assert (extras/'wmp_case_light.py').read_bytes()==(ROOT/'klipper_extras/wmp_case_light.py').read_bytes()
         assert api.selected=='camera'
         if patch_moonraker:
-            for name in moonraker.PATCHES:
+            for name in ('directory','http-error'):  # this fixture has no klippy_connection.py
                 receipt=home/('wmp/backups/moonraker-'+name+'-managed/receipt.json')
                 assert receipt.is_file()
             assert service_events.read_text().splitlines().count('stop')==2
@@ -160,10 +155,6 @@ MoonrakerService=FakeService
             order.append(name);return original(ctx,receipt)
         monkeypatch.setattr(component,'rollback',rollback)
     assert deploy.main()==1
-    saved=Journal(tmp_path/'installer.json').load('modeled-printer','printer')
-    assert saved.value['inflight']=='preload'
-    with pytest.raises(ValueError,match='outcome is unknown'):
-        saved.recovery_receipts()
     if patch_moonraker:
         assert service_events.read_text().splitlines().count('stop')==4
         assert not (home/'service-stopped').exists()
@@ -171,14 +162,16 @@ MoonrakerService=FakeService
                                  ('application.py','moonraker_http_error_compat.py')]:
             assert (components/relative).read_bytes()==(ROOT/'tests/fixtures'/fixture).read_bytes()
     if conflict:
-        assert order==['material','touchscreen']
+        # The rollback completes; the operator's edit is kept and named.
+        assert order==['material','touchscreen','config','material']
+        screen=str((prefix/'wmp_screen.py').relative_to(printer))
+        after=snapshot()
+        assert after.pop(screen)!=before.pop(screen,None)
         assert (prefix/'wmp_screen.py').read_bytes()==b'operator edit after installation'
-        assert (directory/'wmp-screen-runtime.cfg').is_file()
-        assert (extras/'wmp_identification.py').read_bytes()==(ROOT/'klipper_extras/wmp_identification.py').read_bytes()
-        assert (extras/'wmp_case_light.py').read_bytes()==(ROOT/'klipper_extras/wmp_case_light.py').read_bytes()
-        assert [component.NAME for component,_ in ctx.rollback_backend.pending]==['config','touchscreen']
-        for name in ('wmp_filaments.json','wmp_filament_loaded.json','wmp_hotend_materials.json'):
-            assert (directory/name).read_text()=='{"preserve":"operator state"}'
+        assert after==before
+        assert not ctx.rollback_backend.pending
+        out=capsys.readouterr().out
+        assert 'Kept '+str(prefix/'wmp_screen.py')+': it was changed after installation' in out
         return
     # Config owns a second helper receipt, restored after its include files.
     assert order==['material','touchscreen','config','material']
@@ -186,4 +179,3 @@ MoonrakerService=FakeService
     assert (api.cameras,api.selected)==camera_before and services.states==services_before
     assert journals and all(json.loads(path.read_text())['state']=='restored' for path in journals.values())
     assert not ctx.rollback_backend.pending
-    assert saved.value['restored']==['moonraker','material','touchscreen','config']

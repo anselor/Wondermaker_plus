@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import pytest
 from test_deploy import deploy
 from components import moonraker
-from install_journal import Journal
 
 SOURCE = (Path(__file__).parent / 'fixtures/moonraker_directory_compat.py').read_bytes()
 HTTP_SOURCE = (Path(__file__).parent / 'fixtures/moonraker_http_error_compat.py').read_bytes()
@@ -32,10 +31,8 @@ def printer(tmp_path, monkeypatch):
     python.symlink_to(sys.executable)
     state = home / 'wmp/backups/moonraker-directory-managed'
     events = tmp_path / 'events'
-    journal = Journal(tmp_path / 'host-journal.json')
-    journal.create('test', 'test', ['moonraker']); journal.begin('moonraker')
     ctx = SimpleNamespace(user='test', moonraker_selected=True, moonraker_implicit=False,
-                          rollback_backend=SimpleNamespace(journal=journal, blocked=False),
+                          rollback_backend=SimpleNamespace(blocked=False),
                           DeployError=RuntimeError)
     fake = '''
 class FakeService:
@@ -66,7 +63,7 @@ MoonrakerService=FakeService
     monkeypatch.setattr(moonraker.checks, 'remote', remote)
     monkeypatch.setattr(moonraker.checks, 'require_paths', lambda *args, **kwargs: None)
     return SimpleNamespace(home=home, target=target, state=state, events=events,
-                           ctx=ctx, journal=journal, remote=remote, app=app, http_state=http_state)
+                           ctx=ctx, remote=remote, app=app, http_state=http_state)
 
 
 def test_clean_install_receipt_and_restore(printer):
@@ -77,7 +74,6 @@ def test_clean_install_receipt_and_restore(printer):
     assert [e['before'] for e in receipt['patches']] == ['original', 'original']
     assert p.target.read_bytes() != SOURCE
     assert p.app.read_bytes() != HTTP_SOURCE
-    assert p.journal.recovery_receipts() == [('moonraker', receipt)]
     moonraker.rollback(p.ctx, receipt)
     assert p.target.read_bytes() == SOURCE
     assert p.app.read_bytes() == HTTP_SOURCE
@@ -87,8 +83,6 @@ def test_clean_install_receipt_and_restore(printer):
 def test_preexisting_patch_is_preserved_by_later_install_rollback(printer):
     p = printer
     moonraker.install(p.ctx)
-    p.journal.complete_component('moonraker', {'done': True})
-    p.ctx.rollback_backend.journal = None
     prior = p.target.read_bytes()
     stops = p.events.read_text().splitlines().count('stop')
     receipt = moonraker.install(p.ctx)
@@ -105,7 +99,6 @@ def test_lost_publication_reply_recovers_from_prepared_host_receipt(printer, mon
         result = p.remote(ctx, code, **kwargs)
         if 'lifecycle.execute(target,state,MoonrakerService())' in code and not lost[0]:
             lost[0] = True
-            assert [e['before'] for e in p.journal.recovery_receipts()[0][1]['patches']] == ['original', 'original']
             raise OSError('SSH reply lost after successful publication')
         return result
     monkeypatch.setattr(moonraker.checks, 'remote', remote)
@@ -136,7 +129,7 @@ def test_implicit_legacy_screen_does_not_require_patch(printer, monkeypatch):
     assert not p.events.exists()
 
 
-def test_loss_before_backup_preparation_still_has_recoverable_host_receipt(printer, monkeypatch):
+def test_loss_before_backup_preparation_leaves_nothing_to_recover(printer, monkeypatch):
     p = printer
     def interrupted(ctx, code, **kwargs):
         if 'tx.prepare(target,state)' in code:
@@ -146,11 +139,10 @@ def test_loss_before_backup_preparation_still_has_recoverable_host_receipt(print
     with pytest.raises(KeyboardInterrupt):
         moonraker.install(p.ctx)
     assert not p.state.exists()
-    receipt = p.journal.recovery_receipts()[0][1]
     monkeypatch.setattr(moonraker.checks, 'remote', p.remote)
-    moonraker.rollback(p.ctx, receipt)
+    moonraker.recover(p.ctx)
     assert p.target.read_bytes() == SOURCE
-    assert 'stop' not in p.events.read_text().splitlines()
+    assert not p.events.exists() or 'stop' not in p.events.read_text().splitlines()
 
 
 def test_uninstall_all_does_not_touch_unmanaged_legacy_source(printer):
@@ -185,9 +177,6 @@ def test_second_patch_failure_restores_both_prior_states(printer, monkeypatch, l
         is_http_install = 'application.py' in code and moonraker.INSTALL in code
         if is_http_install and not failed[0]:
             failed[0] = True
-            # The host journal must already cover both files.
-            receipt = p.journal.recovery_receipts()[0][1]
-            assert {e['patch'] for e in receipt['patches']} == {'directory', 'http-error'}
             if lost_after_publish:
                 p.remote(ctx, code, **kwargs)
             raise OSError('HTTP patch install reply unavailable')
@@ -208,19 +197,9 @@ def test_mixed_prior_states_rollback_preserves_existing_patch(printer, preexisti
     receipt = moonraker.install(p.ctx)
     assert {e['patch']: e['before'] for e in receipt['patches']} == {
         patch: 'installed' if patch == preexisting else 'original'
-        for patch in moonraker.PATCHES}
+        for patch in ('directory', 'http-error')}
     moonraker.rollback(p.ctx, receipt)
     assert (p.target.read_bytes(), p.app.read_bytes()) == prior
-
-
-def test_old_directory_receipt_does_not_remove_http_patch(printer):
-    p = printer
-    moonraker.install(p.ctx)
-    http = p.app.read_bytes()
-    moonraker.rollback(p.ctx, {'kind': 'moonraker-directory',
-                              'state': moonraker._paths(p.ctx)[2], 'before': 'original'})
-    assert p.target.read_bytes() == SOURCE
-    assert p.app.read_bytes() == http
 
 
 def test_invalid_second_receipt_refused_before_first_mutation(printer):
@@ -266,9 +245,8 @@ MoonrakerService.stop = stop_then_die
         moonraker.install(p.ctx)
     assert (p.home/'service-stopped').exists()
     assert not p.http_state.exists()
-    receipt = p.journal.recovery_receipts()[0][1]
     monkeypatch.setattr(moonraker.checks, 'remote', p.remote)
-    moonraker.rollback(p.ctx, receipt)
+    moonraker.recover(p.ctx)
     assert not (p.home/'service-stopped').exists()
     assert p.target.read_bytes() == SOURCE
     assert p.app.read_bytes() == HTTP_SOURCE
@@ -277,7 +255,6 @@ MoonrakerService.stop = stop_then_die
 def test_vendor_rebaseline_through_normal_preflight_install_and_rollback(printer):
     p=printer
     moonraker.install(p.ctx)
-    p.ctx.rollback_backend.journal=None
     old_service=(p.state/'service.json').read_bytes()
     updated=SOURCE+b'\n# independently updated vendor code outside reviewed methods\n'
     p.target.write_bytes(updated)
@@ -301,9 +278,8 @@ def test_loss_before_new_baseline_preparation_preserves_vendor_update_on_recover
         return p.remote(ctx,code,**kwargs)
     monkeypatch.setattr(moonraker.checks,'remote',interrupted)
     with pytest.raises(KeyboardInterrupt):moonraker.install(p.ctx)
-    receipt=p.journal.recovery_receipts()[0][1]
     monkeypatch.setattr(moonraker.checks,'remote',p.remote)
-    moonraker.rollback(p.ctx,receipt)
+    moonraker.recover(p.ctx)
     assert p.target.read_bytes()==updated
 
 
@@ -315,7 +291,7 @@ def test_rebaseline_does_not_retire_pending_service_operation(printer):
     (p.state/'service.json').write_text(json.dumps(operation))
     updated=SOURCE+b'\n# new vendor baseline\n'
     p.target.write_bytes(updated)
-    with pytest.raises(RuntimeError,match='Interrupted Moonraker operation'):
+    with pytest.raises(RuntimeError,match='interrupted Moonraker operation was not recovered'):
         moonraker.preflight(p.ctx)
     assert p.target.read_bytes()==updated and not list(p.state.glob('retired-*'))
 
@@ -330,8 +306,6 @@ def test_optional_unsupported_source_skips_entire_component_before_publication(p
     if preflight_first:moonraker.preflight(p.ctx)
     receipt=moonraker.install(p.ctx)
     assert receipt=={'kind':'moonraker-directory','skipped':True}
-    p.journal.complete_component('moonraker',receipt)
-    assert p.journal.recovery_receipts()==[('moonraker',receipt)]
     moonraker.rollback(p.ctx,receipt)
     assert (p.target.read_bytes(),p.app.read_bytes())==before
     assert not p.state.exists() and not p.http_state.exists()
@@ -356,7 +330,7 @@ def test_pending_service_without_source_receipt_is_not_optional_skip(printer):
     (p.state/'service.json').write_text(json.dumps(dict(version=1,before='original',
         desired='installed',baseline={},phase='stopped')))
     p.target.write_bytes(b'# unrecognized source')
-    with pytest.raises(RuntimeError,match='recover all --journal'):
+    with pytest.raises(RuntimeError,match='interrupted Moonraker operation was not recovered'):
         moonraker.preflight(p.ctx)
     assert p.target.read_bytes()==b'# unrecognized source'
     assert not p.events.exists()
@@ -386,3 +360,109 @@ def test_legacy_recipe_upgrade_through_normal_component_preserves_rollback(print
     assert p.target.read_bytes() == old and p.app.read_bytes() == HTTP_SOURCE
     moonraker.uninstall(p.ctx)
     assert p.target.read_bytes() == SOURCE
+
+
+def test_subscription_patch_has_independent_rollback(printer):
+    p = printer
+    target = p.app.with_name('klippy_connection.py')
+    original = (Path(__file__).parent / 'fixtures/moonraker_klippy_connection_compat.py').read_bytes()
+    target.write_bytes(original)
+    receipt = moonraker.install(p.ctx)
+    assert [entry['patch'] for entry in receipt['patches']] == list(moonraker.PATCHES)
+    assert target.read_bytes() != original
+    moonraker.rollback(p.ctx, receipt)
+    assert target.read_bytes() == original
+
+
+# Orphaned patches: the printer holds exactly our patch of stock 1.1.13 but
+# no receipt (DC-7..DC-9). Install adopts them; uninstall restores stock.
+
+STOCK = Path(__file__).resolve().parents[1] / 'tools/moonraker_stock/1.1.13'
+
+
+def orphaned(printer):
+    import moonraker_directory_transaction as tx
+    conn = printer.target.parent.parent / 'klippy_connection.py'
+    files = {}
+    for path, name in ((printer.target, 'file_manager.py'), (printer.app, 'application.py'),
+                       (conn, 'klippy_connection.py')):
+        stock = (STOCK / name).read_bytes()
+        path.write_bytes(tx.reviewed_candidate(path, stock.decode()).encode())
+        files[path] = stock
+    return files
+
+
+def test_bundled_stock_matches_recorded_hashes():
+    import hashlib
+    for patch, name in moonraker.STOCK_FILES.items():
+        assert hashlib.sha256((STOCK / name).read_bytes()).hexdigest() == moonraker.STOCK_SHA256[patch]
+
+
+def test_install_adopts_an_orphaned_patch_without_restarting(printer):
+    files = orphaned(printer)
+    patched = {path: path.read_bytes() for path in files}
+    moonraker.preflight(printer.ctx)
+    receipt = moonraker.install(printer.ctx)
+    assert {e['patch']: e['before'] for e in receipt['patches']} == {
+        'directory': 'installed', 'http-error': 'installed', 'subscriptions': 'installed'}
+    assert all(path.read_bytes() == data for path, data in patched.items())
+    assert (printer.state / 'receipt.json').exists() and (printer.http_state / 'receipt.json').exists()
+    assert 'stop' not in (printer.events.read_text() if printer.events.exists() else '')
+
+
+def test_uninstall_restores_bundled_stock_for_an_orphaned_patch(printer):
+    files = orphaned(printer)
+    moonraker.preflight_uninstall(printer.ctx)
+    moonraker.uninstall(printer.ctx)
+    assert all(path.read_bytes() == stock for path, stock in files.items())
+
+
+def test_uninstall_of_stock_files_without_receipt_changes_nothing(printer):
+    files = orphaned(printer)
+    for path, stock in files.items():
+        path.write_bytes(stock)
+    moonraker.preflight_uninstall(printer.ctx)
+    moonraker.uninstall(printer.ctx)
+    assert all(path.read_bytes() == stock for path, stock in files.items())
+    assert not printer.events.exists() or 'stop' not in printer.events.read_text()
+
+
+def test_edited_orphaned_patch_is_refused_by_name(printer):
+    files = orphaned(printer)
+    printer.app.write_bytes(printer.app.read_bytes() + b'\n# operator edit\n')
+    before = {path: path.read_bytes() for path in files}
+    with pytest.raises(RuntimeError, match='application.py'):
+        moonraker.preflight_uninstall(printer.ctx)
+    with pytest.raises(RuntimeError, match='application.py'):
+        moonraker.uninstall(printer.ctx)
+    assert all(path.read_bytes() == data for path, data in before.items())
+
+
+def test_fresh_install_rollback_removes_the_receipts_it_created(printer):
+    assert not (printer.home / 'wmp').exists()
+    moonraker.preflight(printer.ctx)
+    receipt = moonraker.install(printer.ctx)
+    assert all(entry.get('created') for entry in receipt['patches'])
+    backups = printer.home / 'wmp' / 'backups'
+    # Root-run steps create only their own subdirectories; the parents belong
+    # to the printer user (the home directory's owner).
+    for directory in (printer.home / 'wmp', backups):
+        assert directory.stat().st_uid == printer.home.stat().st_uid
+    moonraker.rollback(printer.ctx, receipt)
+    assert printer.target.read_bytes() == SOURCE and printer.app.read_bytes() == HTTP_SOURCE
+    assert not printer.state.exists() and not printer.http_state.exists()
+
+
+def test_receipt_whose_target_holds_stock_bytes_is_installed_again(printer):
+    moonraker.preflight(printer.ctx)
+    moonraker.install(printer.ctx)
+    # A rollback that restored the sources but kept the receipts (DC-10a).
+    printer.target.write_bytes(SOURCE)
+    printer.app.write_bytes(HTTP_SOURCE)
+    moonraker.preflight(printer.ctx)
+    receipt = moonraker.install(printer.ctx)
+    assert printer.target.read_bytes() != SOURCE and printer.app.read_bytes() != HTTP_SOURCE
+    assert not any(entry.get('created') for entry in receipt['patches'])
+    moonraker.rollback(printer.ctx, receipt)
+    assert printer.target.read_bytes() == SOURCE
+    assert printer.state.exists()  # an earlier run's receipt is not this run's to remove

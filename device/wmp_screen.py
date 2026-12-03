@@ -374,6 +374,9 @@ class Handler(BaseHTTPRequestHandler):
     touch = None
     snapshotter = None
     armed = ARMED
+    state_changed = threading.Condition()
+    next_backlight_sample = 0.
+    sampled_backlight = -1
 
     def log_message(self, fmt, *args):
         pass  # nginx already logs these
@@ -404,6 +407,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream()
         if path == "/snapshot.jpg":
             return self._snapshot()
+        if path == "/api/state/events":
+            return self._state_events()
         if path == "/api/state":
             return self._json(self._state())
         if path.startswith("/api/"):
@@ -425,11 +430,46 @@ class Handler(BaseHTTPRequestHandler):
                 self.screen.nudge()
                 return self._json(res)
             if path == "/api/arm":
-                Handler.armed = bool(self._read_json().get("armed", True))
+                armed = bool(self._read_json().get("armed", True))
+                with Handler.state_changed:
+                    Handler.armed = armed
+                    Handler.state_changed.notify_all()
                 return self._json(self._state())
         except Exception as exc:
             return self._json({"error": str(exc)}, 500)
         return self._json({"error": "not found"}, 404)
+
+    def _state_events(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        previous = None
+        keepalive = time.monotonic() + 15.
+        try:
+            while True:
+                with Handler.state_changed:
+                    now = time.monotonic()
+                    if now >= Handler.next_backlight_sample:
+                        Handler.sampled_backlight = Touch.backlight()
+                        Handler.next_backlight_sample = now + 5.
+                    current = (Handler.armed, Handler.sampled_backlight)
+                    if previous == current and now < keepalive:
+                        Handler.state_changed.wait(min(Handler.next_backlight_sample, keepalive) - now)
+                        continue
+                if current != previous:
+                    state = {"armed": current[0], "backlight": current[1]}
+                    packet = ("data: " + json.dumps(state) + "\n\n").encode()
+                    previous = current
+                else:
+                    packet = b": keepalive\n\n"
+                self.wfile.write(packet)
+                self.wfile.flush()
+                keepalive = time.monotonic() + 15.
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _state(self):
         return {

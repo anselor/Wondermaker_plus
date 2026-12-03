@@ -1,28 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native unified transport, derived from the frozen V14 bounded loopback transport.
 #pragma once
-#include "../../openace-compat/screen1113/source/client/worker_bridge.hpp"
-#include "http_failure.hpp"
+#include "../../openace-compat/screen1113/source/client/loopback_transport.hpp"
+#include "status_query.hpp"
+#include "material_poll.hpp"
 #include <set>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <unistd.h>
-#include <cerrno>
-#include <cctype>
-#include <time.h>
 namespace wmp_openace {
-// Worker-only HTTP/1.0 client to the existing local Moonraker endpoint. Each
-// complete request has one absolute deadline, including drip-fed responses.
-class UnifiedLoopbackHttp : public HttpPort {
+// Unified path policy over the shared loopback transport. GET requests use
+// timeout_ms; POST requests have a 15 s deadline.
+class UnifiedLoopbackHttp : public HttpPort, protected LoopbackTransport {
 public:
 // Stock Klipper schedules object replies on a 250 ms timer. Field diagnostics
  // show valid replies approaching one second and repeated one-second timeouts.
  // Allow scheduling margin while retaining a bounded
  // request and the runtime's independent two-second freshness gate.
- explicit UnifiedLoopbackHttp(std::uint16_t port=7125,unsigned timeout_ms=1500):port_(port),timeout_(timeout_ms){
+ explicit UnifiedLoopbackHttp(std::uint16_t port=7125,unsigned timeout_ms=1500):LoopbackTransport(port,timeout_ms,15000){
   if(!port||!timeout_ms||timeout_ms>2000)throw std::runtime_error("invalid local HTTP bound");
  }
  std::string get(const std::string&path)override {
@@ -35,8 +27,32 @@ public:
   const bool clear_cancelled=path=="/printer/wmp/print/clear_cancelled";
   const bool bed_clearance_stop=path=="/printer/wmp/bed_clearance/stop";
   const bool probe_stop=path=="/printer/wmp/probe_editor/stop"||path=="/printer/wmp/calibration/cancel"||path=="/printer/wmp/identification/cancel";
-  if(path!="/printer/gcode/script"&&path!="/printer/wmp/filament/cancel"&&path!="/printer/wmp/toolhead/cancel"&&!recovery_review&&!recovery_stop&&!print_cancel&&!clear_cancelled&&!probe_stop&&!bed_clearance_stop)throw std::runtime_error("unsupported UI command");
-  if(body.size()>((path=="/printer/gcode/script"||print_cancel)?32768u:recovery_review?16384u:2048u))throw std::runtime_error("UI command too large");
+  const bool manual_control=path=="/printer/wmp/extruder/refresh"||path=="/printer/wmp/extruder/cancel"||path=="/printer/wmp/toolhead/cancel";
+  if(path=="/printer/openace/abort"){
+   if(body.size()>512)throw std::runtime_error("ACE interruption request too large");
+   const auto params=json::parse(body);
+   const auto id=params.value("id","");
+   const auto reason=params.value("reason","");
+   const auto intent=params.value("intent","");
+   const bool pause=params.size()==3&&intent=="pause"&&reason=="Paused during filament change";
+   const bool stop=reason=="Stopped from the printer screen"&&
+    ((params.size()==3&&intent=="stop")||(params.size()==2&&!params.contains("intent")));
+   if((!pause&&!stop)||id.empty()||id.size()>96||
+      id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)
+    throw std::runtime_error("invalid ACE interruption request");
+   return request("POST",path,body);
+  }
+  if(path=="/printer/wmp/bed_clearance/stop"){
+   if(body.size()>256)throw std::runtime_error("Bed clearance stop request too large");
+   // Klipper ignores the body; it must still be a JSON object.
+   if(!json::parse(body).is_object())throw std::runtime_error("Invalid bed clearance stop request");
+   return request("POST",path,body);
+  }
+  const bool dryer_control=path=="/printer/wmp/dryer/start"||path=="/printer/wmp/dryer/stop";
+  const std::set<std::string>filament_routes={"/printer/wmp/filament_service/review","/printer/wmp/filament_service/submit","/printer/wmp/filament_service/refresh","/printer/wmp/filament_service/cancel","/printer/wmp/filament_service/continue"};
+  const bool filament_service=filament_routes.count(path)!=0;
+  if(path!="/printer/gcode/script"&&path!="/printer/wmp/filament/cancel"&&!recovery_review&&!recovery_stop&&!print_cancel&&!clear_cancelled&&!probe_stop&&!bed_clearance_stop&&!filament_service&&!manual_control&&!dryer_control)throw std::runtime_error("unsupported UI command");
+  if(body.size()>(path=="/printer/gcode/script"?66048u:(print_cancel||filament_service)?32768u:recovery_review?16384u:2048u))throw std::runtime_error("UI command too large");
   if(path=="/printer/gcode/script"){
    // Vendor Moonraker copies multiline Klipper errors into the HTTP reason
    // phrase on the REST route. Tornado rejects that header and drops the reply.
@@ -44,12 +60,7 @@ public:
    auto params=json::parse(body);
    if(!params.is_object()||params.size()!=1||!params.contains("script")||!params["script"].is_string())throw std::runtime_error("invalid UI command body");
    if(body.size()>2048){
-    const auto script=params.at("script").get<std::string>();std::string prefix;
-    for(const auto*candidate:{"WMP_RECOVERY_CONTINUE REQUEST=","WMP_RETIRE_RECOVERY REQUEST="})
-     if(script.compare(0,std::string(candidate).size(),candidate)==0)prefix=candidate;
-    if(prefix.empty())throw std::runtime_error("UI command too large");
-    const auto hex=script.substr(prefix.size());
-    if(hex.empty()||hex.size()>16384||hex.size()%2||hex.find_first_not_of("0123456789abcdef")!=std::string::npos)throw std::runtime_error("Invalid recovery command encoding");
+    if(!bounded_large_script(params.at("script").get<std::string>()))throw std::runtime_error("Invalid large UI command encoding");
    }
    auto wire=json{{"jsonrpc","2.0"},{"method","printer.gcode.script"},{"params",params},{"id",1}};
    auto result=request("POST","/server/jsonrpc",wire.dump());
@@ -65,90 +76,67 @@ public:
   }
   return request("POST",path,body);
  }
+static bool bounded_large_script(const std::string&script){
+ std::size_t at=0,limit=0;
+ for(const auto*prefix:{"WMP_RECOVERY_CONTINUE REQUEST=","WMP_RETIRE_RECOVERY REQUEST=","WMP_START_PRINT REQUEST="}){
+  const std::string value=prefix;
+  if(script.compare(0,value.size(),value)==0){at=value.size();limit=value=="WMP_START_PRINT REQUEST="?8192u:16384u;break;}
+ }
+ const std::string recovery="WMP_RECOVERY_CONTINUE ID=";
+ if(script.compare(0,recovery.size(),recovery)==0){
+  const auto separator=script.find(" FILE_HEX=",recovery.size());
+  if(separator==std::string::npos)return false;
+  const auto id=script.substr(recovery.size(),separator-recovery.size());
+  if(id.empty()||id.size()>64||id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)return false;
+  at=separator+std::string(" FILE_HEX=").size();limit=8192;
+ }
+ const std::string value="WMP_TOOL_MAP_APPLY SESSION=";
+ if(script.compare(0,value.size(),value)==0){
+  at=value.size();
+  for(const auto*separator:{" ID="," REQUEST="}){
+   const auto end=script.find(separator,at);if(end==std::string::npos)return false;
+   const auto token=script.substr(at,end-at);
+   if(token.empty()||token.size()>96||token.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=std::string::npos)return false;
+   at=end+std::string(separator).size();
+  }
+  limit=65536;
+ }
+ if(!limit)return false;
+ const auto hex=script.substr(at);
+ return !hex.empty()&&hex.size()<=limit&&hex.size()%2==0&&hex.find_first_not_of("0123456789abcdef")==std::string::npos;
+}
 static bool allowed_query(const std::string&path){
+  if(path=="/printer/objects/query?openace_editor")return true;
+  for(const auto*section:{"core","filament"}){
+   const auto core=std::string("/printer/wmp/screen/metadata?section=")+section+"&session_id=";
+   if(path.compare(0,core.size(),core)!=0)continue;
+   const auto separator=path.find("&revision:int=",core.size());
+   if(separator==std::string::npos)return false;
+   const auto session=path.substr(core.size(),separator-core.size());
+   const auto revision=path.substr(separator+std::string("&revision:int=").size());
+   return session.size()==32&&session.find_first_not_of("0123456789abcdef")==std::string::npos
+    &&!revision.empty()&&revision.size()<=19&&revision.find_first_not_of("0123456789")==std::string::npos;
+  }
   const std::string metadata="/server/files/metadata?filename=";
   if(path.compare(0,metadata.size(),metadata)==0){auto tail=path.substr(metadata.size());if(tail.empty()||tail.size()>3072)return false;for(unsigned char c:tail)if(!((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='%'||c=='-'||c=='_'||c=='.'||c=='~'))return false;return true;}
 
-  if(path==ScreenWorker::query()||path==ScreenWorker::management_query()||path=="/printer/objects/list"||path=="/server/files/roots"||path=="/printer/wmp/filament/details")return true;
+  if(path=="/printer/objects/query?webhooks=state&wmp_recovery=bed_clearance_protocol,platform_stall_recovery_pending,calibration_session")return true;
+  if(path=="/server/gcode_store?count=20")return true; // the reply of a command just sent (bed mesh discard)
+  if(path==ScreenWorker::query()||path==ScreenWorker::management_query()||path=="/printer/objects/list"||path=="/server/files/roots"||path=="/printer/wmp/filament/details"||path=="/printer/wmp/filament/screen_details")return true;
   const std::string prefix="/printer/objects/query?";
   if(path.compare(0,prefix.size(),prefix)!=0)return false;
-  const std::set<std::string>allowed={"webhooks","wmp_case_light=enabled,policy_version","gcode_button%20Door_button1=state","gcode_button%20Door_button2=state","wmp_recovery","save_variables=variables","wm_material","print_stats","virtual_sdcard=is_active","pause_resume=is_paused","configfile=settings","toolhead=extruder","extruder","extruder1","extruder2","extruder3","gcode_macro%20WMP_EXTRUDER_STEP","openace=session_id,management,heads,units,default_tool_map,inventory,loaded,devices,blocked_tools,operation,config_revision,job,material_change_prompt,manual_flow,unit_discovery,unit_settings"};
+  const std::set<std::string>allowed={"webhooks","wmp_case_light=enabled,policy_version","gcode_button%20Door_button1=state","gcode_button%20Door_button2=state","wmp_recovery","openace_live","openace_material_state","save_variables=variables","wm_material","print_stats","virtual_sdcard=is_active","pause_resume=is_paused","configfile=settings","configfile=save_config_pending,save_config_pending_items","toolhead=extruder","extruder","extruder1","extruder2","extruder3","gcode_macro%20WMP_EXTRUDER_STEP",wmp_ui::native::openace_status_query()};
+  if(path==prefix+wmp_ui::native::openace_inventory_query()||path==prefix+wmp_ui::native::openace_inventory_query(true))return true;
+  auto permitted=allowed;permitted.insert(wmp_ui::native::openace_screen_configuration_query());permitted.insert("webhooks=state");permitted.insert("print_stats=state,filename");
+  for(const auto*heater:{"extruder","extruder1","extruder2","extruder3"})permitted.insert(std::string(heater)+"=temperature,target,can_extrude");
+  for(const auto&key:{wmp_ui::native::MaterialPoll::initial_query(),wmp_ui::native::MaterialPoll::live_query(),wmp_ui::native::MaterialPoll::compact_query()}){
+   permitted.insert(key);permitted.insert(wmp_ui::native::MaterialPoll::with_openace(key));
+  }
+  permitted.insert("wm_material="+wmp_ui::native::MaterialPoll::receipt_fields());
+  permitted.insert(std::string("wm_material=")+wmp_ui::native::MaterialPoll::configuration_fields());
   std::set<std::string>seen;std::size_t at=prefix.size();
-  while(at<path.size()){auto end=path.find('&',at);auto key=path.substr(at,end==std::string::npos?end:end-at);if(!allowed.count(key)||!seen.insert(key).second)return false;if(end==std::string::npos)return true;at=end+1;}
+  while(at<path.size()){auto end=path.find('&',at);auto key=path.substr(at,end==std::string::npos?end:end-at);if(!permitted.count(key)||!seen.insert(key).second)return false;if(end==std::string::npos)return true;at=end+1;}
   return false;
- }
-private:
- struct Socket{int fd;explicit Socket(int f):fd(f){}~Socket(){if(fd>=0)::close(fd);}};
- std::uint16_t port_;unsigned timeout_;
- static std::int64_t now(){timespec t{};if(clock_gettime(CLOCK_MONOTONIC,&t))throw std::runtime_error("clock unavailable");return std::int64_t(t.tv_sec)*1000+t.tv_nsec/1000000;}
- static void wait(int fd,short events,std::int64_t until){
-  while(true){auto left=until-now();if(left<=0)throw HttpFailure(HttpFailureKind::Deadline,"local HTTP deadline exceeded");
-   pollfd p{fd,events,0};int n=::poll(&p,1,int(left));if(n<0&&errno==EINTR)continue;
-   if(n==0)throw HttpFailure(HttpFailureKind::Deadline,"local HTTP deadline exceeded");
-   if(n<0||p.revents&POLLNVAL)throw HttpFailure(HttpFailureKind::Io,"local HTTP unavailable");
-   if(p.revents&(events|POLLHUP|POLLERR))return;
-  }
- }
- static long headers(const std::string&head,bool allow_error,bool&failure){
-  auto end=head.find("\r\n");std::string status=head.substr(0,end);
-  if(status.size()<12||(status.compare(0,9,"HTTP/1.0 ")&&status.compare(0,9,"HTTP/1.1 "))
-      ||(status.size()>12&&status[12]!=' '))throw HttpFailure(HttpFailureKind::Response,"Moonraker HTTP failure");
-  failure=status.compare(9,3,"200")!=0;
-  if(failure&&(!allow_error||status[9]<'4'||status[9]>'5'||status[10]<'0'||status[10]>'9'||status[11]<'0'||status[11]>'9'))throw HttpFailure(HttpFailureKind::Response,"Moonraker HTTP failure");
-  long length=-1;std::size_t start=end+2;
-  while(start<head.size()){
-   auto next=head.find("\r\n",start);if(next==std::string::npos)next=head.size();
-   std::string line=head.substr(start,next-start);auto colon=line.find(':');
-   if(colon==std::string::npos)throw HttpFailure(HttpFailureKind::Response,"malformed HTTP header");
-   std::string key=line.substr(0,colon),value=line.substr(colon+1);
-   for(char&c:key)c=char(std::tolower(static_cast<unsigned char>(c)));
-   while(!value.empty()&&(value.front()==' '||value.front()=='\t'))value.erase(0,1);
-   while(!value.empty()&&(value.back()==' '||value.back()=='\t'))value.pop_back();
-   if(key=="transfer-encoding")throw HttpFailure(HttpFailureKind::Response,"unsupported HTTP transfer encoding");
-   if(key=="content-length"){
-    if(length>=0||value.empty()||value.size()>6)throw HttpFailure(HttpFailureKind::Response,"ambiguous HTTP size");
-    length=0;for(char c:value){if(c<'0'||c>'9')throw HttpFailure(HttpFailureKind::Response,"invalid HTTP size");length=length*10+c-'0';}
-    if(length>262144)throw HttpFailure(HttpFailureKind::Response,"HTTP reply too large");
-   }start=next+2;
-  }return length;
- }
-protected:
- std::string request(const std::string&method,const std::string&path,const std::string&body){
-  const auto until=now()+(method=="POST"?15000:timeout_);Socket socket(::socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0));
-  if(socket.fd<0)throw HttpFailure(HttpFailureKind::Connection,"local HTTP socket unavailable");
-  sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(port_);address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-  if(::connect(socket.fd,reinterpret_cast<sockaddr*>(&address),sizeof(address))){
-   if(errno!=EINPROGRESS)throw HttpFailure(HttpFailureKind::Connection,"local Moonraker unavailable");
-   wait(socket.fd,POLLOUT,until);int problem=0;socklen_t size=sizeof(problem);
-   if(getsockopt(socket.fd,SOL_SOCKET,SO_ERROR,&problem,&size)||problem)throw HttpFailure(HttpFailureKind::Connection,"local Moonraker unavailable");
-  }
-  std::string bytes=method+" "+path+" HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
-  if(method=="POST")bytes+="Content-Type: application/json\r\nContent-Length: "+std::to_string(body.size())+"\r\n";
-  bytes+="\r\n"+body;
-  for(std::size_t sent=0;sent<bytes.size();){wait(socket.fd,POLLOUT,until);
-   auto n=::send(socket.fd,bytes.data()+sent,bytes.size()-sent,MSG_NOSIGNAL);
-   if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))continue;
-   if(n<=0)throw HttpFailure(HttpFailureKind::Io,"local HTTP send failed");
-   sent+=std::size_t(n);
-  }
-  std::string reply;std::size_t separator=std::string::npos;long length=-1;bool failure=false;
-  while(true){
-   if(separator!=std::string::npos&&length>=0&&reply.size()>=separator+4+std::size_t(length))break;
-   wait(socket.fd,POLLIN,until);char buffer[8192];auto n=::recv(socket.fd,buffer,sizeof(buffer),0);
-   if(n<0&&(errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR))continue;
-   if(n<0)throw HttpFailure(HttpFailureKind::Io,"local HTTP read failed");
-   if(n==0)break;
-   reply.append(buffer,std::size_t(n));if(reply.size()>262144+8192)throw HttpFailure(HttpFailureKind::Response,"HTTP reply too large");
-   if(separator==std::string::npos){separator=reply.find("\r\n\r\n");
-    if(separator==std::string::npos){if(reply.size()>8192)throw HttpFailure(HttpFailureKind::Response,"HTTP headers too large");}
-    else{if(separator>8192)throw HttpFailure(HttpFailureKind::Response,"HTTP headers too large");length=headers(reply.substr(0,separator),method=="POST",failure);}
-   }
-  }
-  if(separator==std::string::npos)throw HttpFailure(HttpFailureKind::Response,"incomplete HTTP headers");
-  auto result=reply.substr(separator+4);
-  if(result.size()>262144||(length>=0&&std::size_t(length)!=result.size()))throw HttpFailure(HttpFailureKind::Response,"incomplete HTTP body");
-  if(failure){if(!ScreenModel::acceptable_payload(result))throw HttpFailure(HttpFailureKind::Response,"bounded error reply required");auto parsed=json::parse(result);if(!parsed.is_object()||!parsed.contains("error"))throw HttpFailure(HttpFailureKind::Response,"Moonraker HTTP failure");}
-  return result;
  }
 };
 }

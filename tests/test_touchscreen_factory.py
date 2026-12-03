@@ -51,14 +51,17 @@ def test_interrupted_inventory_commit_is_completed_from_applied_receipt(tmp_path
     assert json.loads((tmp_path/'factory-baseline').read_text())['generation']==first.path.name
 
 
-def test_unknown_edit_blocks_factory_restore(tmp_path):
+def test_unknown_edit_is_kept_and_factory_restore_completes(tmp_path, capsys):
     first, _, _, directory, _, _, _=fixture(tmp_path,False)
     first.receipt['factory_before']=None;first.save();first.install()
     runtime.commit_factory(tmp_path,first)
     (directory/'screen.py').write_bytes(b'operator edit')
-    with pytest.raises(ValueError,match='Concurrent touchscreen file edit'):
-        tx.Transaction(tmp_path/'factory-baseline',first.services,first.request).restore()
-    assert (directory/'nginx').read_bytes()==b'candidate nginx'
+    restored=tx.Transaction(tmp_path/'factory-baseline',first.services,first.request)
+    restored.restore()
+    assert (directory/'screen.py').read_bytes()==b'operator edit'
+    assert (directory/'nginx').read_bytes()!=b'candidate nginx'
+    assert 'Kept '+str(directory/'screen.py') in capsys.readouterr().out
+    restored.restore()  # repeating is quiet and keeps the edit
 
 
 def legacy_fixture(tmp_path):
@@ -83,49 +86,3 @@ def legacy_fixture(tmp_path):
     return directory,ports,root,site,original
 
 
-def test_legacy_script_install_migrates_before_explicit_restore(tmp_path):
-    directory,ports,root,site,original=legacy_fixture(tmp_path)
-    runtime.adopt_legacy_factory(directory,ports,root)
-    removal=tx.Transaction(directory/'factory-baseline',ports.services,ports.request)
-    removal.restore()
-    assert site.read_bytes()==original
-    assert not (root/'opt/wondermaker_plus/wmp_screen.py').exists()
-    assert [camera['name'] for camera in ports.request.cameras]==['camera']
-    assert not ports.services.states[tx.SCREEN]['enabled']
-
-
-def test_unknown_legacy_nginx_edit_is_not_overwritten(tmp_path):
-    directory,ports,root,site,_=legacy_fixture(tmp_path)
-    site.write_bytes(site.read_bytes()+b'unknown additional directive\n')
-    before=site.read_bytes()
-    with pytest.raises(ValueError,match='does not explain current'):
-        runtime.adopt_legacy_factory(directory,ports,root)
-    assert site.read_bytes()==before
-    assert not (directory/'factory-baseline').exists()
-
-
-@pytest.mark.parametrize('rewrite, accepted', [
-    (b'KLP_IMG_WM_ZRU_V1.0.26_20251127_Release\ninstalled 2026-11-20T23:02:47Z\n', True),
-    (b'different-image\ninstalled 2026-11-20T23:02:47Z\n', False),
-    (b'operator edit\n', False),
-])
-def test_legacy_timestamp_refresh_between_updates(tmp_path, rewrite, accepted):
-    directory, ports, root, _, _ = legacy_fixture(tmp_path)
-    marker = root / 'opt/wondermaker_plus/installed-against.txt'
-    original = b'KLP_IMG_WM_ZRU_V1.0.26_20251127_Release\ninstalled 2026-11-19T23:02:47Z\n'
-    first = tx.Transaction(directory / 'first.json', ports.services, ports.request)
-    first.prepare([(marker, original, 0o644)])
-    first.install()
-    marker.write_bytes(rewrite)
-    second = tx.Transaction(directory / 'second.json', ports.services, ports.request)
-    second.prepare([(marker, original, 0o644)])
-    second.install()
-    if not accepted:
-        with pytest.raises(ValueError, match='changed between updates'):
-            runtime.adopt_legacy_factory(directory, ports, root)
-        assert not (directory / 'factory-baseline').exists()
-        return
-    marker.write_bytes(rewrite)  # Another legacy refresh after the final receipt.
-    runtime.adopt_legacy_factory(directory, ports, root)
-    tx.Transaction(directory / 'factory-baseline', ports.services, ports.request).restore()
-    assert not marker.exists()

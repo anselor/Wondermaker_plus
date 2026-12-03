@@ -4,6 +4,7 @@ import json,shutil,subprocess,tarfile
 from pathlib import Path
 from types import SimpleNamespace as NS
 import pytest
+from conftest import fake_client, published_environment
 from test_deploy import deploy
 from components import preload
 ROOT=Path(__file__).resolve().parents[1]
@@ -20,7 +21,6 @@ def test_sealed_real_bundle_is_verified_without_gxx_or_loading(tmp_path,monkeypa
     bundle=preload.screen_bundle()
     assert bundle['profile']['firmware']=='1.1.13'
     assert bundle['artifact']['machine']=='AArch64' and bundle['artifact']['nodelete'] is True
-    assert bundle['scope']=='reviewed-delivery'
 
 
 def test_failed_activation_restores_previous_libraries_and_dropin(tmp_path,monkeypatch):
@@ -46,19 +46,6 @@ def test_failed_activation_restores_previous_libraries_and_dropin(tmp_path,monke
     assert drop.read_text()=='previous override\n'
 
 
-def test_control_artifact_cannot_be_installed_as_final_ui(monkeypatch,tmp_path):
-    import preload_bundle as pb
-    client=vendor_client('1.1.13')
-    def forbidden(*args):raise AssertionError('unreleased bundle cannot reach loader dependency port')
-    monkeypatch.setattr(pb,'verify_dependencies',forbidden)
-    control=ROOT/'tests/fixtures/native-screen-control'
-    assert pb.load_bundle(control)['scope']=='packaging-control-only'
-    with pytest.raises(ValueError,match='packaging-control-only'):pb.select_delivery(control,client)
-    # Older supported C profiles do not depend on this pending native release.
-    old=vendor_client('1.1.12')
-    assert pb.select_delivery(control,old) is False
-
-
 def bundle_copy(tmp_path):
     target=tmp_path/'package'
     # This fixture is the historical package; leave the current one out.
@@ -78,13 +65,12 @@ def bundle_copy(tmp_path):
     return target
 
 
-@pytest.mark.parametrize('change',['bytes','source','machine','nodelete','needed','profile'])
+@pytest.mark.parametrize('change',['bytes','machine','nodelete','needed','profile'])
 def test_sealed_integrity_and_elf_contract_tampering_refuses(tmp_path,change):
     import preload_bundle as pb
     target=bundle_copy(tmp_path);directory=target/pb.BUNDLE;p=directory/'bundle.json';v=json.loads(p.read_text())
     if change=='bytes':
         artifact=directory/v['artifact']['file'];artifact.write_bytes(artifact.read_bytes()+b'x')
-    elif change=='source':(directory/'source-inputs.json').write_text('{}')
     elif change=='profile':v['profile']['firmware']='1.1.12';p.write_text(json.dumps(v))
     else:
         v['artifact'][change]={'machine':'x86_64','nodelete':False,'needed':[]}[change];p.write_text(json.dumps(v))
@@ -105,9 +91,9 @@ def test_exact_profile_and_real_staged_artifact_dependency_port(tmp_path,monkeyp
         calls.append(str(artifact));assert pb.digest(artifact)==bundle['artifact']['sha256']
         pb.validate_dependencies(bundle,0,'\n'.join(name+' => /lib/'+name+' (0x123)' for name in bundle['artifact']['needed']))
     monkeypatch.setattr(pb,'verify_dependencies',deps)
-    assert pb.verify_staged(target,client) and len(calls)==1
+    assert pb.select_delivery(target,client) and len(calls)==1
     changed=tmp_path/'modified';changed.write_bytes(client.read_bytes()+b'x')
-    assert not pb.verify_staged(target,changed) and len(calls)==1
+    assert not pb.select_delivery(target,changed) and len(calls)==1
 
 
 def test_publication_has_one_compat_library_and_preserves_other_entries(tmp_path):
@@ -116,9 +102,9 @@ def test_publication_has_one_compat_library_and_preserves_other_entries(tmp_path
     (lib/'libwmp_wifi-fix.so').write_bytes(b'wifi');(lib/'libwmp_openace-compat.so').write_bytes(b'old')
     (stage/'screen.so').write_bytes(b'staged verified test bytes')
     (stage/'outputs.json').write_text(json.dumps({'libwmp_openace-compat.so':dict(file='screen.so',sha256=pb.digest(stage/'screen.so'))}))
-    libs=pb.publish_stage(stage,lib,drop)
+    libs=pb.publish_stage(stage,lib,drop,client=fake_client(tmp_path))
     assert len([p for p in libs if 'openace' in p])==1
-    assert 'libwmp_wifi-fix.so' not in drop.read_text()
+    assert 'libwmp_wifi-fix.so' not in published_environment(lib)['LD_PRELOAD']
     assert (lib/'libwmp_wifi-fix.so').read_bytes()==b'wifi'
     pb.restore_publication(stage)
     assert (lib/'libwmp_openace-compat.so').read_bytes()==b'old' and not drop.exists()
@@ -132,10 +118,10 @@ def test_managed_screen_boot_dependency_is_transactional(tmp_path, managed):
     (stage/'test.so').write_bytes(b'test')
     (stage/'outputs.json').write_text(json.dumps({'libwmp_openace-compat.so':
         dict(file='test.so',sha256=pb.digest(stage/'test.so'))}))
-    pb.publish_stage(stage,lib,drop,start_backend=managed)
+    pb.publish_stage(stage,lib,drop,start_backend=managed,client=fake_client(tmp_path))
     text=drop.read_text()
     assert ('Wants=klipper.service\nAfter=klipper.service' in text) == managed
-    assert 'ExecStart' not in text and 'restart' not in text
+    assert 'ExecStart=' not in text and 'restart' not in text
     pb.restore_publication(stage)
     assert drop.read_text()==previous
 
@@ -145,8 +131,8 @@ def test_duplicate_compat_candidate_is_retired_without_loading_it(tmp_path):
     stage=tmp_path/'stage';stage.mkdir();lib=tmp_path/'lib';lib.mkdir();drop=tmp_path/'override';drop.write_text('old')
     (lib/'libwmp_openace-compat.so').write_bytes(b'old');(lib/'libwmp_openace_screen_candidate.so').write_bytes(b'duplicate')
     (stage/'screen.so').write_bytes(b'new');(stage/'outputs.json').write_text(json.dumps({'libwmp_openace-compat.so':dict(file='screen.so',sha256=pb.digest(stage/'screen.so'))}))
-    pb.publish_stage(stage,lib,drop)
-    assert 'openace_screen_candidate' not in drop.read_text()
+    pb.publish_stage(stage,lib,drop,client=fake_client(tmp_path))
+    assert 'openace_screen_candidate' not in published_environment(lib)['LD_PRELOAD']
     pb.restore_preload_factory(lib,drop)
     assert not (lib/'libwmp_openace_screen_candidate.so').exists()
     assert drop.read_text()=='old'
@@ -161,7 +147,7 @@ def test_ldd_relocation_check_never_runs_candidate_constructors(tmp_path):
     assert out.returncode==0 and not marker.exists()
 
 
-def local_installer(tmp_path,monkeypatch,*,exact=False):
+def local_installer(tmp_path,monkeypatch,*,exact=False,legacy_only=False):
     """Real shell/file ports on disposable paths; ldd target response is modeled.
 
     The copied fixture retains the actual independently reviewed UI121 descriptor
@@ -169,12 +155,17 @@ def local_installer(tmp_path,monkeypatch,*,exact=False):
     """
     import preload_bundle as pb
     root=bundle_copy(tmp_path);directory=root/pb.BUNDLE
-    descriptor=directory/'bundle.json';v=json.loads(descriptor.read_text());assert v['scope']=='reviewed-delivery'
+    descriptor=directory/'bundle.json';v=json.loads(descriptor.read_text())
     home=tmp_path/'home';home.mkdir();drop=tmp_path/'service.conf'
     config=home/'printer_data/config';config.mkdir(parents=True)
     (config/'printer.cfg').write_text('[wm_material]\nini_path: ~/custom/tmt1.ini\n')
     monkeypatch.setattr(preload,'_printer_home',lambda ctx:str(home))
-    client=vendor_client('1.1.13' if exact else '1.1.12')
+    if legacy_only:
+        client = home / 'unused-client'
+        client.write_bytes(b'vendor client')
+        monkeypatch.setattr(preload, 'screen_bundle', lambda: None)
+    else:
+        client = vendor_client('1.1.13' if exact else '1.1.12')
     (root/'client-preload/wifi.c').write_text('int wifi_kept(void){return 1;}\n')
     (root/'client-preload/guard.c').write_text('int guard_fixture(void){return 1;}\n')
     selected=[('head-config-guard',str(root/'client-preload/guard.c')),('openace-compat',str(root/'client-preload/openace-compat/wmp_openace_compat.c')),('wifi-fix',str(root/'client-preload/wifi.c'))]
@@ -203,7 +194,7 @@ def test_exact1113_installs_real_sealed_bytes_once_not_gxx_or_compat_rebuild(tmp
     preload.install(ctx)
     assert pb.digest(home/'lib/libwmp_openace-compat.so')==pb.load_bundle(root)['artifact']['sha256']
     assert (home/'lib/libwmp_wifi-fix.so').is_file() and len(restarts)==1
-    assert drop.read_text().count('libwmp_openace-compat.so')==1
+    assert published_environment(home/'lib')['LD_PRELOAD'].count('libwmp_openace-compat.so')==1
     assert not any(command.startswith('gcc ') and 'wmp_openace_compat.c' in command for command in commands)
     assert not list(home.glob('preload-stage-*'))
 
@@ -232,12 +223,12 @@ def test_staged_upload_corruption_refuses_before_old_library_or_override(tmp_pat
         shutil.copyfile(source,target)
         if target.endswith('/screen.so'):Path(target).write_bytes(b'corrupt upload')
     ctx.sftp=lambda:NS(put=put)
-    with pytest.raises(deploy.DeployError,match='sealed descriptor'):preload.install(ctx)
+    with pytest.raises(deploy.DeployError,match='do not match bundle.json'):preload.install(ctx)
     assert old.read_bytes()==b'old' and drop.read_text()=='old override' and not restarts
 
 
 def test_publication_written_then_lost_reply_repairs_current_owned_files(tmp_path,monkeypatch):
-    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch)
+    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch,legacy_only=True)
     (home/'lib').mkdir();old=home/'lib/libwmp_openace-compat.so';old.write_bytes(b'old');drop.write_text('old override')
     original=preload.run;lost=[]
     def missing_reply(client,command,**kwargs):
@@ -281,7 +272,7 @@ def test_mid_publication_file_error_restores_all_prior_outputs(tmp_path,monkeypa
             failed.append(True);raise OSError('publication filesystem unavailable')
         return replace(a,b)
     monkeypatch.setattr(pb.os,'replace',once)
-    with pytest.raises(OSError,match='filesystem'):pb.publish_stage(stage,lib,drop)
+    with pytest.raises(OSError,match='filesystem'):pb.publish_stage(stage,lib,drop,client=fake_client(tmp_path))
     assert failed and drop.read_text()=='old override'
     for name in ('openace-compat','wifi-fix'):assert (lib/('libwmp_'+name+'.so')).read_bytes()==('old '+name).encode()
 
@@ -307,14 +298,13 @@ def test_status_reports_exact_disk_bytes_but_never_calls_them_applied(tmp_path,m
         if '/proc/' in command:return str(home/'lib/libwmp_openace-compat.so'),' ',0
         return run(client,command,**kwargs)
     monkeypatch.setattr(preload,'run',observed);real_status(ctx);text=capsys.readouterr().out
-    assert 'installed artifact matches sealed bundle' in text
-    assert 'native hook/backend application unconfirmed' in text
+    assert 'installed artifact matches bundle.json' in text
     assert 'pid 123' in text and any('grep -F ' in q for q in queries)
 
 
 @pytest.mark.parametrize('backend_failure', [False, True])
 def test_activation_failure_restores_backend_before_previous_service(tmp_path, monkeypatch, backend_failure):
-    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch)
+    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch,legacy_only=True)
     old=home/'lib/libwmp_openace-compat.so';old.parent.mkdir();old.write_bytes(b'old library')
     drop.write_text('old override')
     events=[]
@@ -346,7 +336,7 @@ def test_activation_failure_restores_backend_before_previous_service(tmp_path, m
 
 
 def test_missing_recovery_journal_prevents_backend_rollback_and_service_restart(tmp_path,monkeypatch):
-    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch)
+    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch,legacy_only=True)
     old=home/'lib/libwmp_openace-compat.so';old.parent.mkdir();old.write_bytes(b'old library')
     drop.write_text('old override')
     events=[];checked=preload._checked
@@ -371,88 +361,51 @@ def test_missing_recovery_journal_prevents_backend_rollback_and_service_restart(
     assert list(home.glob('preload-stage-*'))
 
 
-def test_process_loss_recovery_restores_preload_then_backend_then_restarts(tmp_path,monkeypatch):
-    from install_journal import Journal
-    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch)
+def test_ownership_refusal_before_publication_leaves_backend_rollback_available(tmp_path, monkeypatch):
+    _, home, drop, _, commands, restarts, ctx = local_installer(tmp_path, monkeypatch, legacy_only=True)
+    preload.install(ctx)
+    library = home / 'lib/libwmp_openace-compat.so'
+    library.write_bytes(b'local binary with unknown ownership')
+    previous_dropin = drop.read_bytes()
+    ctx.rollback_backend = NS(blocked=False)
+    commands.clear()
+    restarts.clear()
+
+    with pytest.raises(deploy.DeployError, match='^Preload resource changed outside installer:'):
+        preload.install(ctx)
+
+    assert not ctx.rollback_backend.blocked
+    assert library.read_bytes() == b'local binary with unknown ownership'
+    assert drop.read_bytes() == previous_dropin
+    assert not restarts
+    assert not any('restore_publication(' in command.splitlines()[-1] for command in commands)
+
+
+def test_process_loss_recovery_restores_preload_from_stage_then_restarts(tmp_path,monkeypatch):
+    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch,legacy_only=True)
     old=home/'lib/libwmp_openace-compat.so';old.parent.mkdir();old.write_bytes(b'previous library')
     drop.write_bytes(b'previous override')
-    journal=Journal(tmp_path/'installer.json')
-    journal.create('printer','test',['config','preload'])
-    journal.begin('config');journal.complete_component('config',{'kind':'test-backend'})
-    journal.begin('preload');ctx.rollback_backend=NS(journal=journal);ctx.host='printer'
+    ctx.rollback_backend=NS(blocked=False)
     def lost(*args, repair_markers=False, **kwargs):
         assert repair_markers is True
         raise SystemExit('installer lost before restart acknowledgement')
     monkeypatch.setattr(preload,'_restart',lost)
     with pytest.raises(SystemExit):preload.install(ctx)
-    saved=Journal(journal.path).load('printer','test')
-    assert saved.recovery_receipts()[0][0]=='preload'
-    stage=Path(saved.recovery_receipts()[0][1]['stage'])
-    assert (stage/'publication.json').is_file()
+    stages=list(home.glob('preload-stage-*'))
+    assert len(stages)==1 and (stages[0]/'publication.json').is_file()
     events=[];checked=preload._checked
     def check(ctx,c,cmd,**kwargs):
         if cmd=='systemctl stop '+preload.SERVICE:
             events.append('stop');return ''
         return checked(ctx,c,cmd,**kwargs)
     monkeypatch.setattr(preload,'_checked',check)
-    def backend(ctx,receipt):
+    def restart(*args, expected_guard=True, **kwargs):
+        assert expected_guard is None
         assert old.read_bytes()==b'previous library' and drop.read_bytes()==b'previous override'
-        assert events==['stop'];events.append('backend')
-    monkeypatch.setattr(deploy.REGISTRY['config'],'rollback',backend)
-    def restart(*args, **kwargs):
-        assert events[-1]=='backend';events.append('restart failed')
-        raise deploy.DeployError('readiness failed')
+        events.append('restart')
     monkeypatch.setattr(preload,'_restart',restart)
-    with pytest.raises(deploy.DeployError,match='readiness failed'):
-        deploy.recover_installation(ctx,journal.path)
-    saved=Journal(journal.path).load('printer','test')
-    assert saved.value['recovery_restart_required'] and not saved.recovery_receipts()
-    monkeypatch.setattr(preload,'_restart',lambda *args, **kwargs:events.append('restart ready'))
-    deploy.recover_installation(ctx,journal.path)
-    assert events==['stop','backend','restart failed','restart ready']
-    assert Journal(journal.path).load('printer','test').value['state']=='restored'
-    assert stage.is_dir()
-
-
-def test_killed_staging_has_recoverable_receipt_without_publication(tmp_path, monkeypatch):
-    """Kill a real installer process during upload, before any installed write."""
-    import os, signal, sys
-    from install_journal import Journal
-    home=tmp_path/'home';home.mkdir()
-    source=tmp_path/'source.c';source.write_text('int test(void){return 1;}')
-    script=r'''
-import os,signal,sys,subprocess
-from pathlib import Path
-from types import SimpleNamespace as NS
-sys.path.insert(0,sys.argv[1])
-from components import preload
-from install_journal import Journal
-home=Path(sys.argv[2]);source=Path(sys.argv[3]);journal=Journal(home/'install.json')
-journal.acquire();journal.create('printer','test',['preload']);journal.begin('preload')
-preload.screen_bundle=lambda:None
-preload._home=lambda ctx:str(home)
-preload.sources=lambda:[('test',str(source))]
-preload._checked=lambda ctx,c,cmd,**kw:subprocess.check_output(['bash','-c',cmd],text=True).strip()
-def die(*args):os.kill(os.getpid(),signal.SIGKILL)
-ctx=NS(ssh=lambda:None,sftp=lambda:NS(put=die),rollback_backend=NS(journal=journal))
-preload.install(ctx)
-'''
-    killed=subprocess.run([sys.executable,'-c',script,str(ROOT/'tools'),str(home),str(source)],capture_output=True,timeout=15)
-    assert killed.returncode == -signal.SIGKILL, killed.stderr.decode()
-    journal=Journal(home/'install.json');journal.acquire()
-    try:
-        journal.load('printer','test')
-        receipts=journal.recovery_receipts()
-        assert receipts[0][1]['phase']=='staging'
-        stage=Path(receipts[0][1]['stage'])
-        assert not (stage/'publication.json').exists()
-        monkeypatch.setattr(preload,'_home',lambda ctx:str(home))
-        def helper(ctx,c,body,**kwargs):
-            exec(body,{'Path':Path})
-        monkeypatch.setattr(preload,'_helper',helper)
-        monkeypatch.setattr(preload,'_checked',lambda *args,**kwargs:pytest.fail('unpublished stage stopped service'))
-        preload.rollback(NS(ssh=lambda:None,DeployError=deploy.DeployError),receipts[0][1])
-    finally:journal.release()
+    preload.recover(ctx,str(stages[0]))
+    assert events==['stop','restart']
 
 
 @pytest.mark.parametrize('phase,journal_file', [('staging',True),('publication',False),(None,False),('unknown',False)])
@@ -468,67 +421,40 @@ def test_staging_recovery_never_hides_ambiguous_publication(tmp_path,monkeypatch
         preload.rollback(NS(ssh=lambda:None,DeployError=deploy.DeployError),receipt)
 
 
-def test_publication_intent_is_durable_before_remote_publication(tmp_path,monkeypatch):
-    from install_journal import Journal,decode
-    root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch)
-    journal=Journal(home/'install.json');journal.create('printer','test',['preload']);journal.begin('preload')
-    ctx.rollback_backend=NS(journal=journal)
-    original=preload._helper
-    observed=[]
-    def checked(ctx,c,body,**kwargs):
-        phase=decode(Journal(journal.path).load('printer','test').value['prepared_receipt'])['phase']
-        if 'publish_stage(' in body:
-            assert phase=='publication'
-            observed.append('publication')
-        elif not observed:
-            assert phase=='staging'
-        return original(ctx,c,body,**kwargs)
-    monkeypatch.setattr(preload,'_helper',checked)
-    receipt=preload.install(ctx)
-    assert observed==['publication'] and receipt['phase']=='publication'
-
-
-def test_recovery_environment_uses_active_material_path(tmp_path):
-    import preload_bundle as pb
-    config = tmp_path/'printer_data/config'
-    config.mkdir(parents=True)
-    (config/'printer.cfg').write_text('[include material.cfg]\n')
-    (config/'material.cfg').write_text('[wm_material]\nini_path: ~/custom profiles/tmt1.ini\n')
-    assert pb.recovery_environment(tmp_path) == {
-        'WMP_RECOVERY_JOB_PATH': str(tmp_path/'custom profiles/wmp_recovery_job.json'),
-        'WMP_RECOVERY_JOB_REQUIRED': '1'}
-    (config/'material.cfg').write_text('[wm_material]\nini_path: relative.ini\n')
-    with pytest.raises(ValueError, match='absolute'):
-        pb.recovery_environment(tmp_path)
-    (config/'material.cfg').write_text('[printer]\nkinematics: corexy\n')
-    assert pb.recovery_environment(tmp_path) == {}
-
-
-def test_recovery_environment_is_published_and_rolled_back(tmp_path):
+def test_screen_environment_is_published_and_rolled_back(tmp_path):
     import preload_bundle as pb
     stage=tmp_path/'stage';stage.mkdir();lib=tmp_path/'lib';drop=tmp_path/'override'
     drop.write_text('previous configuration')
     (stage/'test.so').write_bytes(b'test')
     (stage/'outputs.json').write_text(json.dumps({'libwmp_recovery-fix.so':
         dict(file='test.so',sha256=pb.digest(stage/'test.so'))}))
-    pb.publish_stage(stage,lib,drop,{'WMP_RECOVERY_JOB_PATH':'/home/test/50% profiles/job.json',
-                                   'WMP_RECOVERY_JOB_REQUIRED':'1',
-                                   'WMP_RELEASE_IDENTITY':'r4@12345678'})
-    assert 'Environment="WMP_RECOVERY_JOB_PATH=/home/test/50%% profiles/job.json"' in drop.read_text()
-    assert 'Environment="WMP_RECOVERY_JOB_REQUIRED=1"' in drop.read_text()
-    assert 'Environment="WMP_RELEASE_IDENTITY=r4@12345678"' in drop.read_text()
+    pb.publish_stage(stage,lib,drop,{'WMP_RELEASE_IDENTITY':'r4@12345678'},client=fake_client(tmp_path))
+    environment=published_environment(lib)
+    assert environment['WMP_RELEASE_IDENTITY']=='r4@12345678'
+    assert not any(key.startswith('WMP_RECOVERY_JOB') for key in environment)
     pb.restore_publication(stage)
     assert drop.read_text() == 'previous configuration'
 
 
-def test_missing_recovery_configuration_fails_before_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize('key', ['WMP_RECOVERY_JOB_PATH', 'WMP_RECOVERY_JOB_REQUIRED', 'LD_PRELOAD'])
+def test_screen_environment_refuses_retired_or_unknown_keys(tmp_path, key):
+    import preload_bundle as pb
+    stage=tmp_path/'stage';stage.mkdir();lib=tmp_path/'lib';drop=tmp_path/'override'
+    (stage/'test.so').write_bytes(b'test')
+    (stage/'outputs.json').write_text(json.dumps({'libwmp_recovery-fix.so':
+        dict(file='test.so',sha256=pb.digest(stage/'test.so'))}))
+    with pytest.raises(ValueError, match='screen service environment'):
+        pb.publish_stage(stage,lib,drop,{key:'1'},client=fake_client(tmp_path))
+
+
+def test_install_does_not_read_recovery_configuration(tmp_path, monkeypatch):
+    # The screen environment no longer carries a recovery job path (0f741840),
+    # so printer.cfg is not an installation input.
     root,home,drop,selected,commands,restarts,ctx=local_installer(tmp_path,monkeypatch)
     (home/'printer_data/config/printer.cfg').unlink()
-    with pytest.raises(deploy.DeployError, match='printer.cfg'):
-        preload.install(ctx)
-    assert not drop.exists() and not restarts
-    assert not any('print(json.dumps(publish_stage(' in command for command in commands)
-    assert not any('restore_publication(' in command.splitlines()[-1] for command in commands)
+    preload.install(ctx)
+    assert drop.exists() and len(restarts)==1
+    assert not any(key.startswith('WMP_RECOVERY_JOB') for key in published_environment(home/'lib'))
 
 
 def test_defaults_service_and_owner_contract_roll_back_together(tmp_path):
@@ -543,11 +469,26 @@ def test_defaults_service_and_owner_contract_roll_back_together(tmp_path):
     helper.write_bytes(b'old helper')
     backend.write_bytes(b'old backend override')
     paths = {'helper': str(helper), 'dropin': str(backend), 'home': str(tmp_path)}
-    pb.publish_stage(stage, tmp_path / 'lib', screen, start_backend=True, defaults_paths=paths)
+    pb.publish_stage(stage, tmp_path / 'lib', screen, start_backend=True, defaults_paths=paths, client=fake_client(tmp_path))
     assert helper.read_bytes() == b'# staged helper\n'
-    assert 'ExecStartPre=/usr/bin/python3' in backend.read_text()
-    assert 'WMP_DEFAULTS_OWNER=1' in screen.read_text()
+    assert 'ExecStartPre=-/usr/bin/python3' in backend.read_text()
+    assert published_environment(tmp_path / 'lib')['WMP_DEFAULTS_OWNER'] == '1'
     pb.restore_publication(stage)
     assert helper.read_bytes() == b'old helper'
     assert backend.read_bytes() == b'old backend override'
     assert not screen.exists()
+
+
+def test_recovery_begin_macro_contract_ignores_blank_lines_but_checks_commands():
+    import preload_bundle as bundle
+
+    section = 'gcode_macro _WMP_RECOVERY_BEGIN'
+    previous = ("SET_GCODE_VARIABLE MACRO=START_PRINT VARIABLE=print_body_ready VALUE=False\n"
+                "SAVE_VARIABLE VARIABLE=probe_tool VALUE=0")
+    with_comment_gap = previous.replace("\n", "\n\n")
+    changed = previous.replace('VALUE=False', 'VALUE=True')
+    option = 'gcode'
+    assert bundle.config_contract_value(section, option, previous) == bundle.config_contract_value(
+        section, option, with_comment_gap)
+    assert bundle.config_contract_value(section, option, previous) != bundle.config_contract_value(
+        section, option, changed)

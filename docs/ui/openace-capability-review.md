@@ -1,5 +1,9 @@
 # Independent openACE capability and WM+ gap review
 
+For the current integration inventory, use
+[openACE release readiness](openace-release-readiness.md). This October review
+predates later adapters and is retained as historical evidence.
+
 Reviewed 30 October 2026. Read-only source/document audit; no printer operations,
 deployment or hardware tests were performed. This is a source-presence and contract
 review, not a declaration that every local feature is installed or qualified.

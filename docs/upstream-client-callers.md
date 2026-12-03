@@ -2125,12 +2125,10 @@ Deployment (not yet performed):
   The bed mesh stop changes only `wmp_stop_points.py` and `wm_material.py`; it
   does not change `START_PRINT` or its pinned digest.
 - Native screen: `stock_recovery_progress.hpp` (the `Stopped at:` line) is a
-  compiled input of the sealed prebuilt library in
-  `client-preload/unified-screen1113/` (listed in `source-inputs.json`).
-  `python3 tools/reseal_screen_package.py --check` reports the package out of
-  date. The line ships only after the screen library is rebuilt and the package
-  is resealed and re-exported (`tools/reseal_screen_package.py`,
-  `tools/package_unified_ui_delivery.py`). Deploying the `preload` component alone
-  does not deliver it. Not done yet.
+  compiled input of the prebuilt library in `client-preload/unified-screen1113/`.
+  `python3 tools/package_screen.py --check` reports the package out of date. The
+  line ships only after the screen library is rebuilt and copied into the
+  package with `tools/package_screen.py`. Deploying the `preload` component
+  alone does not deliver it. Not done yet.
 - The `stop-points` lines in `START_PRINT` are vendor-macro patches; re-check them on each firmware
   re-baseline (see `config/README.md`).

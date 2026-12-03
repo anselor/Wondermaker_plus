@@ -1282,12 +1282,13 @@ struct RecheckResult:BrushResult{
 void result_save_latched_from_the_local_flag(){
  {RecheckResult p;p.cancelled();p.state["fresh"]=false;p.state["maintenance_save_requested"]=true;p.state["maintenance_worker_returned"]=true;
   assert(p.shows(kSaving)&&!p.mentions("Offsets are unchanged"));
-  // The restart; the receipt is not confirmed.
+  // The restart after the save is the result; no receipt survives it.
   p.state["fresh"]=true;p.state["maintenance_save_requested"]=false;p.state["calibration_session"]=p.next;p.state["calibration_attempt"]=Json::object();
-  assert(p.mentions(kRestarted+"Saved calibration settings could not be verified."));}
+  assert(p.mentions(kRestarted+"Offset calibration cancelled. Earlier results were saved."));}
  // Fresh status of another session with the local flag set also latches it.
  {ResultPanel p;p.state["calibration_session"]=p.next;p.state["maintenance_save_requested"]=true;p.view.update(p.state);
-  p.state["maintenance_save_requested"]=false;assert(p.mentions(kRestarted+"Saved calibration settings could not be verified."));}
+  p.state["maintenance_save_requested"]=false;assert(p.mentions(kRestarted));
+  assert(!p.mentions(kRestarted+"Saved calibration settings could not be verified."));}
 }
 void result_text_save_anyway_names_flagged_heads(){
  // Offsets-only run.

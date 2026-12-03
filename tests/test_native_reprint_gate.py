@@ -97,9 +97,13 @@ struct Port : wmp_openace::NativeUi {
  std::uint64_t enqueue(const std::string&)override{assert(false);return 0;}
  std::int64_t now_ms()const override{return 1000;}
 };
+static std::atomic<unsigned> cancels{0};
 struct Http : wmp_openace::HttpPort {
  std::string get(const std::string&)override{assert(false);return {};}
- std::string post(const std::string&,const std::string&)override{assert(false);return {};}
+ // Only the managed Stop's plain CANCEL_PRINT may be sent.
+ std::string post(const std::string&path,const std::string&body)override{
+  assert(path=="/printer/gcode/script"&&body.find("CANCEL_PRINT")!=std::string::npos);++cancels;return "{}";
+ }
 };
 // Stop at the stock drawing boundary; actual widget rendering is covered by
 // native lifecycle tests. Reaching this function requires real managed preview
@@ -112,7 +116,7 @@ struct RuntimeReceiptTest {
  static void discard_panel_gone(Runtime&r){r.show_recovery_.store(false);}
  static bool cancellation_requested(Runtime&r){return r.show_cancel_.load();}
  static void stopped_job(Runtime&r,const std::string&state,const std::string&path,bool fresh=true){
-  r.normalized_={{"fresh",fresh},{"job",{{"state",state},{"id",path}}}};r.at_=1000;
+  r.status_.edit()={{"fresh",fresh},{"job",{{"state",state},{"id",path}}}};r.status_.received(1000);
  }
  static void other_cancel_owner(Runtime&r){r.cancel_worker_->observe(
   Json{{"afc_metadata",{{"owner","openace"}}}},Json::object(),true);}
@@ -135,13 +139,17 @@ void*test_resolve(std::uintptr_t a){
 }}
 int main(){
  using namespace wmp_openace;
- for(auto address:{0x384e000UL,0x386e000UL,0x386c000UL,0xe645000UL})assert(mmap(reinterpret_cast<void*>(address),4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0)!=MAP_FAILED);
+ // The Home print captions also read the stock widget table and the
+ // interrupted-print flag string.
+ for(auto address:{0x384e000UL,0x386e000UL,0x386c000UL,0x386d000UL,0xe644000UL,0xe645000UL})assert(mmap(reinterpret_cast<void*>(address),4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED,-1,0)!=MAP_FAILED);
  *reinterpret_cast<void**>(0x386ebe8)=&button;*reinterpret_cast<void**>(0x386ebe0)=&close_button;
  original_popup_event.store(&vendor);
+ new(reinterpret_cast<void*>(0xe644fd0))std::string("False");
  auto&state=*new(reinterpret_cast<void*>(0xe645338))std::string("complete");
  auto&filename=*new(reinterpret_cast<void*>(0xe645430))std::string("part.gcode");
  auto&host=*new(reinterpret_cast<void*>(0xe645170))std::string("ready");
  original_is_printing.store(&printing);
+ *reinterpret_cast<unsigned char*>(0x384e060)=1; // use the stock filename/thumbnail refresh fixture
  assert(!unified_is_printing()); // complete permits calibration and file selection
  assert(state=="complete"&&filename=="part.gcode"); // receipt remains available
  for(const auto&job:{"printing","paused","error"}){state=job;assert(unified_is_printing());}
@@ -225,9 +233,13 @@ int main(){
  live_runtime.enable_print_cancel(wire);
  wmp_ui::native::RuntimeReceiptTest::other_cancel_owner(live_runtime);
  top.hidden=false;*reinterpret_cast<int*>(0x384e938)=69;
- unified_popup_event(&stop);assert(!top.hidden&&delegated==before_stop+2);
+ // Any owner, openACE included, gets the same intercepted Stop: the cancel
+ // worker sends plain CANCEL_PRINT and Klipper routes it.
+ unified_popup_event(&stop);assert(!top.hidden&&delegated==before_stop+1);
+ for(int i=0;i<300&&cancels.load()==0;++i)std::this_thread::sleep_for(std::chrono::milliseconds(10));
+ assert(cancels.load()==1);
  runtime.store(nullptr);
- Event unrelated{&button,7,62};unified_popup_event(&unrelated);assert(delegated==5);
+ Event unrelated{&button,7,62};unified_popup_event(&unrelated);assert(delegated==before_stop+2);
  // PLR Cancel never reaches reset_plr_files/PARK_CURRENT_TOOL. A managed
  // review preserves the native prompt until its verified completion callback.
  runtime.store(&live_runtime);live_runtime.enable_recovery(wire,wire,wire);

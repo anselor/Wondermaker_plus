@@ -65,6 +65,10 @@ int main(){
  assert(stopped.can_start(data,true));assert(stopped.start(data,true));
  assert(stopped.cancel_binding()!=binding&&stopped.can_cancel(data));
  data["identification"]["publication_started"]=true;assert(!stopped.can_cancel(data));
- data["identification"]["publication_started"]=false;data["fresh"]=false;assert(!stopped.can_cancel(data));
- data["fresh"]=true;data["owner"]="openace";assert(!stopped.can_cancel(data));
+ // Stop stays available while status is stale and after an owner change:
+ // it is bound to this flow's own session and request.
+ data["identification"]["publication_started"]=false;data["fresh"]=false;assert(stopped.can_cancel(data));
+ data["fresh"]=true;data["owner"]="openace";assert(stopped.can_cancel(data));
+ data["identification"]["cancel_requested"]=true;assert(!stopped.can_cancel(data));
+ data["identification"]["cancel_requested"]=false;assert(stopped.cancel(data)&&!stopped.can_cancel(data));
 }

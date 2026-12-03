@@ -1,5 +1,10 @@
 # Native WM+ screen readiness
 
+For the current openACE work inventory, use
+[openACE release readiness](openace-release-readiness.md). The dated findings
+below retain earlier implementation and acceptance history. Current standalone
+release acceptance is recorded in [standalone completion](standalone-completion.md).
+
 ## Presentation correction — implementation is incomplete
 
 ### Standalone live review — 1 November

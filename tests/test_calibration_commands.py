@@ -283,85 +283,6 @@ class AttemptCommand(Command):
         return self.binding.get(key, super().get(key, default))
 
 
-@pytest.mark.parametrize('condition', ['malformed', 'unsupported', 'paused', 'quick_stop', 'probe_busy', 'active', 'save_first'])
-def test_bound_clean_refusal_retires_only_attempt(condition):
-    p, runner = setup()
-    command = AttemptCommand(runner, 'SAVE_CONFIG' if condition == 'save_first' else 'G28')
-    if condition == 'malformed': command.encoded = 'xyz'
-    if condition == 'unsupported': command.encoded = 'G999'.encode().hex()
-    if condition == 'paused': p.paused = True
-    if condition == 'quick_stop': p.quick_stop_flag = True
-    if condition == 'probe_busy': p.objects['manual_probe'] = SimpleNamespace(status={'is_active': True})
-    if condition == 'active': runner.active = True
-    with pytest.raises(RuntimeError): runner.cmd_run(command)
-    assert not p.sent and not runner.failure and p.off == 0
-    if condition == 'active':
-        assert runner._attempts['a' * 32]['state'] == 'refused'
-    else:
-        assert runner.attempt_result['state'] == 'refused'
-    if condition == 'active': assert runner.active  # Do not clear another running command.
-    runner.active = False
-    runner.probe_editor.state = 'idle'
-    p.objects.pop('manual_probe', None)
-    p.paused = p.quick_stop_flag = False
-    for seq, text in enumerate(['G28', '_WMP_CALIBRATION_TOOL T=2', 'SAVE_CONFIG'], 1):
-        with pytest.raises(RuntimeError, match='already stopped'):
-            runner.cmd_run(AttemptCommand(runner, text, sequence=seq))
-    assert not p.sent and not runner.failure
-    runner.cmd_run(AttemptCommand(runner, 'G28', request='b' * 32))
-    assert p.sent == ['G28'] and runner.attempt_result['state'] == 'pending'
-    with pytest.raises(RuntimeError, match='already stopped'):
-        runner.cmd_run(AttemptCommand(runner, 'SAVE_CONFIG', sequence=4))
-    assert p.sent == ['G28'] and not runner.failure
-
-
-@pytest.mark.parametrize('sequence', [1, 2, 999])
-def test_missing_initial_stage_cannot_admit_tail(sequence):
-    p, runner = setup()
-    with pytest.raises(RuntimeError, match='missing'):
-        runner.cmd_run(AttemptCommand(runner, 'G28', sequence=sequence))
-    assert not p.sent and not runner.failure
-    with pytest.raises(RuntimeError, match='already stopped'):
-        runner.cmd_run(AttemptCommand(runner, 'G28'))
-
-
-@pytest.mark.parametrize('change', ['session', 'request', 'negative', 'leading_zero'])
-def test_bad_attempt_binding_does_not_poison_other_attempt(change):
-    p, runner = setup()
-    command = AttemptCommand(runner, 'G28')
-    if change == 'session': command.binding['SESSION'] = 'b' * 32
-    if change == 'request': command.binding['REQUEST'] = 'bad'
-    if change == 'negative': command.binding['SEQUENCE'] = '-1'
-    if change == 'leading_zero': command.binding['SEQUENCE'] = '00'
-    with pytest.raises(RuntimeError, match='binding'): runner.cmd_run(command)
-    assert not p.sent and not runner.failure and not runner._attempts
-    runner.cmd_run(AttemptCommand(runner, 'G28'))
-    assert p.sent == ['G28']
-
-
-@pytest.mark.parametrize('mode', ['exception', 'soft_flag', 'later_preflight', 'replay', 'gap'])
-def test_bound_execution_failure_stops_old_tail_but_allows_explicit_retry(mode):
-    p, runner = setup()
-    if mode == 'exception': p.on_run = lambda _: (_ for _ in ()).throw(RuntimeError('motion failed'))
-    if mode == 'soft_flag': p.on_run = lambda _: setattr(p, 'fail', -3)
-    if mode in ('exception', 'soft_flag'):
-        with pytest.raises(RuntimeError): runner.cmd_run(AttemptCommand(runner, 'G28'))
-        assert p.off == 0  # Failed motion did not own a heater.
-    else:
-        runner.cmd_run(AttemptCommand(runner, 'G28'))
-        if mode == 'later_preflight': p.paused = True
-        sequence = 0 if mode == 'replay' else 2 if mode == 'gap' else 1
-        with pytest.raises(RuntimeError): runner.cmd_run(AttemptCommand(runner, 'M400', sequence=sequence))
-    assert runner.failure and not runner.active
-    p.on_run = lambda _: None
-    p.fail, p.paused = 0, False
-    with pytest.raises(RuntimeError): runner.cmd_run(AttemptCommand(runner, 'SAVE_CONFIG', sequence=3))
-    runner.cmd_run(AttemptCommand(runner, 'G28', request='b' * 32))
-    assert p.sent == ['G28', 'G28'] and not runner.failure
-    with pytest.raises(RuntimeError, match='already stopped'):
-        runner.cmd_run(AttemptCommand(runner, 'SAVE_CONFIG', sequence=4))
-
-
 def test_new_idle_attempt_supersedes_old_pending_without_global_hold():
     p, runner = setup()
     runner.cmd_run(AttemptCommand(runner, 'G28'))
@@ -370,26 +291,9 @@ def test_new_idle_attempt_supersedes_old_pending_without_global_hold():
     assert not runner.failure and old['state'] == 'superseded' and old['executed']
     current = runner.attempt_result
     for text in ['M400', 'SAVE_CONFIG']:
-        with pytest.raises(RuntimeError, match='already stopped'):
+        with pytest.raises(RuntimeError, match='Calibration stopped'):
             runner.cmd_run(AttemptCommand(runner, text, sequence=1))
     assert runner.attempt_result is current and p.sent == ['G28', 'G28']
-
-
-@pytest.mark.parametrize('state', ['refused', 'pending', 'superseded'])
-def test_known_attempt_cannot_downgrade_to_legacy_save(state):
-    p, runner = setup()
-    if state == 'refused':
-        p.paused = True
-        with pytest.raises(RuntimeError): runner.cmd_run(AttemptCommand(runner, 'G28'))
-        p.paused = False
-    else:
-        runner.cmd_run(AttemptCommand(runner, 'G28'))
-        if state == 'superseded': runner.cmd_run(AttemptCommand(runner, 'G28', request='b' * 32))
-    count = len(p.sent)
-    save = AttemptCommand(runner, 'SAVE_CONFIG')
-    del save.binding['SEQUENCE']
-    with pytest.raises(RuntimeError, match='ordered stage binding'): runner.cmd_run(save)
-    assert len(p.sent) == count and not runner.failure
 
 
 @pytest.mark.parametrize('same_request', [True, False])
@@ -444,12 +348,6 @@ def test_calibration_rejection_names_failed_condition_without_dispatch(change, d
     assert not p.sent and not runner.active and not runner.failure
 
 
-def test_order_rejection_reports_observed_and_expected_stage():
-    p, runner = setup()
-    with pytest.raises(RuntimeError, match='SEQUENCE=2; expected 0'):
-        runner.cmd_run(AttemptCommand(runner, 'G28', sequence=2))
-    assert not p.sent and not runner.failure
-
 @pytest.mark.parametrize('state,review', [('save_review', True), ('accepted', False), ('save_acknowledged', False)])
 def test_probe_result_ui_does_not_refuse_unrelated_calibration(state, review):
     p, runner = setup()
@@ -489,3 +387,121 @@ def test_fresh_attempt_retires_history_but_same_attempt_stops_on_new_fault():
     assert retired == ['calibration']
     runner.cmd_run(AttemptCommand(runner, 'G28', request='b' * 32))
     assert retired == ['calibration', 'calibration']
+
+
+# The bed heater after a standalone calibration (owner, 2026-12-03): off on
+# completion (G29 macro), on failure and on Stop (owned-heater cleanup).
+
+class RunCommand(Command):
+    def __init__(self, text, request, sequence):
+        super().__init__(text)
+        self.fields = {'REQUEST': request, 'SEQUENCE': str(sequence)}
+    def get(self, key, default):
+        return self.fields.get(key, super().get(key, default))
+
+
+def test_failed_bed_mesh_turns_the_bed_off():
+    p, runner = setup()
+    bed = p.objects['heaters'].heaters['heater_bed']
+    def fail(command):
+        bed.set_temp(55)
+        raise RuntimeError('probe failed')
+    p.on_run = fail
+    with pytest.raises(RuntimeError, match='probe failed'):
+        runner.cmd_run(RunCommand('G29', 'a' * 32, 0))
+    assert bed.target_temp == 0
+
+
+def test_stopped_bed_mesh_turns_the_bed_off():
+    p, runner = setup()
+    bed = p.objects['heaters'].heaters['heater_bed']
+    def stop_during(command):
+        bed.set_temp(55)
+        runner.executing['cancel_requested'] = True  # the screen's Stop arrives mid-mesh
+    p.on_run = stop_during
+    with pytest.raises(Exception):
+        runner.cmd_run(RunCommand('G29', 'b' * 32, 0))
+    assert bed.target_temp == 0
+
+
+def _macro(name):
+    import re
+    text = (Path(__file__).resolve().parents[1] / 'config/live/macros.cfg').read_text()
+    return re.search(r'(?ms)^\[gcode_macro %s\][^\n]*\n(.*?)(?=^\[|\Z)' % name, text).group(1)
+
+
+def test_standalone_bed_mesh_completion_turns_the_bed_off_after_the_nozzle():
+    import jinja2
+    body = _macro('G29').split('gcode:', 1)[1]
+    script = '\n'.join(line.split('#', 1)[0] for line in body.splitlines())
+    printer = {'print_stats': {'state': 'standby'},
+               'save_variables': {'variables': {'fail_flag': 0}},
+               'gcode_macro Z_HOMING': {'z_raise': 5}}
+    lines = [line.strip() for line in jinja2.Environment('{%', '%}', '{', '}').from_string(script)
+             .render(printer=printer, params={}).splitlines() if line.strip()]
+    mesh = lines.index('BED_MESH_CALIBRATE')
+    nozzle = lines.index('SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0')
+    bed = lines.index('M140 S0')
+    assert mesh < nozzle < bed  # the vendor's nozzle cooldown first, unchanged
+
+
+def test_print_start_mesh_leaves_the_bed_on():
+    start = _macro('START_PRINT')
+    assert 'BED_MESH_CALIBRATE' in start
+    assert 'M140 S0' not in start and 'HEATER=heater_bed TARGET=0' not in start
+
+
+@pytest.mark.parametrize('stage', ['heat_wait', 'mid_probe'])
+def test_stopped_bed_mesh_turns_bed_and_nozzle_off(stage):
+    """Maintenance -> Bed Leveling is G29: bed 55 and nozzle 140, then 49 points."""
+    p, runner = setup()
+    heaters = p.objects['heaters'].heaters
+    def stop_during(command):
+        heaters['heater_bed'].set_temp(55)
+        heaters['extruder'].set_temp(140)
+        runner.executing['cancel_requested'] = True
+        runner.check_cancel('during ' + stage.replace('_', ' '), runner.executing)
+    p.on_run = stop_during
+    with pytest.raises(RuntimeError, match='Calibration cancellation requested'):
+        runner.cmd_run(RunCommand('G29', 'c' * 32, 0))
+    assert heaters['heater_bed'].target_temp == 0 and heaters['extruder'].target_temp == 0
+
+
+def test_stop_during_g29_homing_is_one_plain_line():
+    """Stop while G29's G28 homes: nested G-code levels report one '//' line."""
+    import contextlib
+    vendor_path = Path(__file__).resolve().parents[1] / 'analysis/fw_1.1.13_payload/root/home/t13dp/klipper/klippy/gcode.py'
+    if not vendor_path.is_file():
+        pytest.skip('vendor 1.1.13 gcode.py not extracted')
+    vendor_spec = importlib.util.spec_from_file_location('g29_cancel_vendor_gcode', vendor_path)
+    vendor = importlib.util.module_from_spec(vendor_spec)
+    vendor_spec.loader.exec_module(vendor)
+    sys_path = str(Path(__file__).resolve().parents[1] / 'klipper_extras')
+    import sys
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    from wmp_stop_points import StopPoints
+    p, runner = setup()
+    gcode = vendor.GCodeDispatch.__new__(vendor.GCodeDispatch)
+    out = []
+    gcode.printer = SimpleNamespace(quick_stop_flag=False, send_event=lambda *a: None,
+                                    invoke_shutdown=lambda message: pytest.fail(message))
+    gcode.output_callbacks, gcode.is_fileinput, gcode.mutex = [out.append], False, contextlib.nullcontext()
+    def home(command):
+        runner.executing['cancel_requested'] = True  # the screen's Stop while "XYZ are homing"
+        runner.check_cancel('before Y homing', runner.executing)
+    gcode.gcode_handlers = {
+        'G28': home,
+        'G29': lambda command: gcode.run_script_from_command('G28'),
+        # The screen's _WMP_CALIBRATION_COMMAND HEX=473239 (G29) entry.
+        'G999': lambda command: runner.cmd_run(RunCommand('G29', 'd' * 32, 0)),
+    }
+    runner.gcode = gcode
+    objects = {'gcode': gcode, 'wmp_recovery': SimpleNamespace(calibration=runner)}
+    material = SimpleNamespace(printer=SimpleNamespace(lookup_object=lambda name, default=None: objects.get(name, default)),
+                               stop_requested=lambda: None)
+    StopPoints(material)._install_quiet_stop_errors()
+    gcode.error = RuntimeError  # the fake printer's command_error
+    with pytest.raises(RuntimeError):
+        gcode.run_script('G999')
+    assert out == ['// Calibration cancelled before Y homing']

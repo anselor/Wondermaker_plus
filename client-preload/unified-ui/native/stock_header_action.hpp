@@ -11,7 +11,7 @@ inline void stock_header_action_caption(void*button,const std::string&text,bool 
  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(caption,text.c_str());
  stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(caption,reinterpret_cast<void*>(MyriadPro_Bold_20),0);
  center_button_caption(button,caption,text,visible_height);
- stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(caption,enabled?0xffeeeeeeU:0xff888888U,0);
+ stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(caption,enabled?lv::theme::text:lv::theme::muted,0);
  stock_function<void(*)(void*,unsigned)>(enabled?lv_obj_clear_state:lv_obj_add_state)(button,128);
 }
 inline void*stock_header_action(void*parent,const std::string&text,int x,int y,int width,int hit_height=40,int visible_height=40){

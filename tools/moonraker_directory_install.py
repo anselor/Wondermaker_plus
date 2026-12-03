@@ -1,22 +1,14 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Install/restore the reviewed Moonraker responsiveness patch on the printer.
+"""Moonraker service control for the reviewed Moonraker patches on the printer.
 
-Run with the service-management privileges needed for moonraker.service. This
-entry point never restarts Klipper, sends G-code, or changes print configuration.
+Used by tools/components/moonraker.py. It never restarts Klipper, sends G-code,
+or changes print configuration.
 """
-import argparse
 import json
 from pathlib import Path
 import subprocess
-import sys
 import time
 import urllib.request
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import moonraker_directory_service as lifecycle
-import moonraker_directory_transaction as tx
 
 
 def diagnostic_value(value):
@@ -116,34 +108,3 @@ class MoonrakerService:
                 changed = [key for key in identity_fields if (key in baseline or key != 'process_start') and current.get(key) != baseline.get(key)]
                 raise RuntimeError('Klipper process identity changed during Moonraker restart: ' + ', '.join(changed))
             return
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('prepare', 'install', 'restore', 'recover', 'status'))
-    parser.add_argument('--home', type=Path, required=True, help='Printer account home, e.g. /home/t13dp')
-    parser.add_argument('--state', type=Path, required=True, help='Persistent transaction directory')
-    parser.add_argument('--original-backup', type=Path, help='Explicitly adopt an already-patched source using its verified original')
-    parser.add_argument('--patch', choices=('directory', 'http-error'), default='directory',
-                        help='Reviewed source patch; use a separate state directory per patch')
-    args = parser.parse_args(argv)
-    relative = ('file_manager/file_manager.py' if args.patch == 'directory' else 'application.py')
-    target = args.home / 'moonraker/moonraker/components' / relative
-    try:
-        if args.action in ('prepare', 'install'):
-            tx.prepare(target, args.state, original_backup=args.original_backup)
-            # Compile without writing pycache, using the actual service Python.
-            subprocess.run([str(args.home / 'moonraker-env/bin/python'), '-c',
-                            'import pathlib,sys;compile(pathlib.Path(sys.argv[1]).read_bytes(),sys.argv[1],"exec")',
-                            str(tx.installed_path(args.state, tx.load_record(target, args.state)[0]))], check=True, timeout=15)
-        if args.action in ('install', 'restore', 'recover'):
-            lifecycle.execute(target, args.state, MoonrakerService(),
-                              restore=args.action == 'restore', recover=args.action == 'recover')
-        print(json.dumps({'source': tx.status(target, args.state),
-                          'service_operation': lifecycle.read_operation(args.state)}))
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        parser.exit(1, str(error) + '\n')
-
-
-if __name__ == '__main__':
-    main()

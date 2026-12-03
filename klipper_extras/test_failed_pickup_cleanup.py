@@ -21,7 +21,7 @@ class Command:
 
 
 @pytest.fixture
-def pickup(actuator_machine):
+def pickup(actuator_machine, request):
     material, objects, calls, faults, unused = actuator_machine
     material.session_id = 'session'
     material._command_generation = 0
@@ -65,7 +65,7 @@ def pickup(actuator_machine):
         name = words[0]
         args = dict(w.split('=', 1) for w in words[1:] if '=' in w)
         events.append(command.strip())
-        if options['cancel_at'] == name and calls.count('home') >= 2: material._command_generation += 1
+        if options['cancel_at'] == name and calls.count('home') >= 2: material._command_generation += 1; material._cancellation()._print_cancel_active = lambda: True
         if options['stop_at'] == name and calls.count('home') >= 2: material.printer.quick_stop_flag = True
         if options['fail_at'] == command: raise ValueError('injected movement failure')
         if name in templates:
@@ -94,9 +94,16 @@ def pickup(actuator_machine):
                 states['custom_hall']['Raw'] = 5000.
                 states['filament_switch_sensor sensor_b']['filament_detected'] = False
     objects['gcode'].run_script_from_command = execute
+    if getattr(request, 'param', False):
+        objects['openace'] = object()
+        p['openace'] = {}
+        p['wm_material']['physical_head_service'] = True
+        material._print_cancel_unresolved = lambda: False
+        material._physical_head_context = dict(owner=objects['openace'], session='session', generation=0)
     return material, saved, states, calls, faults, events, options, execute
 
 
+@pytest.mark.parametrize('pickup', [False, True], indirect=True)
 def test_supported_failed_pickup_unlocks_then_retreats_and_retires_outer_tail(pickup):
     material, saved, states, calls, faults, events, options, execute = pickup
     with pytest.raises(ValueError, match='released in its dock') as failure:

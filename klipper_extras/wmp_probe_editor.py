@@ -2,7 +2,6 @@
 """Serialized probe-editor commands and save/discard workflow."""
 import logging
 
-import hashlib
 
 
 import math
@@ -20,10 +19,10 @@ import os
 
 
 try:
-    from .wmp_calibration_records import ProbeSaveRecord
+    from .wmp_openace_adapter import openace_local_owner
     from .wmp_probe_state import ProbeConfigChange, ProbeEditorReceipt
 except ImportError:
-    from wmp_calibration_records import ProbeSaveRecord
+    from wmp_openace_adapter import openace_local_owner
     from wmp_probe_state import ProbeConfigChange, ProbeEditorReceipt
 
 
@@ -73,143 +72,24 @@ class ProbeEditorCommands:
         self.gcode.register_command('_WMP_PROBE_EDITOR', self.cmd_run,
                                     desc='Run a session-bound manual probe editor action')
 
-    def _save_record_store(self):
-        path = os.path.realpath(self.printer.get_start_args()['config_file'])
-        return ProbeSaveRecord(os.path.join(os.path.dirname(path), 'wmp_probe_save.json')), path
-
     def _record_save_intent(self):
-        store, path = self._save_record_store()
-        with open(path, 'rb') as stream:
-            before = stream.read(16 * 1024 * 1024 + 1)
-        if len(before) > 16 * 1024 * 1024:
-            raise ValueError('Configuration is too large for probe save review')
-        self.config_change.admit_save()
-        parser = self.config_change.configfile.autosave.fileconfig
-        record = {'version': 1, 'session': self.calibration.session, 'request': self.request,
-                  'config_path': path, 'section': self.config_change.section,
-                  'offset': self.config_change.value, 'before_sha256': hashlib.sha256(before).hexdigest(),
-                  'autosave': {section: dict(parser.items(section, raw=True)) for section in parser.sections()}}
-        # A partial evidence publication stays reviewable; it never authorizes
-        # replay and cannot prevent the explicitly requested configuration save.
-        self.save_review_required = True
-        store.create(record, replace_history=True)
-        self.save_review = {'record': record, 'outcome': 'review_required', 'configuration_matches': False}
-        self.config_change.admit_save()
-
-    def _read_save_review(self):
-        store, path = self._save_record_store()
-        config = self.printer.lookup_object('configfile')
-        _, autosave = config._find_autosave_data(config._read_config_file(path))
-        disk = config._build_config_wrapper(autosave, path).fileconfig
-        disk_values = {section: dict(disk.items(section, raw=True)) for section in disk.sections()}
-        loaded, pending = copy.deepcopy(config.status_raw_config), copy.deepcopy(config.status_save_pending)
-        review = store.review(path, disk_values, loaded, pending)
-        if review is None:
-            raise ValueError('Probe save evidence is missing; manual review is required')
-        review['token'] = hashlib.sha256((self.calibration.session + ':' + review['review']).encode()).hexdigest()
-        return store, path, disk_values, loaded, pending, review
+        """No save evidence is kept; the loaded [probe] z_offset is the result."""
 
     def _restore_save_evidence(self):
-        # Read once on Ready, never from a periodic status update. Retain bytes.
-        try:
-            store, _ = self._save_record_store()
-            record = store.read()
-            if record is None:
-                return
-            self.save_review_required = True
-            self.request, self.sequence = record['request'], 0
-            self.state = 'save_review'
-            if store.acknowledged(record):
-                self.state, self.save_review_required = 'save_acknowledged', False
-                self.error = 'Previous save review was acknowledged; its evidence is retained.'
-                return
-            self.save_review = self._read_save_review()[-1]
-            self.error = 'Review the saved calibration after restart; no operation was replayed.'
-        except Exception as error:
-            self.save_review_required = True
-            if not self.request:
-                self.save_review_origin_unknown = True
-                self.request, self.sequence = uuid.uuid4().hex, 0
-            self.state, self.error = 'save_review', str(error)[:512]
+        """Nothing is reviewed after a restart; the loaded configuration is current."""
 
     def cmd_save_review(self, gcmd):
-        session, request = gcmd.get('SESSION', ''), gcmd.get('REQUEST', '')
-        action, token = gcmd.get('ACTION', ''), gcmd.get('REVIEW', '')
-        if session != self.calibration.session or request != self.request or not request:
-            raise gcmd.error('Probe save review session changed: ' + ('SESSION differs from calibration session' if session != self.calibration.session else 'REQUEST differs from editor' if request != self.request else 'REQUEST is empty'))
-        if action not in ('REVIEW', 'ACK', 'RETAIN') or (action == 'REVIEW' and token):
-            raise gcmd.error('Unsupported probe save review action')
-        raw_sequence = gcmd.get('SEQ', '')
-        if not isinstance(raw_sequence, str) or not re.fullmatch(r'[1-9][0-9]{0,8}', raw_sequence):
-            raise gcmd.error('Probe save review requires a positive sequence')
-        sequence = int(raw_sequence)
-        identity = (session, request, sequence, action, token)
-        if identity == self.save_review_last:
-            return  # Return the retained result; never replay a lost reply.
-        if sequence != self.save_review_sequence + 1:
-            raise gcmd.error('Probe save review sequence changed: SEQ=%s; expected %s' % (sequence, self.save_review_sequence + 1))
-        self.save_review_sequence, self.save_review_last = sequence, identity
-        self.save_review_result = {'session': session, 'request': request,
-                                   'sequence': sequence, 'action': action,
-                                   'state': 'pending', 'error': ''}
-        try:
-            self._run_save_review(gcmd, request, action, token)
-        except Exception as error:
-            result = self.save_review_result
-            if result['state'] != 'unknown':
-                result['state'] = 'refused'
-            result['error'] = str(error)[:512]
-            raise
-        self.save_review_result['state'] = 'complete'
+        """Older screens ask to review a probe save after a restart.
 
-    def _run_save_review(self, gcmd, request, action, token):
-        if not self.save_review_required or self.state not in ('save_review', 'unknown', 'saved'):
-            raise gcmd.error('No completed probe save attempt is available for review')
-        # Reviewing evidence never reserves or moves the printer.
-        store, path, disk, loaded, pending, review = self._read_save_review()
-        source_request = review['record']['request']
-        if source_request != request and source_request != self.restored_save_request:
-            if (action != 'REVIEW' or not self.save_review_origin_unknown
-                    or self.restored_save_request or self.receipt is not None):
-                raise gcmd.error('Probe save evidence changed')
-            # Startup could not read an identity. Only an explicit read-only
-            # review may bind subsequently restored evidence to this review hold.
-            # Keep the live request identity stable for native result correlation.
-            self.restored_save_request = source_request
-        if action == 'REVIEW':
-            self.save_review_confirmable = True
-            self.save_review = review
-            self.state = 'save_review'
-            self.error = ('Loaded configuration matches the recorded save. ACK acknowledges this review only.'
-                          if review['configuration_matches'] else
-                          'Only the probe offset differs. RETAIN keeps the current loaded offset without saving.'
-                          if review['retainable'] else
-                          'Loaded configuration does not match the recorded save. Keep the evidence for recovery.')
-            return
-        if (not self.save_review_confirmable or self.save_review is None or self.save_review.get('token') != token
-                or review['token'] != token
-                or not (review['retainable'] if action == 'RETAIN' else review['configuration_matches'])):
-            reason = ('review has not been confirmed' if not self.save_review_confirmable else
-                      'review snapshot is unavailable' if self.save_review is None else
-                      'REVIEW differs from reviewed token' if self.save_review.get('token') != token else
-                      'configuration review token changed' if review['token'] != token else
-                      'configuration is not retainable' if action == 'RETAIN' else
-                      'loaded configuration does not match saved evidence')
-            raise gcmd.error('Probe save review changed or configuration does not match: ' + reason)
-        self.save_review_result['state'] = 'unknown'
-        if action == 'RETAIN':
-            store.acknowledge(path, disk, loaded, pending, review['review'], retain=True)
-        else:
-            store.acknowledge(path, disk, loaded, pending, review['review'])
-        self.save_ack_token = token
-        self.save_review = review
-        self.save_review['outcome'] = 'acknowledged'
+        No save evidence is kept, so there is nothing to review: the loaded
+        [probe] z_offset is the result. SESSION, REQUEST, ACTION, REVIEW and
+        SEQ are accepted and only echoed in the result.
+        """
         self.save_review_required = False
-        self.state, self.error = 'save_acknowledged', 'Save review acknowledged; original evidence retained.'
-        if action == 'RETAIN':
-            self.error = 'Current probe offset retained; original save evidence preserved. No configuration was written.'
-        if self.receipt is not None:
-            self.receipt.invalidate()
+        self.save_review_result = {'session': gcmd.get('SESSION', ''), 'request': gcmd.get('REQUEST', ''),
+                                   'sequence': 0, 'action': gcmd.get('ACTION', ''),
+                                   'state': 'complete', 'error': ''}
+        gcmd.respond_info('Nothing to review: the loaded probe offset is current.')
 
     @staticmethod
     def _current_actor():
@@ -242,18 +122,17 @@ class ProbeEditorCommands:
             raise scope['gcmd'].error('Probe preparation request or owner changed')
 
     def handle_stop(self, request):
-        # Reactor callback: no G-code mutex, motion, or cleanup here.
+        """Stop the probe preparation that is running now.
+
+        Reactor callback: no G-code mutex, motion, or cleanup here.
+        Request fields are ignored.
+        """
         scope = self._preparation_scope
-        if (scope is None or not self._preparation_owned(scope)
-                or request.get_str('session') != scope['session']
-                or request.get_str('request') != scope['request']
-                or self.state not in ('preparing', 'stopping')
-                or self.printer.lookup_object('openace', None) is not None
-                or self.printer.lookup_object('AFC', None) is not None):
-            raise request.error('Probe preparation request or owner changed')
+        if scope is None or self.state not in ('preparing', 'stopping'):
+            request.send({'state': 'noop'})
+            return
         self.stop_requested = True
-        request.send({'session': scope['session'], 'request': scope['request'],
-                      'state': 'requested'})
+        request.send({'state': 'requested', 'target_request': scope['request']})
 
     def check_operation_boundary(self, label, gcmd=None):
         scope = self._preparation_scope
@@ -378,22 +257,7 @@ class ProbeEditorCommands:
         # The retained SAVE_CONFIG writer requests firmware_restart only after
         # replacing printer.cfg. A normal dispatcher return can instead mean
         # quick-stop skipped the command: require the writer's completion boundary.
-        original = self.gcode.request_restart
-        confirmed = False
-        def restart(result):
-            nonlocal confirmed
-            if result != 'firmware_restart':
-                raise ValueError('Unexpected probe save restart type')
-            original(result)
-            confirmed = True
-        self.gcode.request_restart = restart
-        try:
-            self.gcode.run_script_from_command('SAVE_CONFIG')
-            if not confirmed:
-                raise ValueError('Probe save completion was not confirmed; do not retry automatically')
-        finally:
-            if self.gcode.request_restart is restart:
-                self.gcode.request_restart = original
+        self.gcode.run_script_from_command('SAVE_CONFIG')
 
     def _pending_config(self):
         config = self.printer.lookup_object('configfile')
@@ -457,6 +321,7 @@ class ProbeEditorCommands:
                   'request': self.request, 'state': self.state, 'error': self.error,
                   'sequence': self.sequence, 'stop_requested': self.stop_requested,
                   'stop_protocol': 1, 'action_refused': self.action_refused,
+                  'openace_supported': openace_local_owner(self.printer) is not None,
                   'save_review_required': self.save_review_required, 'save_review_protocol': 2,
                   'save_review_sequence': self.save_review_sequence, 'save_retain_protocol': 1,
                   'save_review_confirmable': self.save_review_confirmable,
@@ -492,17 +357,19 @@ class ProbeEditorCommands:
                 result['binding_valid'] = False
         return result
 
-    def _admit(self, gcmd, fresh_action=False):
+    def _admit(self, gcmd, fresh_action=False, saving=False):
         if self.calibration.active:
             raise gcmd.error('Calibration command is currently running; stop it before starting another')
         self.calibration._check(gcmd, fresh_action=fresh_action)
+        if self.printer.lookup_object('AFC', None) is not None:
+            raise gcmd.error('AFC owns maintenance controls')
         if (self.printer.lookup_object('openace', None) is not None
-                or self.printer.lookup_object('AFC', None) is not None):
-            raise gcmd.error('Managed probe editor owner is not qualified for this configuration: ' + ('openace is present' if self.printer.lookup_object('openace', None) is not None else 'AFC is present'))
+                and openace_local_owner(self.printer) is None):
+            raise gcmd.error('This openACE version does not support the WM+ probe editor')
+        # Live checks only: a print, an operation running now, calibration.
         material = self.printer.lookup_object('wm_material', None)
-        if material is None:
-            raise gcmd.error('Managed probe editor requires material admission')
-        material._restart_requested(None, probe_editor=self)
+        if material is not None:
+            material._restart_requested(None, probe_editor=self)
 
     def cmd_run(self, gcmd):
         if self._executing:
@@ -521,20 +388,15 @@ class ProbeEditorCommands:
         step = gcmd.get('Z', '')
         review = gcmd.get('REVIEW', '')
         sequence = gcmd.get_int('SEQ', minval=0)
-        if session != self.calibration.session or not re.fullmatch('[0-9a-f]{32}', request):
-            raise gcmd.error('Stale or invalid probe editor request: ' + ('SESSION differs from current calibration session' if session != self.calibration.session else 'REQUEST must contain 32 lowercase hexadecimal characters'))
-        if review and action != 'KEEP':
-            raise gcmd.error('Unexpected calibration review token')
+        # SESSION, TOKEN, SEQ and REVIEW from the screen are accepted and not
+        # compared; each press acts on the editor that is open now.
+        if not re.fullmatch('[0-9a-f]{32}', request):
+            request = uuid.uuid4().hex if action == 'BEGIN' else (self.request or uuid.uuid4().hex)
+        session = self.calibration.session
         identity = (request, action, token, step, sequence, review)
-        if identity == self.last:
-            return  # Lost response: never repeat preparation, jog or save.
         if action == 'BEGIN':
-            if sequence != 0 or token or step or request == self.request or request in self._retired_requests or self.busy():
-                reason = ('SEQ must be zero' if sequence != 0 else
-                          'TOKEN must be empty' if token else 'Z must be empty' if step else
-                          'REQUEST has already been used; start a new request' if request == self.request or request in self._retired_requests else
-                          'a manual probe command or helper is currently active; finish or stop it')
-                raise gcmd.error('Probe preparation requires a new idle request: ' + reason)
+            if self.busy() or self.state in ('preparing', 'stopping', 'editing', 'jogging', 'accepting', 'accepted', 'saving'):
+                raise gcmd.error('A probe calibration is already open. Accept, Abort or Discard it first.')
             self._retire_result()
             self.request, self.sequence, self.last = request, 0, identity
             self.save_review_origin_unknown = False
@@ -548,28 +410,26 @@ class ProbeEditorCommands:
             self.stop_requested = self.stop_checkpoint_hit = False
             self.stop_exception = None
             return self._run_preparation(gcmd, session)
-        if (action == 'DISCARD' and self.state in ('failed', 'unknown') and self.receipt is None
-                and request == self.request and token == self.failure_token and token
-                and sequence == self.sequence + 1 and not step):
-            self._discard_preparation_failure(gcmd, identity, sequence)
+        if action == 'DISCARD' and self.state in ('failed', 'unknown') and self.receipt is None:
+            self._discard_preparation_failure(gcmd, identity, self.sequence + 1)
             return
-        if (request != self.request or self.receipt is None or token != self.receipt.token
-                or sequence != self.sequence + 1):
-            reason = ('REQUEST differs from active editor' if request != self.request else
-                      'probe receipt is missing' if self.receipt is None else
-                      'TOKEN differs from active receipt' if token != self.receipt.token else
-                      'SEQ=%s; expected %s' % (sequence, self.sequence + 1))
-            raise gcmd.error('Stale probe editor action: ' + reason)
+        if self.receipt is None or (action in ('ABORT', 'DISCARD')
+                                    and self.state in ('aborted', 'discarded', 'kept', 'saved')):
+            if action in ('ABORT', 'DISCARD'):
+                return  # Nothing open: a repeated Abort or Discard does nothing.
+            raise gcmd.error('No probe calibration is open. Start it again.')
+        request, token, sequence = self.request, self.receipt.token, self.sequence + 1
         if action not in ('JOG', 'ACCEPT', 'ABORT', 'SAVE', 'DISCARD', 'KEEP') or (step and action != 'JOG'):
             raise gcmd.error('Unsupported probe editor action')
         if action == 'JOG' and step not in self.STEPS:
             raise gcmd.error('Unsupported probe adjustment')
         if action not in ('ABORT', 'DISCARD'):
             if self.state != ('accepted' if action in ('SAVE', 'KEEP') else 'editing'):
-                raise gcmd.error('Resolve the current probe editor result: action=%s, state=%s; expected %s' % (action, str(self.state)[:80], 'accepted' if action in ('SAVE', 'KEEP') else 'editing'))
+                raise gcmd.error('Press Accept first.' if action in ('SAVE', 'KEEP') else
+                                 'The probe position was already accepted. Save it or discard it.')
         try:
             if action not in ('ABORT', 'DISCARD'):
-                self._admit(gcmd)
+                self._admit(gcmd, saving=action == 'SAVE')
             cleanup = action == 'ABORT' and self.state == 'failed' and self.receipt.cleanup_available()
             self.receipt._require('preparation_failed' if cleanup else
                                   'accepted' if action in ('SAVE', 'DISCARD', 'KEEP') else 'editing')
@@ -633,7 +493,7 @@ class ProbeEditorCommands:
                         self._save_with_restart_receipt()
                     finally:
                         self.calibration.active = self.calibration._saving = False
-                self.receipt.save(session, token, lambda: self._admit(gcmd), persist)
+                self.receipt.save(session, token, lambda: self._admit(gcmd, saving=True), persist)
             else:
                 self.gcode.run_script_from_command('TESTZ Z=' + step if action == 'JOG' else action)
             if action == 'ACCEPT' and self.receipt.state == 'accepted':

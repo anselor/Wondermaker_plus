@@ -16,7 +16,9 @@ def test_brief_sensor_empty_does_not_revoke_confirmed_load(filament_check):
     obj._loaded_filament_status(11.)
     obj._loaded_filament_status(11.3)
     sensor.detected = True
-    assert obj._loaded_filament_status(11.4)['h2']['state'] == 'empty'
+    # The recorded load is gone; at idle the sensor alone reads as loaded.
+    assert obj._loaded_filament_status(11.4)['h2']['state'] == 'loaded'
+    assert obj._filament_state()._load_filament_flags()['h2'] is False
 
 
 def test_existing_profile_missing_presence_is_adopted_once(service_material):
@@ -24,7 +26,8 @@ def test_existing_profile_missing_presence_is_adopted_once(service_material):
     state['filament_switch_sensor filament2']['filament_detected'] = True
     assert obj._loaded_filament_status(1)['h2']['state'] == 'loaded'
     obj._set_filament_loaded('h2', False)
-    assert obj._loaded_filament_status(2)['h2']['state'] == 'empty'
+    assert obj._loaded_filament_status(2)['h2']['state'] == 'loaded'  # idle sensor reading
+    assert obj._filament_state()._load_filament_flags()['h2'] is False
 
 
 def test_presence_write_failure_keeps_observation_without_poll_retries(filament_check, monkeypatch):

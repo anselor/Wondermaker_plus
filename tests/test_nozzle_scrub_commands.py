@@ -526,7 +526,7 @@ def test_reset_cooldown_failure_is_a_command_error():
     assert runner.attempt_status()['request'] == 'b' * 32
     assert runner.attempt_status()['state'] == 'refused'
     assert not runner.active
-    with pytest.raises(RuntimeError, match='already stopped'):
+    with pytest.raises(RuntimeError, match='Calibration stopped'):
         bound(runner, 'M400', 'b', 1)
 
 
@@ -555,24 +555,6 @@ def test_reset_keeps_heater_whose_cooldown_failed_for_the_next_attempt():
     assert printer.heaters['extruder1'].target_temp == 0.
     gcode.fail_on = None
     bound(runner, 'M400', 'c', 0)
-    assert printer.heaters['extruder'].target_temp == 0.
-    assert runner.nozzle_scrub.heated == set()
-
-
-def test_failure_keeps_heater_whose_cooldown_failed_for_a_later_reset():
-    printer, gcode, runner = setup()
-    runner._heater_ownership = None
-    bound(runner, '_WMP_SCRUB_HEAT T=0', 'a', 0)
-    bound(runner, '_WMP_SCRUB_HEAT T=1', 'a', 1)
-    gcode.fail_on = 'SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0'
-    with pytest.raises(RuntimeError, match='out of order'):
-        bound(runner, 'M400', 'a', 5)
-    assert runner.attempt_status()['state'] == 'failed'
-    assert runner.nozzle_scrub.heated == {'extruder'}
-    assert printer.heaters['extruder'].target_temp == 160.
-    assert printer.heaters['extruder1'].target_temp == 0.
-    gcode.fail_on = None
-    bound(runner, 'M400', 'b', 0)
     assert printer.heaters['extruder'].target_temp == 0.
     assert runner.nozzle_scrub.heated == set()
 
@@ -613,3 +595,31 @@ def test_tool_probe_helper_without_vendor_probe_is_not_installed(monkeypatch):
     assert printer.lookup_object('tools_calibrate') is None
     assert module.wmp_tool_probe.install(printer) is False
     assert callbacks == [recovery._motor_state]
+
+
+@pytest.mark.parametrize('condition', ['paused', 'printing', 'unknown_head'])
+def test_guarded_clearance_refuses_before_motion(condition):
+    printer, gcode, calibration = setup()
+    recovery = module.BottomZ.__new__(module.BottomZ)
+    recovery.printer = printer
+    recovery.calibration = calibration
+    recovery.active = False
+    ticket = 'c' * 32
+    recovery.clearance = {'ticket': ticket, 'sequence': 0, 'state': 'blocked', 'raised_mm': 0.}
+    printer.objects['wm_material'] = SimpleNamespace(
+        _material_operation_active=lambda _: False,
+        _attachment=lambda _: {'state': 'unknown'},
+    )
+    printer.objects['toolhead'] = SimpleNamespace(
+        get_status=lambda _: pytest.fail('Clearance incorrectly reached motion preflight'),
+    )
+    if condition == 'paused':
+        printer.objects['pause_resume'] = SimpleNamespace(get_status=lambda _: {'is_paused': True})
+    elif condition == 'printing':
+        printer.objects['print_stats'] = SimpleNamespace(get_status=lambda _: {'state': 'printing'})
+    reason = 'No head is mounted' if condition == 'unknown_head' else 'Wait until the printer is idle'
+    command = Command('_WMP_RAISE_BED_CLEARANCE', TICKET=ticket, SEQUENCE=0, CONFIRM='1')
+    with pytest.raises(RuntimeError, match=reason):
+        recovery.cmd_raise_clearance(command)
+    assert recovery.clearance['sequence'] == 0 and recovery.clearance['state'] == 'blocked'
+    assert not printer.shutdown and not gcode.sent

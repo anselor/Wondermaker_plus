@@ -17,24 +17,22 @@ def harness(tmp_path_factory):
     src.write_text('#define WMP_RECOVERYFIX_TEST\n#include "' + str(SOURCE) + '"\n' + r'''
 #include <assert.h>
 static int starts, loads, write_new;
-static int selections, accept_selection = 1;
+static int checkpoint_selections, accept_checkpoint;
 static int reviews, accept_review = 1;
 static int ready_state;
 static int fake_ready(unsigned version) { assert(version == 1); return ready_state; }
 static int fake_review(unsigned version, unsigned reason) {
-    assert(version == 1 && (reason == 1 || reason == 2));
+    assert(version == 1 && reason == 1);
     reviews++; return accept_review;
 }
 static char selected_file[256] = "nested/part.gcode";
 static int fake_selection(unsigned version, const char *file, const char *checkpoint,
                           const char *checkpoint_hash, const char *job_hash) {
-    assert(version == 1 && !strcmp(file, "nested/part.gcode"));
-    assert(!strcmp(checkpoint, "plr_dataB.ini"));
-    assert(strlen(checkpoint_hash) == 16 && strlen(job_hash) == 16);
-    selections++; return accept_selection;
+    assert(version == 2 && file[0] && !checkpoint[0] && !checkpoint_hash[0] && !job_hash[0]);
+    checkpoint_selections++;
+    return accept_checkpoint;
 }
 
-static const char *change_material;
 static const char *fake_string(const void *p) { return p; }
 static void fake_start(void) { starts++; }
 static void fake_load(void *p) { (void)p; loads++; }
@@ -44,7 +42,6 @@ static void put(const char *path, const char *value) {
 static void fake_writer(void *name, double z, int pos, double e) {
     assert(z == 4.8 && pos == 185865 && e == 8.9);
     if (write_new) put(name, "[plr_data]\nlast_z=4.8\nlast_file_pos=185865\n");
-    if (change_material) put(change_material, "{\"id\":\"changed-during-write\"}");
 }
 int main(int argc, char **argv) {
     assert(argc == 3);
@@ -63,113 +60,101 @@ int main(int argc, char **argv) {
     }
     initialize(); /* Host executable must not match/patch. */
     assert(!chdir(argv[2]));
-    char job[PATH_MAX]; assert(snprintf(job, sizeof job, "%s/job.json", argv[2]) > 0);
-    assert(!setenv("WMP_RECOVERY_JOB_PATH", job, 1));
-    struct material_binding required_binding;
-    assert(!setenv("WMP_RECOVERY_JOB_REQUIRED", "1", 1));
-    assert(!material_binding(&required_binding)); /* no unmanaged downgrade */
-    assert(!unsetenv("WMP_RECOVERY_JOB_REQUIRED"));
     char name[] = "plr_dataB.ini", marker[PATH_MAX]; uint64_t hash;
     assert(marker_path(name, marker, sizeof marker));
     string_data = fake_string; original_writer = fake_writer;
     original_loader = fake_load; original_start = fake_start;
     selected_file_string = selected_file; test_managed_selection = fake_selection;
-    if (!strcmp(argv[1], "unready-legacy")) {
-        test_managed_ready = fake_ready; ready_state = 0;
-        active_profile = &profiles[0]; /* verified 1.1.08: no native UI */
-        put(name, "[plr_data]\nlast_z=4.8\nlast_file_pos=185865\n");
-        assert(stamp_record(name)); load_checkpoint(name); start_recovery();
-        assert(starts == 1 && selections == 0);
-        active_profile = &profiles[1]; start_recovery(); assert(starts == 2);
-        active_profile = &profiles[2]; start_recovery(); assert(starts == 2);
-        active_profile = &profiles[0];
-        assert(!setenv("WMP_RECOVERY_JOB_REQUIRED", "1", 1)); start_recovery(); assert(starts == 2);
-        assert(!unsetenv("WMP_RECOVERY_JOB_REQUIRED"));
-        put(job, "{\"version\":1,\"state\":\"committed\",\"id\":\"job-a\"}");
-        assert(stamp_record(name)); load_checkpoint(name); start_recovery(); assert(starts == 2 && selections == 0);
-        ready_state = 1; start_recovery(); assert(starts == 2 && selections == 1);
+    /* A job record left by an earlier build plays no part. */
+    put("wmp_recovery_job.json", "{\"version\":1,\"state\":\"committed\",\"id\":\"job-a\"}");
+    if (!strcmp(argv[1], "single-checkpoint")) {
+        active_profile = &profiles[2];
+        accept_checkpoint = 1;
+        start_recovery();
+        assert(checkpoint_selections == 1 && starts == 0);
         return 0;
     }
-    if (!strcmp(argv[1], "missing-managed-job")) {
-        test_managed_review = fake_review;
+    if (!strcmp(argv[1], "stock-fallback")) {
+        /* Without a ready WM+ screen every reviewed client continues from a
+         * verified record through stock preparation. */
+        test_managed_ready = fake_ready; ready_state = 0;
         put(name, "[plr_data]\nlast_z=4.8\nlast_file_pos=185865\n");
-        assert(stamp_record(name)); /* old coordinate-only record */
+        assert(stamp_record(name)); load_checkpoint(name);
+        for (int i = 0; i < 3; i++) {
+            active_profile = &profiles[i]; start_recovery(); assert(starts == i + 1);
+        }
+        test_managed_selection = NULL;
+        start_recovery(); assert(starts == 4);
+        /* A ready WM+ screen owns Continue. */
+        test_managed_selection = fake_selection; ready_state = 1; accept_checkpoint = 1;
+        start_recovery(); assert(starts == 4 && checkpoint_selections == 1);
+        return 0;
+    }
+    if (!strcmp(argv[1], "receiver-refuses")) {
+        test_managed_review = fake_review;
+        active_profile = &profiles[2];
+        put(name, "[plr_data]\nlast_z=4.8\nlast_file_pos=185865\n");
+        assert(stamp_record(name));
         struct stat marker_info; assert(!stat(marker, &marker_info));
         assert((marker_info.st_mode & 0777) == 0644);
         load_checkpoint(name);
-        start_recovery(); assert(starts == 0 && selections == 0);
-        assert(reviews == 1);
-        assert(!setenv("WMP_RECOVERY_JOB_REQUIRED", "0", 1));
-        start_recovery(); assert(starts == 0 && selections == 0);
-        accept_selection = 0; /* receiver exists even if its runtime is unavailable */
+        /* A present receiver that refuses never hands Continue to stock. */
+        start_recovery(); assert(starts == 0 && checkpoint_selections == 1 && reviews == 1);
         accept_review = 0;
-        start_recovery(); assert(starts == 0 && selections == 0);
-        assert(verify_record(name, &hash, NULL)); /* preserve the original evidence */
+        start_recovery(); assert(starts == 0 && checkpoint_selections == 2 && reviews == 2);
+        selected_file[0] = 0;
+        start_recovery(); assert(starts == 0 && checkpoint_selections == 2 && reviews == 3);
+        strcpy(selected_file, "nested/part.gcode");
+        assert(verify_record(name, &hash)); /* the record is untouched */
         test_managed_selection = NULL; /* coordinate-fix-only installation */
-        start_recovery(); assert(starts == 1 && selections == 0);
-        assert(!setenv("WMP_RECOVERY_JOB_REQUIRED", "1", 1));
-        start_recovery(); assert(starts == 1 && selections == 0);
+        start_recovery(); assert(starts == 1);
         return 0;
     }
-    if (!strcmp(argv[1], "material")) {
+    if (!strcmp(argv[1], "legacy-marker")) {
+        char body[160];
         put(name, "[plr_data]\nlast_z=4.8\nlast_file_pos=185865\n");
-        assert(stamp_record(name));
-        put(job, "{\"version\":1,\"state\":\"committed\",\"id\":\"job-a\"}");
-        /* A legacy coordinate-only marker cannot authorize a managed job. */
-        assert(!verify_record(name, &hash, NULL));
-        assert(stamp_record(name)); assert(verify_record(name, &hash, NULL));
-        load_checkpoint(name); start_recovery(); assert(starts == 0 && selections == 1);
-        put(job, "{\"version\":1,\"state\":\"committed\",\"id\":\"job-b\"}");
-        assert(!verify_record(name, &hash, NULL));
-        start_recovery(); assert(starts == 0 && selections == 1);
-        /* Same coordinates and new sidecar still require reloading job binding. */
-        assert(stamp_record(name)); assert(verify_record(name, &hash, NULL));
-        start_recovery(); assert(starts == 0 && selections == 1);
-        load_checkpoint(name); start_recovery(); assert(starts == 0 && selections == 2);
-        test_managed_selection = NULL; start_recovery(); assert(starts == 0 && selections == 2);
-        test_managed_selection = fake_selection;
-        selected_file_string = NULL; start_recovery(); assert(starts == 0 && selections == 2);
-        selected_file_string = selected_file;
-        selected_file[0] = 0; start_recovery(); assert(starts == 0 && selections == 2);
-        strcpy(selected_file, "different.gcode"); start_recovery(); assert(starts == 0 && selections == 2);
-        strcpy(selected_file, "nested/part.gcode");
-        accept_selection = 0; start_recovery(); assert(starts == 0 && selections == 3);
-        selections = 2; accept_selection = 1;
-        put(name, "[plr_data]\nlast_z=5.0\nlast_file_pos=190000\n");
-        write_new = 1; change_material = job;
-        save_checkpoint(name, 4.8, 185865, 8.9);
-        assert(!verify_record(name, &hash, NULL));
-        change_material = NULL;
-        assert(stamp_record(name)); assert(verify_record(name, &hash, NULL));
-        unlink(job); assert(!verify_record(name, &hash, NULL));
-        start_recovery(); assert(starts == 0 && selections == 2);
-        put(job, "");
-        assert(!stamp_record(name));
-        unlink(job); assert(!mkdir(job, 0700)); assert(!stamp_record(name));
-        assert(!rmdir(job));
-        assert(!symlink(name, job)); assert(!stamp_record(name)); assert(!unlink(job));
-        put(marker, ""); assert(!verify_record(name, &hash, NULL));
+        assert(file_hash(name, &hash));
+        /* Markers from builds that bound a job record still prove coordinates. */
+        snprintf(body, sizeof body, LEGACY_MATERIAL_FORMAT " %016llx %016llx\n",
+                 (unsigned long long)hash, 0x1234ULL);
+        put(marker, body); assert(verify_record(name, &hash));
+        test_managed_selection = NULL;
+        load_checkpoint(name); start_recovery(); assert(starts == 1);
+        snprintf(body, sizeof body, LEGACY_MATERIAL_FORMAT " %016llx\n", (unsigned long long)hash);
+        put(marker, body); assert(!verify_record(name, &hash));
+        snprintf(body, sizeof body, LEGACY_MATERIAL_FORMAT " %016llx zz\n", (unsigned long long)hash);
+        put(marker, body); assert(!verify_record(name, &hash));
+        snprintf(body, sizeof body, FORMAT " %016llx %016llx\n", (unsigned long long)hash, 1ULL);
+        put(marker, body); assert(!verify_record(name, &hash));
+        snprintf(body, sizeof body, LEGACY_MATERIAL_FORMAT " %016llx %016llx\n",
+                 (unsigned long long)hash + 1, 0x1234ULL);
+        put(marker, body); assert(!verify_record(name, &hash));
+        /* A new write replaces the legacy marker with the current format. */
+        write_new = 1; put(name, "[plr_data]\nlast_z=5.0\nlast_file_pos=190000\n");
+        save_checkpoint(name, 4.8, 185865, 8.9); assert(verify_record(name, &hash));
+        FILE *f = fopen(marker, "r"); assert(f); assert(fgets(body, sizeof body, f)); fclose(f);
+        assert(!strncmp(body, FORMAT " ", strlen(FORMAT) + 1));
         return 0;
     }
     test_managed_selection = NULL; /* legacy coordinate-fix-only mode */
     put(name, "[plr_data]\nlast_z=4.29526\nlast_file_pos=185865\n");
-    assert(!verify_record(name, &hash, NULL));
+    assert(!verify_record(name, &hash));
     load_checkpoint(name); start_recovery(); assert(starts == 0 && loads == 1);
     /* A no-op writer cannot bless untouched legacy coordinates. */
     save_checkpoint(name, 4.8, 185865, 8.9);
-    assert(!verify_record(name, &hash, NULL));
+    assert(!verify_record(name, &hash));
     /* An actual corrected write is marked and can be selected/resumed. */
     write_new = 1; save_checkpoint(name, 4.8, 185865, 8.9);
-    assert(verify_record(name, &hash, NULL));
+    assert(verify_record(name, &hash));
     start_recovery(); assert(starts == 0); /* cached legacy data is invalid */
     load_checkpoint(name); start_recovery(); assert(starts == 1);
     /* Stock overwrite, changed position, or partial file invalidates marker. */
     put(name, "[plr_data]\nlast_z=4.29526\nlast_file_pos=185865\n");
-    assert(!verify_record(name, &hash, NULL)); start_recovery(); assert(starts == 1);
-    put(name, ""); assert(!verify_record(name, &hash, NULL));
+    assert(!verify_record(name, &hash)); start_recovery(); assert(starts == 1);
+    put(name, ""); assert(!verify_record(name, &hash));
     put(name, "[plr_data]\nlast_z=4.8\nlast_file_pos=185865\n");
-    put(marker, "WMP-RAW-XYZ-1 0\n"); assert(!verify_record(name, &hash, NULL));
-    assert(stamp_record(name)); assert(verify_record(name, &hash, NULL));
+    put(marker, "WMP-RAW-XYZ-1 0\n"); assert(!verify_record(name, &hash));
+    assert(stamp_record(name)); assert(verify_record(name, &hash));
     load_checkpoint(name);
     /* Even a newly valid record requires reloading the cached client state. */
     put(name, "[plr_data]\nlast_z=5.0\nlast_file_pos=190000\n");
@@ -178,7 +163,7 @@ int main(int argc, char **argv) {
     char malformed[160];
     assert(file_hash(name, &hash));
     snprintf(malformed, sizeof malformed, FORMAT " %016llx garbage\n", (unsigned long long)hash);
-    put(marker, malformed); assert(!verify_record(name, &hash, NULL));
+    put(marker, malformed); assert(!verify_record(name, &hash));
     unlink(marker); start_recovery(); assert(starts == 2);
     return 0;
 }
@@ -193,8 +178,8 @@ def test_checkpoint_format_and_cached_state_guard(harness, tmp_path):
     subprocess.run([str(harness), 'exercise', str(tmp_path)], check=True)
 
 
-def test_checkpoint_material_binding_and_cached_job_guard(harness, tmp_path):
-    subprocess.run([str(harness), 'material', str(tmp_path)], check=True)
+def test_markers_from_job_binding_builds_still_verify(harness, tmp_path):
+    subprocess.run([str(harness), 'legacy-marker', str(tmp_path)], check=True)
 
 
 @pytest.mark.parametrize('version,changed_address', [
@@ -280,8 +265,8 @@ def test_1113_recovery_coordinate_sources_still_need_conversion():
         assert data[address:address + 12].hex() == 'a00007d000801191' + load
 
 
-def test_managed_receiver_blocks_legacy_fallback_without_job_or_environment(harness, tmp_path):
-    subprocess.run([str(harness), 'missing-managed-job', str(tmp_path)], check=True)
+def test_present_receiver_keeps_continue_even_when_it_refuses(harness, tmp_path):
+    subprocess.run([str(harness), 'receiver-refuses', str(tmp_path)], check=True)
 
 
 @pytest.mark.parametrize('version', ['1.1.08', '1.1.12', '1.1.13'])
@@ -298,5 +283,9 @@ def test_selected_filename_uses_verified_nonexported_stock_global(harness, versi
     assert address == int(entry[1], 16) and entry[2:4] == ['32', 'OBJECT']
 
 
-def test_exported_unready_receiver_does_not_claim_legacy_ownership(harness, tmp_path):
-    subprocess.run([str(harness), 'unready-legacy', str(tmp_path)], check=True)
+def test_recovery_falls_back_to_stock_without_a_ready_receiver(harness, tmp_path):
+    subprocess.run([str(harness), 'stock-fallback', str(tmp_path)], check=True)
+
+
+def test_single_checkpoint_selection_does_not_require_native_checkpoint_files(harness, tmp_path):
+    subprocess.run([str(harness), 'single-checkpoint', str(tmp_path)], check=True)

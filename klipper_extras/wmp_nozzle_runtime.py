@@ -97,8 +97,9 @@ class NozzleRuntime:
         # Called only by the saving command or the timer under the gcode mutex.
         for name, diameter in list(self.pending.items()):
             try:
-                if self.saved(name) != diameter:
-                    raise ValueError('Saved nozzle settings changed before application; reopen the editor')
+                # Apply what is saved now, even if it changed after the edit.
+                diameter = self.saved(name)
+                self.pending[name] = diameter
                 changes = self.prepare(name, diameter)
                 self.printer.lookup_object('toolhead').flush_step_generation()
                 extruder = self.printer.lookup_object(name)

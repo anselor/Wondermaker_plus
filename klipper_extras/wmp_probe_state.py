@@ -52,23 +52,21 @@ class ProbeConfigChange:
             raise ValueError('Pending probe offset changed; explicit review required')
 
     def admit_save(self):
-        self._unchanged()
-        # SAVE_CONFIG writes all pending settings, not just this editor's value.
-        previous_offset = {self.section: {'z_offset': self.old_value}}
-        if self.old_pending not in ({}, previous_offset) or self.configfile.status_save_pending != {self.section: {'z_offset': self.value}}:
-            raise ValueError('Other pending calibration changes require review before saving')
+        # SAVE_CONFIG saves every pending change (stock behaviour), including
+        # a newer offset; only an offset that would drive the nozzle into the
+        # bed is refused.
         check_probe_offset(self.configfile, self.configfile.autosave.fileconfig)
 
     def _discard_plan(self):
-        self._unchanged()
         configfile, section = self.configfile, self.section
         pending = copy.deepcopy(configfile.status_save_pending)
-        owned = pending[section]
+        owned = pending.get(section) or {}
+        pending[section] = owned
         previous = self.old_pending.get(section, {})
         if previous is None:
-            if set(owned) != {'z_offset'}:
-                raise ValueError('Pending probe section changed; explicit review required')
-            pending[section] = None
+            owned.pop('z_offset', None)
+            if not owned:
+                pending[section] = None
         else:
             if 'z_offset' in previous:
                 owned['z_offset'] = previous['z_offset']
@@ -103,10 +101,8 @@ class ProbeConfigChange:
             return None
         return {'accepted_offset': self.value, 'current_offset': current, 'review': review}
 
-    def admit_keep(self, review):
-        current = self.conflict_review()
-        if current is None or current['review'] != review:
-            raise ValueError('Pending calibration changed; review it again before keeping it')
+    def admit_keep(self, review=None):
+        """Keep releases the editor and leaves the newer value; nothing to check."""
 
     def keep(self, review):
         self.admit_keep(review)
@@ -275,9 +271,7 @@ class ProbeEditorReceipt:
             raise ValueError('Probe editor is ' + self.state)
 
     def save(self, session, token, admit, persist):
-        # Retire before dispatch: a lost reply must not cause a second write.
-        if session != self.session or token != self.token:
-            raise ValueError('Stale probe editor save request')
+        # session and token are not compared; the open editor is saved.
         self._require('accepted')
         admit()
         self._require('accepted')

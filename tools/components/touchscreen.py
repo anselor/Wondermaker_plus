@@ -19,7 +19,7 @@ PASS = os.environ.get("WMP_PASS")
 STAGE = "/tmp/wondermaker_plus"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PAYLOAD = ["device", "scripts"]
+PAYLOAD = ["device"]
 
 
 
@@ -114,7 +114,6 @@ def upload(c):
                     sftp.put(str(local), remote)
                 n += 1
     sftp.close()
-    run(c, "chmod +x %s/scripts/*.sh" % stage, stream=False)
     print("uploaded %d files to %s" % (n, stage))
     return stage
 
@@ -167,9 +166,6 @@ def install(ctx):
     journal = '/opt/wondermaker_plus-transactions/'+uuid.uuid4().hex+'.json'
     print('Touchscreen transaction journal: '+journal)
     receipt = {'kind': 'touchscreen-transaction', 'journal': journal}
-    installer = getattr(getattr(ctx, 'rollback_backend', None), 'journal', None)
-    if installer is not None:
-        installer.prepare_component(NAME, receipt)
     try:
         result = transaction_result(checks.remote(ctx, transaction_code('install', stage, journal), sudo=True, quiet=True))
     except Exception as error:
@@ -196,6 +192,10 @@ def preflight_uninstall(ctx):
         raise ctx.DeployError('Touchscreen removal checks are unconfirmed')
 
 
+def recover(ctx, journal):
+    rollback(ctx, {'kind': 'touchscreen-transaction', 'journal': journal})
+
+
 def uninstall(ctx):
     import preflight as checks
     journal = '/opt/wondermaker_plus-transactions/uninstall.json'
@@ -214,3 +214,9 @@ def status(ctx):
            "curl -sf -m5 -o /dev/null -w 'nginx    %{http_code}\\n' "
            "http://127.0.0.1/wmp-screen/; "
            "curl -sf -m5 http://127.0.0.1:7125/server/webcams/list", sudo=True)
+
+
+def cleanup(ctx, action):
+    """Remove this component's attempt state and WM+ leftovers ('install'), or its baseline ('uninstall')."""
+    import printer_cleanup
+    return printer_cleanup.run(ctx, NAME, action)

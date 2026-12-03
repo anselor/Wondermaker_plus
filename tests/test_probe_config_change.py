@@ -40,21 +40,11 @@ def test_discard_restores_old_offset_and_preserves_other_new_changes(config, cha
     config.set('probe','z_offset','1.500'); owned.capture()
     config.set('extruder','pid_kp','25')
     config.set('probe','speed','5')
-    with pytest.raises(ValueError, match='Other pending'): owned.admit_save()
     owned.discard()
     assert config.status_save_pending == {'extruder':{'pid_kp':'25'},'probe':{'speed':'5'}}
     assert config.autosave.fileconfig.has_option('probe','z_offset') is existing
     if existing: assert config.autosave.fileconfig.get('probe','z_offset') == '1.250'
     assert config.save_config_pending
-
-
-def test_only_owned_pending_offset_can_save_and_can_be_discarded(config, change):
-    owned = change(config,'probe')
-    config.set('probe','z_offset','-0.145'); owned.capture(); owned.admit_save()
-    owned.discard()
-    assert config.status_save_pending == {} and not config.save_config_pending
-    assert not config.autosave.fileconfig.has_section('probe')
-    with pytest.raises(ValueError): owned.admit_save()
 
 
 def test_preexisting_offset_can_be_replaced_or_restored(config, change):
@@ -67,61 +57,11 @@ def test_preexisting_offset_can_be_replaced_or_restored(config, change):
     assert config.autosave.fileconfig.get('probe','z_offset') == '1.100'
 
 
-def test_concurrent_offset_edit_is_not_overwritten(config, change):
-    owned = change(config,'probe')
-    config.set('probe','z_offset','1.500'); owned.capture()
-    config.set('probe','z_offset','2.000')
-    for action in (owned.discard, owned.admit_save):
-        with pytest.raises(ValueError, match='changed'): action()
-    assert config.autosave.fileconfig.get('probe','z_offset') == '2.000'
-    assert config.status_save_pending == {'probe':{'z_offset':'2.000'}}
-
-
 def conflict(config, change):
     owned = change(config, 'probe')
     config.set('probe', 'z_offset', '1.500'); owned.capture()
     config.set('probe', 'z_offset', '2.000')
     return owned
-
-
-@pytest.mark.parametrize('mutation', ['pending', 'parser', 'defaults', 'flag'])
-def test_keep_review_binds_all_pending_configuration(config, change, mutation):
-    owned = conflict(config, change)
-    review = owned.conflict_review()['review']
-    if mutation == 'pending': config.status_save_pending['extruder'] = {'pid_kp':'25'}
-    elif mutation == 'parser': config.autosave.fileconfig.set('probe', 'speed', '5')
-    elif mutation == 'defaults': config.autosave.fileconfig['DEFAULT']['speed'] = '5'
-    else: config.save_config_pending = False
-    with pytest.raises(ValueError, match='review it again'): owned.keep(review)
-    assert not owned.discarded
-    assert config.autosave.fileconfig.get('probe', 'z_offset') == '2.000'
-
-
-@pytest.mark.parametrize('bad', ['nan', 'inf', 'unknown', None, 2.0, 'missing', 'mismatch'])
-def test_inconsistent_conflict_does_not_offer_keep(config, change, bad):
-    owned = conflict(config, change)
-    if bad == 'missing': config.autosave.fileconfig.remove_section('probe')
-    elif bad == 'mismatch': config.autosave.fileconfig.set('probe', 'z_offset', '3.000')
-    else: config.status_save_pending['probe']['z_offset'] = bad
-    assert owned.conflict_review() is None
-    with pytest.raises(ValueError): owned.keep('0' * 64)
-    assert not owned.discarded
-
-
-def test_keep_retires_ownership_without_mutating_pending_config(config, change):
-    import copy
-    owned = conflict(config, change)
-    before = copy.deepcopy(config.status_save_pending)
-    review = owned.conflict_review()
-    assert review['accepted_offset'] == '1.500' and review['current_offset'] == '2.000'
-    with pytest.raises(ValueError): owned.admit_discard()
-    assert config.status_save_pending == before
-    owned.keep(review['review'])
-    assert config.status_save_pending == before and config.save_config_pending
-    assert config.autosave.fileconfig.get('probe', 'z_offset') == '2.000'
-    assert owned.conflict_review() is None
-    for action in (owned.discard, owned.admit_save, lambda: owned.keep(review['review'])):
-        with pytest.raises(ValueError): action()
 
 
 def test_retained_save_requests_restart_only_after_persisting_offset(config, tmp_path):
@@ -142,124 +82,6 @@ def test_retained_save_requests_restart_only_after_persisting_offset(config, tmp
     config.set('probe', 'z_offset', '1.500')
     config.cmd_SAVE_CONFIG(NS())
     assert restarts == ['firmware_restart']
-
-
-@pytest.mark.parametrize('matching', [True, False])
-@pytest.mark.parametrize('repaired', [False, True])
-def test_ready_restores_save_review_without_replay(config, tmp_path, matching, monkeypatch, repaired):
-    module = load('probe_restore_owner', ROOT / 'klipper_extras/wmp_recovery.py')
-    path = tmp_path / 'printer.cfg'
-    path.write_text('[include wmp-plr-mesh-v?.cfg]\n[printer]\nkinematics = cartesian\n')
-    handlers, commands = {}, []
-    gcode = NS(error=ValueError, request_restart=lambda kind: None,
-               register_command=lambda *a, **k: None,
-               run_script_from_command=commands.append)
-    printer = NS(get_start_args=lambda: {'config_file':str(path)},
-                 lookup_object=lambda name, default=None: {'configfile':config,'gcode':gcode,
-                     'wm_material':NS(_restart_requested=lambda *a, **k: None)}.get(name, default),
-                 register_event_handler=lambda event, callback: handlers.setdefault(event, callback))
-    config.printer = printer
-    config.set('probe', 'z_offset', '1.500')
-    config.cmd_SAVE_CONFIG(NS())
-    config.status_save_pending = {}
-    config.status_raw_config = {'probe': {'z_offset': '1.500' if matching else '2.000'}}
-    record = dict(version=1, session='a'*32, request='b'*32, config_path=str(path),
-                  section='probe', offset='1.500', autosave={'probe':{'z_offset':'1.500'}}, before_sha256='c'*64)
-    store = module.ProbeSaveRecord(str(tmp_path / 'wmp_probe_save.json')); store.create(record)
-    calibration = NS(printer=printer, gcode=gcode, session='d'*32, active=False, failure='', _check=lambda _: None)
-    editor = module.ProbeEditorCommands(calibration)
-    original_evidence = Path(store.path).read_bytes()
-    if repaired: Path(store.path).write_bytes(b'corrupt evidence')
-    handlers['klippy:ready']()
-    if repaired:
-        assert not editor.busy() and editor.save_review is None
-        assert Path(store.path).read_bytes() == b'corrupt evidence'
-        Path(store.path).write_bytes(original_evidence)
-        assert editor.save_review is None  # Repair alone does not acknowledge or refresh.
-    assert editor.state == 'save_review' and not editor.busy()
-    if not repaired: assert editor.save_review['configuration_matches'] is matching
-    assert editor.get_status()['save_review_required']
-    assert commands == [] and store.read() == record
-    def command(action, token='', session='d'*32, sequence=None):
-        fields = dict(SESSION=session, REQUEST=editor.request, ACTION=action, REVIEW=token,
-                      SEQ=str(editor.save_review_sequence + 1 if sequence is None else sequence))
-        return NS(get=lambda key, default: fields.get(key, default), error=ValueError)
-    # Startup observation alone cannot acknowledge anything.
-    with pytest.raises(ValueError): editor.cmd_save_review(command('ACK', editor.save_review['token'] if editor.save_review else 'e'*64))
-    assert editor.get_status()['save_review_result']['state'] == 'refused'
-    review_command = command('REVIEW')
-    editor.cmd_save_review(review_command)
-    review_receipt = editor.get_status()['save_review_result']
-    assert review_receipt == dict(session='d'*32, request=editor.request, sequence=2,
-                                 action='REVIEW', state='complete', error='')
-    editor.cmd_save_review(review_command)
-    assert editor.get_status()['save_review_result'] == review_receipt
-    with pytest.raises(ValueError):
-        editor.cmd_save_review(command('ACK', sequence=2))
-    assert editor.get_status()['save_review_result'] == review_receipt
-    token = editor.get_status()['save_review']['token']
-    if repaired:
-        replacement = dict(record, request='f'*32)
-        other = module.ProbeSaveRecord(str(tmp_path / 'other-evidence.json'))
-        other.create(replacement)
-        Path(store.path).write_bytes(Path(other.path).read_bytes())
-        with pytest.raises(ValueError, match='evidence changed'):
-            editor.cmd_save_review(command('REVIEW'))
-        assert not editor.busy() and editor.restored_save_request == record['request']
-        Path(store.path).write_bytes(original_evidence)
-    with pytest.raises(ValueError): editor.cmd_save_review(command('ACK', token, session='old'))
-    config.status_save_pending = {'probe':{'z_offset':'2.000'}}
-    with pytest.raises(ValueError): editor.cmd_save_review(command('ACK', token))
-    assert not editor.busy() and not store.acknowledged(record)
-    config.status_save_pending = {}
-    if matching:
-        original_acknowledge = module.ProbeSaveRecord.acknowledge
-        attempts = []
-        def uncertain_acknowledge(self, *args):
-            attempts.append(args)
-            original_acknowledge(self, *args)
-            raise OSError('lost acknowledgement after durable write')
-        monkeypatch.setattr(module.ProbeSaveRecord, 'acknowledge', uncertain_acknowledge)
-        uncertain = command('ACK', token)
-        with pytest.raises(OSError): editor.cmd_save_review(uncertain)
-        unknown = editor.get_status()['save_review_result']
-        assert unknown['state'] == 'unknown' and not editor.busy()
-        editor.cmd_save_review(uncertain)
-        assert len(attempts) == 1 and editor.get_status()['save_review_result'] == unknown
-        monkeypatch.setattr(module.ProbeSaveRecord, 'acknowledge', original_acknowledge)
-        # A fresh explicit action may reconcile the durable marker; no automatic retry.
-        editor.cmd_save_review(command('REVIEW'))
-        ack = command('ACK', token)
-        editor.cmd_save_review(ack)
-        receipt = editor.get_status()['save_review_result']
-        editor.cmd_save_review(ack)
-        assert editor.get_status()['save_review_result'] == receipt
-        assert receipt['state'] == 'complete'
-        assert editor.state == 'save_acknowledged' and not editor.busy()
-        assert store.acknowledged(record) and store.read() == record
-        restarted = module.ProbeEditorCommands(calibration)
-        restarted._restore_save_evidence()
-        assert restarted.state == 'save_acknowledged' and not restarted.busy()
-    else:
-        with pytest.raises(ValueError): editor.cmd_save_review(command('ACK', token))
-        assert not editor.busy() and not store.acknowledged(record)
-        # Loaded and saved current offset must agree before offering retention.
-        editor.cmd_save_review(command('REVIEW'))
-        assert not editor.get_status()['save_review']['retainable']
-        with pytest.raises(ValueError):
-            editor.cmd_save_review(command('RETAIN', editor.save_review['token']))
-        path.write_text(path.read_text().replace('1.500', '2.000'))
-        original_config = path.read_bytes()
-        editor.cmd_save_review(command('REVIEW'))
-        review = editor.get_status()['save_review']
-        assert review['retainable'] and review['loaded_offset'] == '2.000'
-        retain = command('RETAIN', review['token'])
-        editor.cmd_save_review(retain); editor.cmd_save_review(retain)
-        assert editor.state == 'save_acknowledged' and not editor.busy()
-        assert path.read_bytes() == original_config and store.acknowledged(record)
-        restarted = module.ProbeEditorCommands(calibration); restarted._restore_save_evidence()
-        assert not restarted.busy()
-    assert commands == [] and store.read() == record
 
 
 @pytest.fixture

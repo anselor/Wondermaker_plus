@@ -3,10 +3,9 @@
 #include "stock_api.hpp"
 #include "stock_dialog_backdrop.hpp"
 #include "button_caption.hpp"
-#include "stock_header_action.hpp"
+#include "ui/form_page.hpp"
 #include "stock_palette.hpp"
 #include <algorithm>
-#include <array>
 #include <string>
 #include <functional>
 namespace wmp_ui { namespace native {
@@ -27,113 +26,65 @@ inline const char* filament_solid_colour(unsigned index){
  return index<kFilamentSolidColourCount?colours[index]:nullptr;
 }
 class SolidColourPicker {
- struct Choice{SolidColourPicker*owner=nullptr;void*node=nullptr;unsigned index=0;};
- void*root_=nullptr,*cancel_=nullptr;std::array<Choice,kFilamentSolidColourCount>choices_;
- std::array<Choice,10>families_;void*shade_title_=nullptr;
- int width_=0,height_=0;std::string selected_;
+ FormPage form_;int width_=0,height_=0;std::string selected_;
  static unsigned begin(unsigned family){return family*6;}
  static const char* family_name(unsigned i){static const char* names[]={"Neutral","Brown / beige","Red","Orange","Yellow","Green","Teal","Blue","Violet","Pink / magenta"};return names[i];}
+ static constexpr unsigned family_count=10;
 public:
  std::function<void(const std::string&)>chosen;
  std::function<void()>cancelled;
- void*modal()const{return root_;}
- void close(){auto*p=root_;root_=cancel_=nullptr;shade_title_=nullptr;for(auto&c:choices_)c.node=nullptr;if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);}
+ SolidColourPicker(){
+  form_.action=[this](const std::string&id){if(id=="cancel"){auto callback=cancelled;close();if(callback)callback();}};
+  form_.field=[this](const std::string&id){picked(id);};
+ }
+ SolidColourPicker(const SolidColourPicker&)=delete;SolidColourPicker&operator=(const SolidColourPicker&)=delete;
+ void*modal()const{return form_.active()?form_.root():nullptr;}
+ void close(){form_.close();}
  bool show(void*parent,const std::string&selected){
   close();if(!stock_object_valid(parent))return false;
   const int w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent),h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
   if(w<400||h<340)return false;
-  root_=stock_function<void*(*)(void*)>(lv_obj_create)(parent);if(!root_)return false;
-  if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(root_,&deleted,33,this)){close();return false;}
-  stock_dialog_backdrop(root_);stock_object_place(root_,0,0,w,h);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(root_,0xff3c3f43U,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(root_,255,0);
-  auto*title=stock_function<void*(*)(void*)>(lv_label_create)(root_);if(!title){close();return false;}
-  label(title,"Filament colour");stock_object_place(title,16,12,w-180,40);
-  cancel_=stock_header_action(root_,"CANCEL",w-148,8,132,48,40);
-  if(!cancel_){close();return false;}
-  if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(cancel_,&pressed,7,this)){close();return false;}
+  FormLayout layout;layout.background=lv::theme::card;
+  layout.title_x=16;layout.title_y=12;layout.title_reserve=164;layout.title_h=40;layout.title_font=lv::theme::font_title;layout.rule=false;
+  layout.bar_inset=16;layout.bar_y=8;layout.action_w=132;layout.action_h=48;layout.action_caption_h=40;
+  layout.top_layers=true;
+  if(!form_.open(parent,0,0,w,h,layout))return false;
+  form_.title("Filament colour");
+  form_.actions({ActionBar::Action("cancel","CANCEL")});
+  if(!form_.action_button("cancel")){close();return false;}
   width_=w;height_=h;selected_=selected;
-  auto*hint=stock_function<void*(*)(void*)>(lv_label_create)(root_);
-  if(!hint){close();return false;}label(hint,"Choose a colour family");stock_object_place(hint,16,68,w-32,30);
+  if(!form_.add(FieldRow::note("hint","Choose a colour family",16,68,w-32,30,lv::theme::font_title))){close();return false;}
   const int cell=(w-32)/5;
   unsigned initial=0;
-  for(unsigned i=0;i<kFilamentSolidColourCount;++i)if(selected==filament_solid_colour(i))for(unsigned j=0;j<families_.size();++j)if(i>=begin(j)&&i<begin(j+1))initial=j;
-  for(unsigned i=0;i<families_.size();++i){
-   auto&choice=families_[i];choice.owner=this;choice.index=i;
-   choice.node=stock_function<void*(*)(void*)>(lv_btn_create)(root_);if(!choice.node){close();return false;}
-   stock_dialog_backdrop(choice.node);stock_object_place(choice.node,16+int(i%5)*cell,104+int(i/5)*70,cell-10,64);
+  for(unsigned i=0;i<kFilamentSolidColourCount;++i)if(selected==filament_solid_colour(i))for(unsigned j=0;j<family_count;++j)if(i>=begin(j)&&i<begin(j+1))initial=j;
+  for(unsigned i=0;i<family_count;++i){
    std::uint32_t rgb=0;stock_rgb(filament_solid_colour(begin(i)+2),rgb);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(choice.node,0xff292b2eU,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(choice.node,255,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_border_width)(choice.node,4,0);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_border_color)(choice.node,rgb,0);
-   auto*name=stock_function<void*(*)(void*)>(lv_label_create)(choice.node);if(!name){close();return false;}
    const char* caption_text=i==1?"Brown /\nbeige":i==9?"Pink /\nmagenta":family_name(i);
-   label(name,caption_text);stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(name,reinterpret_cast<void*>(MyriadPro_Bold_20),0);
-   center_button_caption(choice.node,name,caption_text);
-   if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(choice.node,&family_picked,7,&choice)){close();return false;}
+   if(!form_.add(FieldRow::swatch("family-"+std::to_string(i),0xff292b2eU,16+int(i%5)*cell,104+int(i/5)*70,cell-10,64).bordered(4,rgb).captioned(caption_text))){close();return false;}
   }
-  shade_title_=stock_function<void*(*)(void*)>(lv_label_create)(root_);if(!shade_title_){close();return false;}
-  stock_object_place(shade_title_,16,246,w-32,32);
+  if(!form_.add(FieldRow::note("shade-title","",16,246,w-32,32,lv::theme::font_title))){close();return false;}
   if(!show_family(initial)){close();return false;}
   return true;
  }
 private:
  bool show_family(unsigned family){
-  for(auto&c:choices_){if(stock_object_valid(c.node))stock_function<void(*)(void*)>(lv_obj_del)(c.node);c.node=nullptr;}
-  label(shade_title_,("Choose a shade · "+std::string(family_name(family))).c_str());
+  for(unsigned i=0;i<kFilamentSolidColourCount;++i)form_.remove("shade-"+std::to_string(i));
+  form_.set_text("shade-title","Choose a shade · "+std::string(family_name(family)));
   const unsigned count=begin(family+1)-begin(family);const int cell=(width_-32)/int(count);
   std::uint32_t current=0;const bool valid=stock_rgb(selected_,current);
   for(unsigned i=begin(family);i<begin(family+1);++i){
-   auto&c=choices_[i];c.owner=this;c.index=i;c.node=stock_function<void*(*)(void*)>(lv_btn_create)(root_);if(!c.node)return false;
-   stock_dialog_backdrop(c.node);stock_object_place(c.node,16+int(i-begin(family))*cell,288,cell-10,height_-308);
    std::uint32_t rgb=0;stock_rgb(filament_solid_colour(i),rgb);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(c.node,rgb,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(c.node,255,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_radius)(c.node,8,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_border_width)(c.node,valid&&rgb==current?4:0,0);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_border_color)(c.node,0xffff6600U,0);
-   if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(c.node,&picked,7,&c))return false;
+   if(!form_.add(FieldRow::swatch("shade-"+std::to_string(i),rgb,16+int(i-begin(family))*cell,288,cell-10,height_-308).bordered(valid&&rgb==current?4:0,lv::theme::accent,8)))return false;
   }
   return true;
  }
- static void family_picked(void*e)noexcept{try{
-  auto*c=static_cast<Choice*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));
-  auto*t=stock_function<void*(*)(void*)>(lv_event_get_target)(e);
-  if(c&&t==c->node&&c->owner->visible(t))if(!c->owner->show_family(c->index))c->owner->close();
- }catch(...){} }
- static void label(void*p,const char*text){
-  stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(p,reinterpret_cast<void*>(MyriadPro_Bold_24),0);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,0xffeeeeeeU,0);
-  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(p,text);
+ void picked(const std::string&id){
+  const auto dash=id.find('-');if(dash==std::string::npos)return;
+  const unsigned index=unsigned(std::stoul(id.substr(dash+1)));
+  if(id.compare(0,dash,"family")==0){if(index<family_count&&!show_family(index))close();return;}
+  if(index>=kFilamentSolidColourCount)return;
+  const std::string colour=filament_solid_colour(index);
+  auto callback=chosen;close();if(callback)callback(colour);
  }
- bool visible(void*target)const{
-  if(!stock_object_valid(root_))return false;
-  bool inside=false;
-  auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(stock_function<void*(*)()>(lv_disp_get_default)());
-  auto*top=stock_function<void*(*)(void*)>(lv_disp_get_layer_top)(nullptr);
-  auto*system=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
-  for(unsigned n=0;target&&n<32;++n){
-   if(!stock_object_valid(target)||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(target,1))return false;
-   if(target==root_)inside=true;
-   if(target==screen||target==top||target==system)return inside;
-   target=stock_function<void*(*)(void*)>(lv_obj_get_parent)(target);
-  }
-  return false;
- }
- static void deleted(void*e)noexcept{try{auto*self=static_cast<SolidColourPicker*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(self&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==self->root_){self->root_=self->cancel_=self->shade_title_=nullptr;for(auto&c:self->choices_)c.node=nullptr;}}catch(...){} }
- static void pressed(void*e)noexcept{try{
-  auto*self=static_cast<SolidColourPicker*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));
-  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(e);
-  if(!self||target!=self->cancel_||!self->visible(target))return;
-  auto callback=self->cancelled;self->close();if(callback)callback();
- }catch(...){} }
- static void picked(void*e)noexcept{try{
-  auto*choice=static_cast<Choice*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));
-  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(e);
-  if(!choice||target!=choice->node||!choice->owner->visible(target))return;
-  auto*self=choice->owner;const std::string colour=filament_solid_colour(choice->index);
-  auto callback=self->chosen;self->close();if(callback)callback(colour);
- }catch(...){} }
 };
 }}

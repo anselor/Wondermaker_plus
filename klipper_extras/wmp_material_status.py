@@ -15,6 +15,8 @@ except ImportError:
 class MaterialStatus:
     def __init__(self, material):
         self.material = material
+        self._receipt_snapshot = None
+        self._receipt_revision = 0
 
     def _saved_variables_ready(self):
         store = self.material.printer.lookup_object("save_variables", None)
@@ -55,11 +57,13 @@ class MaterialStatus:
             self._mtime, self._slots = None, {}
 
 
-    def get_status(self, eventtime, detailed=False):
+    def get_status(self, eventtime, detailed=False, include_catalogue=True):
         self.material._drain_async_completions(eventtime)
         previous = getattr(self.material, '_status_observation_cache', None)
         self.material._status_observation_cache = {}
         try:
+            if detailed and not include_catalogue:
+                return self._status_snapshot(eventtime, detailed=True, include_catalogue=False)
             return self._status_snapshot(eventtime, detailed=True) if detailed else self._status_snapshot(eventtime)
         finally:
             self.material._status_observation_cache = previous
@@ -70,38 +74,59 @@ class MaterialStatus:
         request.send(self.get_status(self.material.printer.get_reactor().monotonic(), detailed=True))
 
 
-    def _status_snapshot(self, eventtime, detailed=False):
+    def handle_screen_details(self, request):
+        # The touchscreen consumes contextual procedure plans, not the catalogue
+        # (imports are deferred). Keep the existing details API unchanged for
+        # other clients, and do not even load/copy the catalogue on this path.
+        request.send(self.screen_details())
+
+    def screen_details(self):
+        status = self.get_status(self.material.printer.get_reactor().monotonic(),
+                                 detailed=True, include_catalogue=False)
+        fields = ("session_id", "command_generation", "filament_details_ready",
+                  "filament_recipe_write", "filament_procedures", "filament_procedure_errors")
+        return {key: status[key] for key in fields}
+
+    def _status_snapshot(self, eventtime, detailed=False, include_catalogue=True):
         if eventtime is None:
             eventtime = self.material.printer.get_reactor().monotonic()
         self._refresh()
+        self.material._observe_toolhead_service()
         cancel = copy.deepcopy(getattr(self.material, "_print_cancel", {}))
         if self.material._cancellation().can_clear_cancelled():
             cancel["clearable"] = True
         status = {"available": self._mtime is not None,
                   "ini_path": self.material.ini_path, "session_id": self.material.session_id,
+                  **(self.material._extruder_service.status() if hasattr(self.material, "_extruder_service") else {}),
+                  **(self.material._tool_map_service.status() if hasattr(self.material, "_tool_map_service") else {}),
+                  **(self.material._dryer_service.status() if hasattr(self.material, "_dryer_service") else {}),
+                  **(self.material._openace_cancel_port().status() if self.material.printer.lookup_object("openace", None) is not None else {}),
+                  "dryer_protocol": 1,
                   "command_generation": getattr(self.material, "_command_generation", 0),
-                  "command_generation_protocol": 1,
+                  "physical_head_service": getattr(self.material, "_physical_head_context", None) is not None,
                   "attachment": self._attachment(eventtime),
                   "toolhead_action_protocol": 1,
-                  "material_request_sequence_protocol": 1,
-                  "filament_request_sequence": getattr(self.material, "_filament_request_sequence", 0),
-                  "toolhead_request_sequence": getattr(self.material, "_toolhead_request_sequence", 0),
                   "toolhead_recovery_protocol": 1,
                   "toolhead_cancel_protocol": 1,
                   "toolhead_operation": dict(getattr(self.material, "toolhead_operation", {})),
                   "toolchange_pause": self.material._toolchange_pause_status(),
+                  "toolhead_service_available": (getattr(getattr(self.material, '_extruder_service', None), 'ace', None) is not None
+                      and self.material._extruder_service.ace.head_services_available),
+                  "toolhead_paused_available": (getattr(getattr(self.material, '_extruder_service', None), 'ace', None) is not None
+                      and self.material._extruder_service.ace.head_paused_available),
                   "print_submission": dict(self.material.print_submission),
                   "print_preparation": self.material._print_preparation().get_status(eventtime),
                   "print_cancel": cancel,
                   "print_cancel_protocol": 1,
                   "print_start_cancel_protocol": 1,
-                  "script_generation_protocol": 1 if getattr(self.material, "_cancel_script_wrapper", None) is not None else 0,
-                  "print_cancel_ingress_protocol": 1 if getattr(self.material, "_cancel_script_wrapper", None) is not None else 0,
                   "print_cancel_resolution_protocol": 1,
                   "print_cancel_resolution": copy.deepcopy(getattr(self.material, "_print_cancel_resolution", {})),
                   "recovery_review_protocol": 1,
                   "recovery_continue_protocol": 1,
-                  "recovery_ticket_protocol": 1,
+                  "checkpoint_continue_protocol": 1,
+                  "saved_print_offer": self.material._recovery_storage().saved_print_offer(),
+                  "openace_recovery_continue_protocol": 1,
+                  "recovery_ticket_protocol": 0,
                   "recovery_stop_protocol": 1,
                   "recovery_early_stop_protocol": 1,
                   "recovery_resolution_protocol": 1,
@@ -118,7 +143,6 @@ class MaterialStatus:
                       "pending": getattr(self.material, "_pending_execution_snapshot", None) is not None,
                       "published": getattr(self.material, "_execution_last_boundary", None) is not None},
                   "recovery_temperatures": copy.deepcopy(getattr(self.material, "_recovery_temperatures", {})),
-                  "profile_import_protocol": 1,
                   "profile_import": dict(getattr(self.material, "profile_import", {"state": "idle"})),
                   "print_mesh_persisted": getattr(self.material, "_print_mesh_persisted", None),
                   "print_recovery_error": getattr(self.material, "_print_recovery_error", ""),
@@ -147,15 +171,21 @@ class MaterialStatus:
         status["paused_filament"] = self.material._paused_filament_status(eventtime)
         status["paused_toolhead_actions"] = self.material._ordinary_paused_toolhead_status(eventtime)
         status["resume_progress"] = dict(getattr(self.material, "_resume_progress", {}))
+        filament_service = getattr(self.material, '_filament_service', None)
+        status['filament_service'] = filament_service.status() if filament_service is not None else {}
+        status['filament_service_hold'] = self.material._filament_service_unresolved()
+        status['filament_service_error'] = filament_service.journal_error if filament_service is not None else ''
+        status['filament_service_protocol'] = 1 if filament_service is not None and filament_service.adapter.filament_services_available else 0
         status["filament_position"] = self.material._filament_position_status(eventtime)
         status["filament_recipe_write_protocol"] = 1
         status["filament_details_protocol"] = 1
+        status["filament_screen_details_protocol"] = 1
         status["filament_details_ready"] = detailed
         status["filament_recipe_write"] = self.material._recipe_write_status(eventtime) if detailed else {}
         status.update(self.material._nozzle_status(eventtime, detailed=detailed))
         status.update(self.material._screen_configuration_status(eventtime))
         status["filament_catalogue"] = []
-        if detailed:
+        if detailed and include_catalogue:
             try:
                 cached_catalogue = getattr(self.material, '_status_catalogue_snapshot', None)
                 if cached_catalogue is None:
@@ -183,6 +213,14 @@ class MaterialStatus:
         plans, errors = self._procedure_status(status, eventtime) if detailed else ([], {})
         status["filament_procedures"] = plans
         status["filament_procedure_errors"] = errors
+        receipts = tuple(status[key] for key in (
+            "filament_operation", "toolhead_operation", "print_cancel", "recovery_retirement"))
+        if receipts != self._receipt_snapshot:
+            # Operations may update nested steps in place without changing ID.
+            # Retain an independent copy only when the published values change.
+            self._receipt_snapshot = copy.deepcopy(receipts)
+            self._receipt_revision += 1
+        status["screen_receipt_revision"] = self._receipt_revision
         return status
 
 

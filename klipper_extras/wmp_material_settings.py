@@ -9,10 +9,12 @@ import threading
 
 try:
     from . import wmp_recovery_file_envelope, wmp_filament_profiles, wmp_nozzles, wmp_nozzle_runtime
+    from .wmp_openace_adapter import openace_screen_context
     from .wmp_observation import _status_observation
     from .wmp_filament_types import SLOTS
 except ImportError:
     import wmp_recovery_file_envelope, wmp_filament_profiles, wmp_nozzles, wmp_nozzle_runtime
+    from wmp_openace_adapter import openace_screen_context
     from wmp_observation import _status_observation
     from wmp_filament_types import SLOTS
 
@@ -77,7 +79,7 @@ class MaterialSettings:
 
 
     def _screen_configuration_status(self, now):
-        # The screen needs three fields per heater and four mapping values,
+        # The screen needs only the heater limits and four mapping values,
         # not the full macro configuration or saved-variable database.
         heaters = {}
         mapping = [None] * SLOTS
@@ -88,7 +90,7 @@ class MaterialSettings:
                 name = "extruder" + (str(index) if index else "")
                 values = settings.get(name, {})
                 heaters[name] = {key: values[key] for key in
-                                 ("min_temp", "max_temp", "nozzle_diameter")
+                                 ("min_temp", "max_temp", "min_extrude_temp", "nozzle_diameter")
                                  if type(values.get(key)) in (int, float)
                                  and math.isfinite(values[key])}
         except (AttributeError, KeyError, TypeError):
@@ -99,8 +101,7 @@ class MaterialSettings:
             mapping = [v if type(v) is int and 0 <= v < SLOTS else None for v in mapping]
         except (AttributeError, KeyError, TypeError):
             pass
-        return {"screen_status_protocol": 1, "heater_settings": heaters,
-                "physical_mapping": mapping}
+        return {"heater_settings": heaters, "physical_mapping": mapping}
 
 
     def _nozzle_status(self, now, detailed=True):
@@ -123,17 +124,21 @@ class MaterialSettings:
                 values["apply_error"] = self._nozzle_runtime.errors.get(heater, "")
                 values["live_update_supported"] = self._nozzle_runtime.status_supported(heater, fresh=detailed)
                 values["restart_required"] = not values["live_update_supported"] and abs(active - values["diameter"]) > 0.000001
-            result.update(nozzle_settings_protocol=1, nozzles=heads, nozzle_revision=revision)
+            problem = self.material._nozzle_edit_problem(now, ace_status_cache={})
+            result.update(nozzle_settings_protocol=1, nozzles=heads, nozzle_revision=revision, nozzle_edit_ready=not problem, nozzle_edit_reason=problem)
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
             result["nozzle_error"] = str(error)
         return result
 
 
     def cmd_SET_NOZZLE(self, gcmd):
-        if (self.material.printer.lookup_object("openace", None) is not None
-                or self.material.printer.lookup_object("AFC", None) is not None):
+        if self.material.printer.lookup_object("AFC", None) is not None:
             raise gcmd.error("Another filament manager owns nozzle settings")
         now = self.material.printer.get_reactor().monotonic()
+        if self.material.printer.lookup_object("openace", None) is not None:
+            problem = self.material._nozzle_edit_problem(now)
+            if problem:
+                raise gcmd.error(problem)
         state = self.material.printer.lookup_object("print_stats").get_status(now).get("state")
         paused = self.material.printer.lookup_object("pause_resume").get_status(now).get("is_paused", False)
         sd_active = self.material.printer.lookup_object("virtual_sdcard").is_active()
@@ -143,8 +148,6 @@ class MaterialSettings:
         # Live geometry applies at an idle planner boundary, never from a read.
         if self._identification_pending(now):
             raise gcmd.error("Wait for head identification to finish before saving nozzle settings")
-        if gcmd.get("SESSION") != self.material.session_id:
-            raise gcmd.error("Printer session changed; reopen the nozzle editor")
         head = gcmd.get_int("HEAD", minval=0, maxval=3)
         heater = "extruder" + (str(head) if head else "")
         if self.material.printer.lookup_object(heater, None) is None:
@@ -219,49 +222,55 @@ class MaterialSettings:
         if recovery is None:
             return False
         try:
-            return recovery.get_status(now).get("identification", {}).get("state", "idle") in ("pending", "running")
+            read_status = getattr(recovery, "identification_status", None)
+            status = (read_status() if callable(read_status) else
+                      recovery.get_status(now).get("identification", {}))
+            return status.get("state", "idle") in ("pending", "running")
         except (AttributeError, KeyError, TypeError, ValueError):
             return True
 
 
-    def _idle_for_filament_settings(self, now, allow_invalid_recovery=False):
+    def _idle_for_filament_settings(self, now, allow_invalid_recovery=False, filament_request=None):
         # Availability callers stay silent; command boundaries append this
         # bounded observation when the same admission check refuses a request.
         self._idle_settings_refusal = ''
         def refuse(reason):
             self._idle_settings_refusal = reason[:256]
             return False
-        if self.material._print_cancel_active(): return refuse('print cancellation is unresolved')
+        if self.material._filament_service_unresolved(except_key=filament_request):
+            return refuse('Wait for the openACE Load or Unload to finish.')
+        if self.material._print_cancel_active():
+            return refuse('The print is being cancelled. Wait for it to stop.')
         if self.material._recovery_attempt_active():
-            return refuse('power-loss recovery attempt is unresolved')
+            return refuse('Power-loss recovery is running. Wait for it to finish.')
         # A completed print_stats state does not overrule pause or SD ownership.
         try:
             if self._identification_pending(now):
-                return refuse('head identification is pending or its status is unavailable')
+                return refuse('Head identification is running. Wait for it to finish.')
             stats = self.material.printer.lookup_object("print_stats", None).get_status(now)
             pause = self.material.printer.lookup_object("pause_resume", None).get_status(now)
             sd = self.material.printer.lookup_object("virtual_sdcard", None)
             stopped = ("standby", "complete", "cancelled")
-            if not any(self.material.printer.lookup_object(owner, None) is not None for owner in ("openace", "AFC")):
+            if self.material.printer.lookup_object("AFC", None) is None:
                 stopped += ("error",)
-            if stats.get("state") not in stopped:
-                return refuse('print_stats.state=' + repr(stats.get('state'))[:80])
-            if pause.get("is_paused") is not False:
-                return refuse('pause_resume.is_paused=' + repr(pause.get('is_paused'))[:80])
-            active = sd.is_active()
-            if active is not False: return refuse('virtual_sdcard.is_active=' + repr(active)[:80])
-            from_sd = sd.is_cmd_from_sd()
-            if from_sd is not False: return refuse('virtual_sdcard.is_cmd_from_sd=' + repr(from_sd)[:80])
+            if pause.get("is_paused") is not False or stats.get("state") == "paused":
+                return refuse('The print is paused.')
+            if stats.get("state") not in stopped or sd.is_active() is not False or sd.is_cmd_from_sd() is not False:
+                return refuse('A print is running.')
+            if stats.get("state") == "error" and self.material.printer.lookup_object("openace", None) is not None:
+                self.material._openace_idle_status(now)
             return True
-        except (AttributeError, KeyError, TypeError, ValueError) as error:
-            return refuse('idle status evidence unavailable: ' + type(error).__name__ + ': ' + str(error)[:160])
+        except ValueError as error:
+            return refuse(str(error))
+        except (AttributeError, KeyError, TypeError) as error:
+            return refuse('Printer status is not available yet.')
 
 
     @staticmethod
     def _filament_recipe(identity):
         """Physical recipe comparison; labels never establish spool changes."""
         return {key: copy.deepcopy(value) for key, value in identity.items()
-                if key not in ("brand", "color", "appearance")}
+                if key not in ("brand", "color", "additional_colors", "appearance")}
 
 
     @classmethod
@@ -417,11 +426,12 @@ class MaterialSettings:
             if len(encoded) > 1024 or not re.fullmatch(r"[0-9a-fA-F]+", encoded):
                 raise ValueError("Invalid encoded filament settings")
             identity = json.loads(bytes.fromhex(encoded).decode("utf-8"))
-            self.material._validate_identity(identity)
+            # EXPECT from older screens is accepted and not compared: the
+            # values the person entered are saved.
             profiles, revision = self._profiles()
-            if gcmd.get("EXPECT") != revision:
-                raise ValueError("Filament settings changed; refresh before saving")
             previous = profiles.get("h%d" % head)
+            identity = wmp_filament_profiles.prepare_identity_write(identity, previous)
+            self.material._validate_identity(identity)
             cosmetic = (previous is not None and
                         self._filament_recipe(previous) == self._filament_recipe(identity))
             if not cosmetic:
@@ -435,19 +445,16 @@ class MaterialSettings:
                 if self._unused_recipe_head(head, eventtime, check_file=True):
                     pass
                 elif self._idle_for_filament_settings(eventtime):
-                    if pause_token is not None:
-                        raise gcmd.error("Paused edit expired; refresh before saving")
+                    pass  # A PAUSE token left over from a pause that ended is ignored.
                 else:
                     if pause_token is None:
                         reason = (self._recipe_write_status(eventtime)["h%d" % head]["reason"]
                                   or getattr(self, "_recipe_usage_error", "Active-job file binding changed"))
                         raise gcmd.error("Filament recipe Save requires idle, an unused active-job head or the paused-head editor: " + reason)
                     try:
-                        origin = self.material._paused_filament_origin(head, eventtime)
-                        if pause_token != origin["id"]:
-                            raise ValueError("Paused edit context changed")
+                        self.material._paused_filament_origin(head, eventtime)
                         if not self.material._paused_filament_status(eventtime).get("available"):
-                            raise ValueError("Paused head attachment changed")
+                            raise ValueError("Mount a head before changing filament settings during the pause.")
                         if self.material._loaded_filament_status(eventtime).get("h%d" % head, {}).get("state") != "empty":
                             raise ValueError("Unload the paused head before changing filament settings")
                     except (AttributeError, KeyError, TypeError, ValueError) as error:
@@ -462,4 +469,29 @@ class MaterialSettings:
             raise gcmd.error(str(error))
         gcmd.respond_info("Filament settings saved for head %d" % (head + 1))
 
+
+
+
+    def _nozzle_edit_problem(self, now, ace_status_cache=None):
+        if self.material.printer.lookup_object("AFC", None) is not None:
+            return "Nozzle editing is unavailable with this filament manager"
+        if not self.material._idle_for_filament_settings(now):
+            return "Nozzle settings can only change while idle"
+        for operation in (getattr(self.material, 'filament_operation', {}),
+                          getattr(self.material, 'toolhead_operation', {}),
+                          getattr(getattr(self.material, '_extruder_service', None), 'result', {})):
+            if operation.get('state') in ('pending', 'waiting', 'running', 'unknown'):
+                return "Wait for the current operation before editing the nozzle"
+        if getattr(getattr(self.material, '_extruder_service', None), 'journal_error', ''):
+            return "Resolve the extrusion journal before editing the nozzle"
+        if self.material.printer.lookup_object('openace', None) is not None:
+            try:
+                if ace_status_cache is not None and 'status' not in ace_status_cache:
+                    compact = openace_screen_context(self.material.printer, idle_status=True)
+                    if compact is not None:
+                        ace_status_cache['status'] = compact
+                self.material._openace_idle_status(now, ace_status_cache)
+            except Exception as error:
+                return "Nozzle editing requires idle openACE status: " + str(error)
+        return ""
 

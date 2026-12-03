@@ -2,24 +2,19 @@
 import json
 from pathlib import Path
 import pytest
+from conftest import published_environment
 from test_deploy import deploy  # Establish the installer tool import path.
 import preload_bundle as pb
 from components import preload
 from test_preload_bundle import vendor_client, local_installer, bundle_copy
 ROOT=Path(__file__).resolve().parents[1]
 NATIVE_ELF_SHA='5ddd7d8e5c20a5158e9151afe34cf80e5ef1d8fb0b9c3c117b34815d693eabdf'
-REPO_SOURCE_INPUTS_SHA='b5702364bda66dbd7b32f79e13d942895f7756499f66d98b363e64ee4b9a1691'
-REPO_SOURCE_ARCHIVE_SHA='05bcb65564d18a98eb70b3a24b53cd86ac7e73a3d94fd589b121b482fe736675'
 
-def test_historical_descriptor_binds_sealed_rebuild_inputs_and_artifact(tmp_path):
+def test_historical_descriptor_binds_artifact(tmp_path):
     root=bundle_copy(tmp_path)
     bundle=pb.load_bundle(root)
-    assert bundle['scope']=='reviewed-delivery'
     assert bundle['artifact']['sha256']==NATIVE_ELF_SHA
     assert pb.digest(root/pb.BUNDLE/bundle['artifact']['file'])==NATIVE_ELF_SHA
-    assert bundle['source_manifest_sha256']==REPO_SOURCE_INPUTS_SHA
-    assert bundle['source_archive_sha256']==REPO_SOURCE_ARCHIVE_SHA
-    assert len(json.loads((root/pb.BUNDLE/'source-inputs.json').read_text()))==32
 
 @pytest.mark.parametrize('fail',[False,True])
 def test_actual_final_bytes_publish_once_and_rollback_restores_previous_set(tmp_path,monkeypatch,fail):
@@ -39,7 +34,7 @@ def test_actual_final_bytes_publish_once_and_rollback_restores_previous_set(tmp_
     else:
         preload.install(ctx)
         assert observed==[NATIVE_ELF_SHA] and pb.digest(old)==NATIVE_ELF_SHA
-        assert drop.read_text().count('libwmp_openace-compat.so')==1
+        assert published_environment(home/'lib')['LD_PRELOAD'].count('libwmp_openace-compat.so')==1
     assert not any(c.startswith('gcc ') and 'wmp_openace_compat.c' in c for c in commands)
 
 
@@ -73,7 +68,6 @@ def test_c5_provenance_is_integer_scope_not_installed_or_unrestricted_numeric_pr
     assert 'Inherited' in provenance['software_review_scope']
     assert 'integer-only' in provenance['fractional_backend_contract_review']
     control=pb.load_bundle(ROOT/'tests/fixtures/native-screen-control')
-    assert control['scope']=='packaging-control-only'
     assert control['artifact']['sha256']=='fdb0c902742e6d04eed14653a80f35ffa3c6d26e7a96c8124d986ba8080704dd'
 
 

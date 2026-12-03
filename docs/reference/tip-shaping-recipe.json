@@ -1,0 +1,55 @@
+{
+  "recipe_version": "v1",
+  "source": {"repo": "Wondermaker_plus", "branch": "r5/rebuild", "commit": "53d7bbe"},
+  "classes": {
+    "pla":  {"moves": [[20, 400], [10, 1500], [-35, 3000], [-5, 50], [25, 1000], [15, 1500], "M400",
+                       [-35, 3300], [-5, 25], [-100, 1500]],
+             "forward_mm": 70, "reverse_mm": 180, "net_retract_mm": 110},
+    "abs":  {"moves": [[20, 400], [10, 1500], [-35, 3000], [-5, 50], [25, 400], [15, 900], "M400",
+                       [-35, 3300], [-5, 50], [-47, 1500]],
+             "forward_mm": 70, "reverse_mm": 127, "net_retract_mm": 57},
+    "soft": {"moves": [[5, 600], "M400", [-27, 2700], [-5.5, 40], [-29.5, 1500]],
+             "forward_mm": 5, "reverse_mm": 62, "net_retract_mm": 57},
+    "petg": {"moves": [[15, 400], [25, 1050], "M400", [-40, 3600],
+                       [10, 300], [-10, 300], [10, 240], [-10, 240], [10, 150], [-10, 150],
+                       [35, 1590], [-35, 3600], [-27, 1500]],
+             "forward_mm": 105, "reverse_mm": 132, "net_retract_mm": 27,
+             "parameters": {"cooling_moves": 3, "cooling_len": 10, "cooling_speed_list": [300, 240, 150],
+                            "stamp_len": 35}}
+  },
+  "class_by_material_prefix": [
+    {"prefixes": ["TPU", "TPE"], "class": "soft"},
+    {"prefixes": ["PETG", "PCTG"], "equals": ["PET"], "class": "petg"},
+    {"prefixes": ["ABS", "ASA", "HIPS"], "equals": ["WOOD"], "class": "abs"}
+  ],
+  "default_class": "pla",
+  "class_by_target_temp": [
+    {"min_c": 225, "max_c": 235, "class": "soft"},
+    {"min_c": 255, "class": "abs"}
+  ],
+  "unload_temp_min_c": 250,
+  "unload_temps_c": {"PLA": 250, "PVA": 250, "MARBLE": 250, "WOOD": 250, "PETG": 235, "PET": 235,
+                     "ABS": 280, "ASA": 280, "HIPS": 280, "PA": 280, "PC": 300, "TPU": 250, "TPE": 250},
+  "unload_temp_abs_without_material_c": 280,
+  "unload_temp_max_temp_margin_c": 5,
+  "load_feed_mm": 55,
+  "load_feed_f": 400,
+  "load_purge_mm": 50,
+  "cross_material_purge_mm": 50,
+  "purge_f": 400,
+  "handfed_unload_clearance_mm": 50,
+  "family_aliases": {"MATTE PLA": "PLA", "PLA+": "PLA"},
+  "generic_nozzle_ranges_c": {
+    "PLA": [190, 240], "PLA SILK": [190, 240], "PLA MATTE": [190, 240], "PLA METAL": [190, 240],
+    "ABS": [240, 280], "ABS MATTE": [240, 280], "ASA": [240, 280], "PETG": [220, 260],
+    "PETG MATTE": [220, 260], "PCTG": [220, 260], "TPU": [200, 250], "PVA": [190, 240],
+    "HIPS": [220, 270], "PA": [260, 300], "PA6": [260, 300], "PA12": [260, 300], "PC": [260, 290],
+    "PP": [220, 250]
+  },
+  "recipe_temps_c": {
+    "PLA": 220, "PLA Silk": 220, "ABS": 250, "PETG": 250, "PLA Matte": 220, "PLA Metal": 220,
+    "ABS Matte": 250, "PETG Matte": 250, "PVA": 220, "TPE": 230, "Marble": 220, "HIPS": 250,
+    "TPU": 230, "PET": 300, "Wood": 220, "ASA": 260, "PA": 260, "PC": 270, "PCTG": 260, "PA6": 260,
+    "PA12": 260, "PP": 240
+  }
+}

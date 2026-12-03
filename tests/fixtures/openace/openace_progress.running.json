@@ -1,0 +1,41 @@
+{
+  "operation": {
+    "attempt": 1,
+    "head": "h1",
+    "id": "fil-1795-7",
+    "kind": "select",
+    "message": "",
+    "of": 5,
+    "phases": [
+      {
+        "key": "position",
+        "state": "done"
+      },
+      {
+        "key": "heat",
+        "state": "done"
+      },
+      {
+        "key": "unload",
+        "state": "done"
+      },
+      {
+        "key": "feed",
+        "state": "active"
+      },
+      {
+        "key": "capture",
+        "state": "pending"
+      },
+      {
+        "key": "purge",
+        "state": "pending"
+      }
+    ],
+    "result": null,
+    "source": "ace0:1",
+    "tool": 2
+  },
+  "schema": 1,
+  "session": "268000"
+}

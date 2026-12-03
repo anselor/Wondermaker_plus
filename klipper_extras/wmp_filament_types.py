@@ -1,6 +1,52 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Material identities, stock slot parsing and filament transition policy."""
+import math
 import re
+
+# Where WM+ purges: save_variables purge_position [x, y]. The stock purge spot
+# is off the bed's left edge; changing it moves every WM+ purge and the
+# filament-service park with it.
+DEFAULT_PURGE_POSITION = (-13.0, 80.0)
+
+
+def saved_purge_position(variables):
+    """Return the purge spot (x, y) from saved variables, or the default."""
+    value = variables.get("purge_position", DEFAULT_PURGE_POSITION) if isinstance(variables, dict) else None
+    if (not isinstance(value, (list, tuple)) or len(value) != 2
+            or any(type(v) not in (int, float) or not math.isfinite(v) for v in value)):
+        raise ValueError("purge_position must be [x, y] in millimetres, for example [-13.0, 80.0]")
+    return [float(value[0]), float(value[1])]
+
+
+# Moves to the purge spot never run sideways through the dock lane. From
+# behind save_variables dock_lane_y they first move forward to it, X unchanged.
+DEFAULT_DOCK_LANE_Y = 260.0
+
+
+def saved_dock_lane_y(variables, y_min=None, y_max=None):
+    """The lane Y: a finite number (not a bool), within Y travel when given."""
+    value = variables.get("dock_lane_y", DEFAULT_DOCK_LANE_Y) if isinstance(variables, dict) else None
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError("dock_lane_y must be a Y position in millimetres, for example 260")
+    if y_min is not None and y_max is not None and not y_min <= value <= y_max:
+        raise ValueError("dock_lane_y must be within the Y travel (%g to %g mm)" % (y_min, y_max))
+    return float(value)
+
+
+def purge_route(start, target, lane):
+    """XY waypoints from start to target: leave the dock lane along Y, then X, then Y."""
+    x, y = float(start[0]), float(start[1])
+    points = []
+    def go(point):
+        if not points or points[-1] != point:
+            points.append(point)
+    if y > lane:
+        go([x, lane])
+        y = lane
+    go([float(target[0]), y])
+    go([float(target[0]), float(target[1])])
+    return points
+
 
 # Material table hardcoded in the touchscreen binary (client 1.1.04,
 # `materials_str` + `fila_extrude_temp`, recovered with Ghidra).
@@ -92,6 +138,8 @@ def material_temperature_range(identity):
 def material_family(identity):
     """Group finish/filler variants without conflating distinct polymers."""
     name = str(identity.get("material", "")).strip().upper()
+    if name in ("MATTE PLA", "PLA+"):
+        return "PLA"
     return re.split(r"[\s-]+", name, maxsplit=1)[0]
 
 
@@ -122,7 +170,11 @@ def transition_temperature(identity, previous, default_target):
         ranges.append((low, high))
     low, high = max(r[0] for r in ranges), min(r[1] for r in ranges)
     if low > high:
-        raise ValueError("No shared nozzle temperature range; this material change needs a transition recipe")
+        # No shared range: heat enough to melt the previous material too;
+        # the cross-material purge then clears it.
+        target = max(default_target, max(r[0] for r in ranges[1:]))
+        return target, ("Previous material needs a different temperature; loading at %g C with a longer purge."
+                        % target) + unknown_note
     recipes = dict((name.upper(), temp) for name, temp in MATERIALS)
     old_targets = [item.get("nozzle_temp") or recipes.get(item["material"].upper()) for item in residual]
     if any(t is None for t in old_targets):

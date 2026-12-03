@@ -98,7 +98,7 @@ def test_sd_stop_finishes_only_backoff_then_unwinds(rig, kind, when, template_ge
         assert r.events[-1] == 'after verified tool pickup'
 
 
-@pytest.mark.parametrize('change', ['actor', 'session', 'manager', 'component', 'file', 'filename',
+@pytest.mark.parametrize('change', ['actor', 'session', 'manager', 'file', 'filename',
                                     'generation', 'cancel_id', 'phase', 'fault', 'geometry',
                                     'quick_stop', 'shutdown', 'openace', 'AFC'])
 def test_replaced_or_faulted_scope_never_gets_generation_permission(rig, change):

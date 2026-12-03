@@ -12,98 +12,110 @@ import re
 import stat
 
 
+class UsedTools:
+    """Slicer tools a G-code body selects: T<n> lines and START_PRINT INITIAL_TOOL.
+
+    Header slot lists and filament totals are not consulted: the body decides.
+    Fed the bounded readline(65536) chunks the submission scan already reads.
+    """
+    def __init__(self):
+        self.tools, self.complete, self._continuing = set(), False, False
+
+    def feed(self, raw):
+        continuing, self._continuing = self._continuing, not raw.endswith(b"\n")
+        if continuing or raw.startswith((b"G0 ", b"G1 ", b";", b"#")):
+            return
+        line = raw.decode("utf-8", errors="replace").split(";", 1)[0].split("#", 1)[0].strip()
+        if self._continuing and len(raw) == 65536 and re.match(r"(?:T[0-9]|START_PRINT)", line, re.IGNORECASE):
+            raise ValueError("A tool selection line is too long to inspect; check the print file")
+        match = re.match(r"T([0-9]+)(?:\s|$)", line, re.IGNORECASE)
+        if match:
+            self.tools.add(int(match.group(1)))
+        elif re.match(r"START_PRINT(?:\s|$)", line, re.IGNORECASE):
+            initial = re.search(r"\bINITIAL_TOOL=([0-9]+)(?:\s|$)", line, re.IGNORECASE)
+            if initial:
+                self.tools.add(int(initial.group(1)))
+
+
+def body_used_tools(chunks):
+    scan = UsedTools()
+    for chunk in chunks:
+        scan.feed(chunk)
+    return scan.tools
+
+
 class PrintSubmission:
     def __init__(self, material):
         self.material = material
 
-    def _pending_stop_binding(self, request):
+    def _pending_stop_binding(self, request=None):
+        """The print start that is being prepared now, or None."""
         printer = self.material.printer
         now = printer.get_reactor().monotonic()
         sd = printer.lookup_object('virtual_sdcard')
         stats = printer.lookup_object('print_stats').get_status(now)
         submission = self.print_submission
-        if (printer.is_shutdown()
-                or printer.lookup_object('webhooks').get_status(now).get('state') != 'ready'
-                or any(printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC'))
-                or request['session'] != self.material.session_id
-                or submission.get('session') != request['session']
-                or submission.get('id') != request['start']
-                or submission.get('file') != request['file']
-                or submission.get('state') != 'pending'
+        if (submission.get('state') != 'pending'
                 or sd.is_active() or sd.is_cmd_from_sd()
-                or stats.get('state') in ('printing', 'paused')
-                or self.material._print_cancel_active()):
-            raise ValueError('Pending print start changed; refresh cancellation')
+                or stats.get('state') in ('printing', 'paused')):
+            return None
         return (submission, getattr(self.material, '_command_generation', 0),
                 getattr(sd, 'current_file', None), stats.get('filename'))
 
+    @staticmethod
+    def _stop_request(web_request):
+        request_id = web_request.get_str('id', '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', request_id or ''):
+            request_id = 'cancel_' + uuid.uuid4().hex
+        return dict(id=request_id, session=web_request.get_str('session', ''),
+                    file=web_request.get_str('file', ''), start=web_request.get_str('start', ''))
+
     def review_pending_stop(self, web_request):
-        request = {key: web_request.get_str(key) for key in ('id', 'session', 'file', 'start')}
-        if (not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', request['id'])
-                or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}', request['start'])
-                or not 0 < len(request['file']) <= 4096):
-            raise ValueError('Invalid pending-start cancellation request')
-        binding = self._pending_stop_binding(request)
-        cancellation = self.material._cancellation()
-        if request['id'] in getattr(cancellation, '_print_cancel_requests', set()):
-            raise ValueError('Cancellation ID was already attempted')
-        now = self.material.printer.get_reactor().monotonic()
-        tickets = {key: value for key, value in getattr(self, '_pending_stop_tickets', {}).items()
-                   if not value['used'] and now < value['expires']}
-        old = tickets.get(request['id'])
-        if old is not None:
-            if (old['binding'][0] is not binding[0] or old['binding'][1:] != binding[1:]
-                    or any(old['request'][key] != value for key, value in request.items())):
-                raise ValueError('Pending-start cancellation review changed')
-            web_request.send(dict(request=old['request']))
-            return
-        if len(tickets) >= 1024:
-            raise ValueError('Too many pending-start cancellation reviews')
+        """Compatibility echo; cancel_pending_stop does not check the token."""
+        request = self._stop_request(web_request)
         request['token'] = uuid.uuid4().hex
-        tickets[request['id']] = dict(request=dict(request), binding=binding, used=False, expires=now + 60.)
-        self._pending_stop_tickets = tickets
         web_request.send(dict(request=request))
 
     def cancel_pending_stop(self, web_request):
-        request = {key: web_request.get_str(key) for key in ('id', 'session', 'file', 'start', 'token')}
-        ticket = getattr(self, '_pending_stop_tickets', {}).get(request['id'])
-        now = self.material.printer.get_reactor().monotonic()
-        if ticket is None or ticket['used'] or now >= ticket['expires'] or request != ticket['request']:
-            raise ValueError('Pending-start cancellation review expired, changed or was used')
-        binding = self._pending_stop_binding(request)
-        if ticket['binding'][0] is not binding[0] or ticket['binding'][1:] != binding[1:]:
-            raise ValueError('Pending start changed after cancellation review')
-        ticket['used'] = True
-        web_request.send(self._retire_pending_start(request, binding))
+        """Stop the print start being prepared now, or the print if it began."""
+        request = self._stop_request(web_request)
+        binding = self._pending_stop_binding()
+        if binding is not None:
+            request['file'] = binding[0].get('file', request['file'])
+            request['start'] = binding[0].get('id', request['start'])
+            return web_request.send(self._retire_pending_start(request, binding))
+        cancellation = self.material._cancellation()
+        sd = self.material.printer.lookup_object('virtual_sdcard')
+        if getattr(sd, 'current_file', None) is not None:
+            return web_request.send(cancellation._begin_print_cancel(request['id'], cancellation._live_binding()))
+        if cancellation._print_cancel.get('state') in ('pending', 'complete'):
+            return web_request.send(copy.deepcopy(cancellation._print_cancel))
+        return web_request.send(cancellation._idle_cleanup(request['id']))
 
     def cancel_current_pending_start(self):
-        submission = getattr(self, 'print_submission', {})
-        if submission.get('state') != 'pending':
+        binding = self._pending_stop_binding()
+        if binding is None:
             return None
-        request = dict(id='legacy_cancel_' + uuid.uuid4().hex, session=self.material.session_id,
-                       file=submission['file'], start=submission['id'])
-        return self._retire_pending_start(request, self._pending_stop_binding(request))
+        submission = binding[0]
+        request = dict(id='cancel_' + uuid.uuid4().hex, session=self.material.session_id,
+                       file=submission.get('file', ''), start=submission.get('id', ''))
+        return self._retire_pending_start(request, binding)
 
     def _retire_pending_start(self, request, binding):
         # No SD execution, heating or movement has been dispatched in this
-        # phase. Retire its generation before acknowledging Stop. The command
-        # and scan recheck this fence before writing evidence or opening SD.
+        # phase. The generation bump is the in-process signal the start
+        # command and file scan check before opening the file.
         self.material._command_generation = binding[1] + 1
         self.print_submission.update(state='not_started', message='Print cancelled before it started.',
                                      error='Cancelled by user')
         self.material._pending_recovery_submission = None
         cancellation = self.material._cancellation()
-        used = getattr(cancellation, '_print_cancel_requests', set())
-        if len(used) >= 1024:
-            used = set()
-        cancellation._print_cancel_requests = used | {request['id']}
         cancellation._print_cancel_live_binding = None
-        cancellation._print_cancel = dict(version=3, id=request['id'], session=request['session'],
+        cancellation._print_cancel = dict(version=3, id=request['id'], session=self.material.session_id,
             file=request['file'], state='complete', phase='complete', message='Print cancelled before it started',
             stages=[dict(name=name, state='complete') for name in cancellation._CANCEL_STAGES],
             stop_point=dict(phase='file_preparation', label='Reading/processing G-code',
                             state='start retired; no heating or movement dispatched'))
-        cancellation._record_print_cancel()
         return copy.deepcopy(cancellation._print_cancel)
 
     def _print_admission(self, gcmd, openace=False):
@@ -119,15 +131,29 @@ class PrintSubmission:
         if not openace and any(self.material._material_operation_active(name)
                                for name in ("filament_operation", "toolhead_operation")):
             raise gcmd.error("Wait for the running filament or toolhead operation before starting a print")
+        if openace and self.material.filament_operation.get('physical_owner') == 'wm' and self.material.filament_operation.get('state') in ('pending', 'running'):
+            raise gcmd.error('Resolve the WM manual filament operation before starting a print')
+        toolhead = getattr(self.material, 'toolhead_operation', {})
+        if openace and toolhead.get('state') in ('pending', 'running'):
+            raise gcmd.error('Resolve the toolhead operation before starting a print')
+        extruder = getattr(self.material, '_extruder_service', None)
+        if extruder is not None:
+            extrusion_state = extruder.result.get('state')
+            if extrusion_state in ('pending', 'running'):
+                raise gcmd.error('Resolve the extrusion operation before starting a print')
         now = self.material.printer.get_reactor().monotonic()
         stats = self.material.printer.lookup_object("print_stats").get_status(now)
         sd = self.material.printer.lookup_object("virtual_sdcard")
         paused = self.material.printer.lookup_object("pause_resume").get_status(now)
-        if (stats.get("state") not in (("standby", "complete", "cancelled") if openace
-                    else ("standby", "complete", "cancelled", "error"))
+        if (stats.get("state") not in ("standby", "complete", "cancelled", "error")
                 or paused.get("is_paused") is not False
                 or sd.is_active() or sd.is_cmd_from_sd()):
             raise gcmd.error("Another print or recovery context is active")
+        if openace and stats.get("state") == "error":
+            try:
+                self.material._openace_idle_status(now)
+            except ValueError as error:
+                raise gcmd.error(str(error))
         return sd
 
 
@@ -136,30 +162,19 @@ class PrintSubmission:
             return self.material._openace_print_plan(gcmd, request)
         # Validation is complete before any settings, file reset or motion.
         sd = self._print_admission(gcmd)
-        if not isinstance(request, dict) or set(request) - {"sequence", "material_confirmation", "sliced_materials"} != {
-                "id", "session", "profile_revision", "file", "mapping",
-                "expected_mapping", "leveling"}:
+        # session, profile_revision, expected_mapping and sequence from older
+        # screens are accepted and not compared: the chosen mapping is applied
+        # over the current one with the current filament settings.
+        if not isinstance(request, dict) or not {"id", "file", "mapping", "leveling"} <= set(request):
             raise ValueError("Invalid print request fields")
-        ticket = request["id"]
-        if not isinstance(ticket, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", ticket):
-            raise ValueError("Invalid print request ID")
-        if request["session"] != self.material.session_id:
-            raise ValueError("Printer session changed; refresh preview")
         self._check_print_ticket(request)
         if type(request["leveling"]) is not bool:
             raise ValueError("Invalid leveling option")
         profiles, revision = self.material._profiles()
-        if request["profile_revision"] != revision:
-            raise ValueError("Filament settings changed; refresh preview")
         variables = self.material.printer.lookup_object("save_variables").get_status(
             self.material.printer.get_reactor().monotonic())["variables"]
         previous = [variables.get("box_modify_t%d" % i) for i in range(4)]
-        expected = request["expected_mapping"]
-        if (not isinstance(expected, list) or len(expected) != 4
-                or any(type(v) is not int or not 0 <= v <= 3 for v in expected)
-                or any(type(v) is not int for v in previous)
-                or previous != expected):
-            raise ValueError("Tool mapping changed; refresh preview")
+        previous = [v if type(v) is int and 0 <= v <= 3 else i for i, v in enumerate(previous)]
         chosen = request["mapping"]
         if not isinstance(chosen, dict) or not chosen or len(chosen) > 4:
             raise ValueError("Choose destinations for the sliced tools")
@@ -172,50 +187,18 @@ class PrintSubmission:
                 raise ValueError("Selected physical head is not installed")
             mapping[int(tool)] = head
         self._require_print_materials(request, profiles)
-        full, identity = self._print_file(sd, request["file"])
+        full, identity = self._print_file(sd, request["file"], current=True)
         return mapping, full, identity
 
 
     def _check_print_ticket(self, request):
+        """The request id only names the result; it is not a ticket."""
         ticket = request.get("id")
-        if request.get("session") != self.material.session_id:
-            raise ValueError("Printer session changed; refresh preview")
         if not isinstance(ticket, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", ticket):
             raise ValueError("Invalid print request ID")
-        if "sequence" in request:
-            sequence = request["sequence"]
-            if (type(sequence) is not int or not 1 <= sequence <= 9007199254740991
-                    or ticket != "print_%d" % sequence):
-                raise ValueError("Invalid sequenced print request identity")
-            if sequence != getattr(self, "_print_request_sequence", 0) + 1:
-                raise ValueError("Print request sequence expired; refresh preview and check its result")
-        else:
-            if ticket.startswith("print_"):
-                raise ValueError("Sequenced print request ID requires its sequence")
-            if len(self._print_requests) >= 1024:
-                raise ValueError("Legacy print request capacity reached; refresh with a sequence-capable client")
-        if ticket in self._print_requests:
-            raise ValueError("Print request already attempted; check its result")
-
 
     def _remember_print_ticket(self, request):
-        if isinstance(request, dict) and request.get("owner") == "openace":
-            ticket = request.get("id")
-            if (request.get("session") != self.material.session_id or not isinstance(ticket, str)
-                    or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", ticket)
-                    or ticket in self._print_requests or len(self._print_requests) >= 1024):
-                return False
-            self._print_requests.add(ticket)
-            return True
-        try:
-            self._check_print_ticket(request)
-        except (AttributeError, ValueError):
-            return False
-        if "sequence" in request:
-            self._print_request_sequence = request["sequence"]
-        else:
-            self._print_requests.add(request["id"])
-        return True
+        return isinstance(request, dict) and isinstance(request.get("id"), str)
 
 
     def _require_print_materials(self, request, profiles=None):
@@ -234,14 +217,11 @@ class PrintSubmission:
         loaded = self.material._loaded_filament_status(now)
         for tool, head in request["mapping"].items():
             key = "h%d" % head
+            # The live head sensor decides; a slicer/profile material name
+            # mismatch or a missing saved "loaded" record is not a refusal.
             if sensed.get(key, {}).get("state") != "loaded":
-                raise ValueError("Head %d filament sensor is empty or unavailable" % (head + 1))
-            configured = profiles.get(key, {}).get("material", "")
-            expected = sliced.get(tool, "")
-            needs_review = (not configured or loaded.get(key, {}).get("state") != "loaded"
-                            or (expected and configured.casefold() != expected.casefold()))
-            if needs_review and not confirmation:
-                raise ValueError("Confirm filament metadata/loading for Head %d before printing" % (head + 1))
+                raise ValueError("Head %d has no filament at its sensor. Load Head %d, then start the print."
+                                 % (head + 1, head + 1))
 
 
     def _require_loaded_print_heads(self, heads):
@@ -252,7 +232,7 @@ class PrintSubmission:
                 raise ValueError("Load filament in Head %d before printing" % (head + 1))
 
 
-    def _print_file_identity(self, sd, identity):
+    def _print_file_identity(self, sd, identity, current=False):
         if not isinstance(identity, dict) or set(identity) != {"path", "size", "modified"}:
             raise ValueError("Invalid file identity")
         path = identity["path"]
@@ -269,13 +249,17 @@ class PrintSubmission:
         if os.path.commonpath([root, full]) != root:
             raise ValueError("Print file is outside the G-code directory")
         info = os.stat(full)
-        if not stat.S_ISREG(info.st_mode) or info.st_size != size or info.st_mtime != modified:
-            raise ValueError("Print file changed; refresh preview")
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("The print file is not available.")
+        # Print start (current=True) uses the file as it is now. Power-loss
+        # recovery continues only the exact file its checkpoint was saved for.
+        if not current and (info.st_size != size or info.st_mtime != modified):
+            raise ValueError("Print file changed since it was saved; start it again.")
         return full, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-    def _print_file(self, sd, identity):
-        full, file_identity = self._print_file_identity(sd, identity)
+    def _print_file(self, sd, identity, current=False):
+        full, file_identity = self._print_file_identity(sd, identity, current)
         path = identity["path"]
         # The stock loader enumerates files and can case-fold names. Require the
         # exact selected entry so it cannot silently choose a different file.
@@ -283,6 +267,31 @@ class PrintSubmission:
             raise ValueError("Print file is not available to the SD loader")
         return full, file_identity
 
+
+    def _scan_used_tools(self, full, identity):
+        """Read the body for its tools when the recovery staging did not."""
+        try:
+            from .wmp_plr_jobs import _ScanCooperator
+        except ImportError:
+            from wmp_plr_jobs import _ScanCooperator
+        used = UsedTools()
+        cooperate = _ScanCooperator(self.material.printer.get_reactor(), source='submission-tools')
+        with open(full, "rb") as stream:
+            if self._file_identity_of(stream) != identity:
+                raise ValueError("Print file changed before its tools were read")
+            for chunk in iter(lambda: stream.readline(65536), b""):
+                used.feed(chunk)
+                cooperate.advance(len(chunk))
+            if self._file_identity_of(stream) != identity:
+                raise ValueError("Print file changed while its tools were read")
+        cooperate.finish()
+        used.complete = True
+        return used
+
+    @staticmethod
+    def _file_identity_of(stream):
+        info = os.fstat(stream.fileno())
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
     def cmd_DISPATCH_SD_PRINT(self, gcmd):
         # The vendor extended-command parser strips #, ; and * even inside
@@ -336,24 +345,28 @@ class PrintSubmission:
         gcode = self.material.printer.lookup_object("gcode")
         sd_dispatch_attempted = False
         generation = getattr(self.material, "_command_generation", 0)
+        previous_mapping = None
         try:
             self.material._pending_recovery_submission = None
             # Invalidate historical material evidence before the first admitted
             # new-job side effect, including a startup that subsequently fails.
             self.material._print_recovery_error = ""
-            try:
-                self.material._write_recovery_job({"version": 1, "state": "invalidated",
-                                          "reason": "new-print", "id": ticket,
-                                          "session": self.material.session_id})
-            except (OSError, ValueError) as error:
-                if mapping is None:
-                    raise
-                self.material._disable_print_recovery("New-job evidence unavailable: " + str(error))
-                gcmd.respond_info("Print will continue without recovery: " + str(error))
+            if mapping is not None:
+                variables = self.material.printer.lookup_object("save_variables").get_status(
+                    self.material.printer.get_reactor().monotonic())["variables"]
+                previous_mapping = {}
+                for tool in range(4):
+                    primary = variables.get("box_modify_t%d" % tool)
+                    if type(primary) is not int:
+                        continue
+                    backup = variables.get("box_modify_t%d_backup" % tool)
+                    previous_mapping["box_modify_t%d" % tool] = primary
+                    previous_mapping["box_modify_t%d_backup" % tool] = backup if type(backup) is int else primary
             for tool, head in enumerate(mapping or []):
                 gcode.run_script_from_command("SAVE_VARIABLE VARIABLE=box_modify_t%d VALUE=%d" % (tool, head))
                 gcode.run_script_from_command("SAVE_VARIABLE VARIABLE=box_modify_t%d_backup VALUE=%d" % (tool, head))
-            gcode.run_script_from_command("G30" if request["leveling"] else "G31")
+            used = UsedTools() if mapping is not None else None
+            self.material._submission_tool_scan = used
             if not getattr(self.material, "_print_recovery_error", ""):
                 try:
                     self.material._stage_recovery_job(gcmd, request, full, identity, mapping, admitted_recipes)
@@ -362,27 +375,26 @@ class PrintSubmission:
                         raise
                     self.material._disable_print_recovery("Job evidence unavailable: " + str(error))
                     gcmd.respond_info("Print will continue without recovery: " + str(error))
+            self.material._submission_tool_scan = None
+            if used is not None:
+                if not used.complete:
+                    used = self._scan_used_tools(full, identity)
+                unmapped = sorted(tool for tool in used.tools if str(tool) not in request["mapping"])
+                if unmapped:
+                    # Never print a used slicer tool on a head nobody chose.
+                    for name, value in sorted(previous_mapping.items()):
+                        gcode.run_script_from_command("SAVE_VARIABLE VARIABLE=%s VALUE=%d" % (name, value))
+                    raise gcmd.error("T%d in this file has no head assigned; choose one and start again."
+                                     % unmapped[0])
+            gcode.run_script_from_command("G30" if request["leveling"] else "G31")
             if mapping is None:
-                _, fresh_full, fresh_identity = self.material._openace_print_plan(gcmd, request, recheck=True)
-                if fresh_full != full or fresh_identity != identity:
-                    raise gcmd.error("Print file changed during preparation; not started")
+                # Something may have started while preparing; check live state again.
+                self.material._openace_print_plan(gcmd, request, recheck=True)
                 script = 'SDCARD_PRINT_FILE FILENAME="%s" OPENACE_MAP="%s"' % (
                     request["file"]["path"], json.dumps(request["pairs"], separators=(",", ":")))
             else:
                 sd = self._print_admission(gcmd)
-                current = self.material.printer.lookup_object("save_variables").get_status(
-                    self.material.printer.get_reactor().monotonic())["variables"]
-                if any(current.get("box_modify_t%d%s" % (tool, suffix)) != head
-                       for tool, head in enumerate(mapping) for suffix in ("", "_backup")):
-                    raise gcmd.error("Prepared mapping was not confirmed; not started")
                 self._require_print_materials(request)
-                if self.material._profile_recipes(admitted_recipes) != admitted_recipes:
-                    raise gcmd.error("Filament recipe changed during preparation; not started")
-                if os.path.realpath(os.path.join(sd.sdcard_dirname, request["file"]["path"])) != full:
-                    raise gcmd.error("Print file changed during preparation; not started")
-                info = os.stat(full)
-                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != identity:
-                    raise gcmd.error("Print file changed during preparation; not started")
                 script = 'SDCARD_PRINT_FILE FILENAME="%s"' % request["file"]["path"]
                 if any(char in request["file"]["path"] for char in "#;*"):
                     script = "_WMP_DISPATCH_SD_PRINT FILENAME_HEX=%s SESSION=%s GENERATION=%d" % (
@@ -401,13 +413,23 @@ class PrintSubmission:
             self.material._pending_recovery_submission = None
             self.print_submission["state"] = (
                 "unknown" if sd_dispatch_attempted else "not_started")
-            if not sd_dispatch_attempted and self.print_submission.get("error") != "Cancelled by user":
-                self.print_submission["message"] = (
-                    "Print was not started. Preparation failed; tool mapping or leveling "
-                    "settings may have changed. Review them before trying again.")
+            if sd_dispatch_attempted:
+                self.print_submission["error"] = str(error)[:240]
+            elif self.print_submission.get("error") != "Cancelled by user":
+                self.print_submission["message"] = "Print was not started: " + str(error)[:200]
                 self.print_submission["error"] = str(error)[:240]
             raise
         self.print_submission["state"] = "submitted"
+        publication = self.material.printer.lookup_object("wmp_screen", None)
+        if publication is not None:
+            sd = self.material.printer.lookup_object("virtual_sdcard", None)
+            stats = self.material.printer.lookup_object("print_stats", None)
+            if stats is not None:
+                now = self.material.printer.get_reactor().monotonic()
+                filename = self.print_submission["file"]
+                if stats.get_status(now).get("filename") == filename:
+                    publication.bind_completed_file(
+                        filename, getattr(sd, "current_file", None), ticket)
         gcmd.respond_info("Print submitted: " + ticket)
 
 

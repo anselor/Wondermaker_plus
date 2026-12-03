@@ -666,7 +666,7 @@
     "width": 660,
     "view": {
       "steps": [],
-      "instruction": "Calibration stopped. Cleanup is incomplete.\n\nHoming incomplete; automatic park skipped.\n\nInspect the printer before retrying."
+      "instruction": "Calibration stopped. Cleanup is incomplete.\n\nCoupling fault unresolved; automatic park skipped.\n\nInspect the printer before retrying."
     }
   },
   {

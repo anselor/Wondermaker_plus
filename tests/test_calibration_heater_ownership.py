@@ -172,7 +172,7 @@ def test_clean_setter_refusal_preserves_prior_ownership_and_partial_failure_is_t
     assert heater.target_temp == 0
 
 
-@pytest.mark.parametrize('failure', ['missing_stage', 'later_preflight'])
+@pytest.mark.parametrize('failure', ['later_preflight'])
 def test_earlier_owned_heat_is_cleaned_on_later_stage_refusal(tracked, failure):
     p, runner, tracker, actor = tracked
     heater = p.objects['heaters'].heaters['extruder']

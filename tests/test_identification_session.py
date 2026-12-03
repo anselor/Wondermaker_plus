@@ -52,9 +52,8 @@ def session(files, hardware):
 def test_full_sequence_commits_only_after_docking_and_has_numbered_stages(files):
     hardware = Hardware()
     operation = session(files, hardware)
-    journal = operation.run()
-    assert operation.state == 'complete'
-    assert json.loads(journal.read_text())['state'] == 'committed'
+    written = operation.run()
+    assert operation.state == 'complete' and isinstance(written, list)
     assert hardware.commands[-2:] == ['SAVE_VARIABLE VARIABLE=is_nozzle_setting VALUE=0', 'M400']
     assert [s['number'] for s in operation.status()['steps']] == list(range(1, 8))
     assert all(s['state'] == 'complete' for s in operation.status()['steps'])
@@ -133,7 +132,7 @@ def test_pause_arriving_during_pickup_stops_further_motion(files):
     hardware.execute = pause_during_pickup
     operation = session(files, hardware)
     before = snapshot(files)
-    with pytest.raises(ValueError, match='idle printer'):
+    with pytest.raises(ValueError, match='identification stopped'):
         operation.run()
     pick = hardware.commands.index('_CHANGE_TOOL T=0')
     assert hardware.commands[pick + 1:] == ['M400', 'SAVE_VARIABLE VARIABLE=is_nozzle_setting VALUE=0']

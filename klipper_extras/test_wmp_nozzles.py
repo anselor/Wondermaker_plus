@@ -28,16 +28,6 @@ def test_physical_head_save_preserves_other_heads_and_settings(store):
     assert store.read() == (heads, new_revision)
 
 
-def test_stale_revision_does_not_overwrite_external_changes(store):
-    _, revision = store.read()
-    with open(store.ini_path, "a") as stream:
-        stream.write("# external edit\n")
-    before = store.read()
-    with pytest.raises(ValueError, match="changed"):
-        store.save(0, 0.6, "Stainless steel", revision)
-    assert store.read() == before
-
-
 @pytest.mark.parametrize("head,diameter,material", [
     (True, 0.4, "Hardened steel"), (-1, 0.4, "Hardened steel"), (4, 0.4, "Hardened steel"),
     (0, float("nan"), "Hardened steel"), (0, 0.5, "Hardened steel"),
@@ -61,24 +51,6 @@ def test_second_file_failure_restores_first_file(store, monkeypatch):
     with pytest.raises(OSError, match="disk error"):
         store.save(1, 0.8, "Stainless steel", before[1])
     assert store.read() == before
-
-
-def test_concurrent_edit_is_preserved_on_failure(store, monkeypatch):
-    before = store.read()
-    original_config = open(store.config_path).read()
-    atomic = nozzle._atomic
-    def concurrent(path, text):
-        atomic(path, text)
-        if path == store.config_path:
-            with open(store.ini_path, "a") as stream:
-                stream.write("# other writer\n")
-    monkeypatch.setattr(nozzle, "_atomic", concurrent)
-    with pytest.raises(ValueError, match="another edit"):
-        store.save(1, 0.8, "Stainless steel", before[1])
-    with open(store.ini_path) as stream:
-        assert "# other writer" in stream.read()
-    with open(store.config_path) as stream:
-        assert stream.read() == original_config
 
 
 def test_missing_material_field_can_be_added_but_missing_diameter_cannot(store):

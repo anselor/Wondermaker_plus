@@ -69,3 +69,102 @@ def test_saved_default_still_loads_without_unrequested_reprobe():
     assert any(command == 'BED_MESH_PROFILE_BASE' and args.get('LOAD') == 'default'
                for command, args in model.events)
     assert model.sv['probe_tool'] == 0
+
+
+@pytest.mark.parametrize('failed_selection', [1, 2])
+@pytest.mark.parametrize('reference_lost', [False, True])
+def test_openace_startup_replay_finishes_only_incomplete_stages(failed_selection, reference_lost):
+    model = RecoveryModel()
+    model.p['wm_material'] = {}
+    model.material_handlers = {
+        '_WMP_RECOVERY_JOB_' + stage: lambda: None for stage in ('CLEAR', 'BEGIN', 'COMMIT')
+    }
+    model.p['openace'] = {'tool_extruder_index': {'2': 0}}
+
+    class InterruptSelection(list):
+        selections = 0
+
+        def append(self, event):
+            super().append(event)
+            if event[0] == 'T2':
+                if not self.selections:
+                    assert self[-2] == ('_WMP_PRINT_STAGE', {'PHASE': 'initial_tool', 'TOOL': '2'})
+                self.selections += 1
+                if self.selections == failed_selection:
+                    raise StartupFailure('selection interrupted')
+
+    model.events = InterruptSelection()
+    with pytest.raises(StartupFailure):
+        model.start(INITIAL_TOOL=2)
+    macro = model.p['gcode_macro START_PRINT']
+    assert macro['openace_start_stage'] == ('prepared' if failed_selection == 1 else 'purged')
+    model.p['print_stats']['state'] = 'paused'
+    if reference_lost:
+        model.p['wmp_recovery']['z_reference_valid'] = False
+
+    replay_from = len(model.events)
+    model.start(INITIAL_TOOL=2, OPENACE_REPLAY=1)
+    replay = model.events[replay_from:]
+    assert any(command == 'G28' for command, _ in replay) is reference_lost
+    assert any(command == 'BED_MESH_CALIBRATE' for command, _ in replay) is reference_lost
+    assert any(command == 'M109' for command, _ in replay)
+    assert sum(command == 'G1' and args.get('E') == '20' for command, args in model.events) == 1
+    assert macro['print_body_ready'] is True
+
+    replay_from = len(model.events)
+    model.start(INITIAL_TOOL=2, OPENACE_REPLAY=1)
+    assert model.events[replay_from:] == []
+    model.p['wmp_recovery']['z_reference_valid'] = False
+    with pytest.raises(ValueError, match='after the print body'):
+        model.start(INITIAL_TOOL=2, OPENACE_REPLAY=1)
+    assert model.events[replay_from:] == []
+
+
+@pytest.mark.parametrize('change', ['file', 'assignment'])
+def test_openace_replay_refuses_stale_startup(change):
+    model = RecoveryModel()
+    model.p['openace'] = {'tool_extruder_index': {'2': 0}}
+    macro = model.p['gcode_macro START_PRINT']
+    file_name = model.p['print_stats']['filename']
+    macro.update(openace_start_stage='prepared', openace_start_head=0,
+                 openace_start_file=file_name.encode('utf-8').hex())
+    if change == 'file':
+        model.p['print_stats']['filename'] = 'other.gcode'
+        reason = 'selected print'
+    else:
+        model.p['openace']['tool_extruder_index']['2'] = 1
+        reason = 'initial tool assignment'
+    with pytest.raises(ValueError, match=reason):
+        model.start(INITIAL_TOOL=2, OPENACE_REPLAY=1)
+    assert model.events == []
+
+
+def test_openace_replay_asks_to_clear_partial_purge_once():
+    model = RecoveryModel()
+    model.p['openace'] = {'tool_extruder_index': {'2': 0}}
+
+    class InterruptPurge(list):
+        def append(self, event):
+            super().append(event)
+            if event[0] == 'G1' and event[1].get('E') == '20':
+                raise StartupFailure('purge interrupted')
+
+    model.events = InterruptPurge()
+    with pytest.raises(StartupFailure):
+        model.start(INITIAL_TOOL=2)
+    macro = model.p['gcode_macro START_PRINT']
+    assert macro['openace_start_stage'] == 'purging'
+    model.p['print_stats']['state'] = 'paused'
+    model.events = []
+
+    with pytest.raises(ValueError, match='Clear the purge line'):
+        model.start(INITIAL_TOOL=2, OPENACE_REPLAY=1)
+    assert macro['openace_start_stage'] == 'prepared'
+    assert [command for command, _ in model.events] == [
+        'SET_GCODE_VARIABLE', '_WMP_OPENACE_START_PURGE_RETRY']
+
+    model.events.clear()
+    model.start(INITIAL_TOOL=2, OPENACE_REPLAY=1)
+    assert not any(command in ('G28', 'BED_MESH_CALIBRATE') for command, _ in model.events)
+    assert sum(command == 'G1' and args.get('E') == '20' for command, args in model.events) == 1
+    assert macro['print_body_ready'] is True

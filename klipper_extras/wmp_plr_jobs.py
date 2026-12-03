@@ -8,6 +8,36 @@ import re
 import uuid
 
 
+try:
+    from .wmp_openace_adapter import openace_status
+except ImportError:
+    from wmp_openace_adapter import openace_status
+
+
+def validate_openace_recovery_map(source, pairs):
+    if (not isinstance(source, str)
+            or not (source.startswith("default") or source == "override")
+            or not isinstance(pairs, list) or not 0 < len(pairs) <= 256
+            or any(not isinstance(pair, list) or len(pair) != 2
+                   or any(type(number) is not int or not 0 <= number < 256 for number in pair)
+                   for pair in pairs)):
+        raise ValueError("openACE print map is unavailable")
+    if len({pair[0] for pair in pairs}) != len(pairs):
+        raise ValueError("openACE print map contains duplicate sliced tools")
+    return {"source": source, "pairs": [list(pair) for pair in pairs]}
+
+
+def openace_recovery_job(printer, now, include_tool=True):
+    """Copy the active job's public map and selected tool at a command boundary."""
+    job = openace_status(printer, now, read_only=True).get("job")
+    if not isinstance(job, dict) or job.get("active") is not True:
+        raise ValueError("openACE has no active print map")
+    tool = job.get("current_tool") if include_tool else None
+    if tool is not None and (type(tool) is not int or not 0 <= tool < 256):
+        raise ValueError("openACE current tool is unavailable")
+    return validate_openace_recovery_map(job.get("source"), job.get("pairs")), tool
+
+
 class _ScanCooperator:
     """Bound startup bookkeeping without changing the active G-code stream."""
     def __init__(self, reactor, progress=None, source=''):
@@ -49,7 +79,7 @@ class RecoveryJobs:
     def __init__(self, material):
         self.material = material
 
-    def _pending_recovery_file(self):
+    def _pending_recovery_file(self, owner="standalone"):
         pending = getattr(self, "_pending_recovery_submission", None)
         if not pending:
             raise ValueError("No current managed print submission: submission is absent")
@@ -57,9 +87,10 @@ class RecoveryJobs:
             raise ValueError("No current managed print submission: backend session changed")
         now = self.material.printer.get_reactor().monotonic()
         sd = self.material.printer.lookup_object("virtual_sdcard")
-        prefix = "Recovery material commit requires the active standalone SD startup: "
-        if self.material.printer.lookup_object("openace", None) is not None:
-            raise ValueError(prefix + "openACE owns the printer")
+        prefix = "Recovery material commit requires the active %s SD startup: " % owner
+        ace_present = self.material.printer.lookup_object("openace", None) is not None
+        if ace_present != (owner == "openace") or pending["record"].get("owner") != owner:
+            raise ValueError(prefix + "print ownership changed")
         if not sd.is_cmd_from_sd():
             raise ValueError(prefix + "command is not from virtual SD")
         if not sd.is_active():
@@ -80,14 +111,12 @@ class RecoveryJobs:
                 changed = [field for field, before, after in zip(
                     ("device", "inode", "size", "mtime_ns"), pending["identity"], actual) if before != after]
                 raise ValueError("Active SD file changed after submission: %s %s" % (label, ", ".join(changed)))
-        if self.material._read_recovery_job() != pending["record"]:
-            raise ValueError("Staged recovery material evidence changed")
         return pending
 
 
-    def _stage_active_sd_recovery(self):
+    def _stage_active_sd_recovery(self, owner="standalone"):
         """Stage optional evidence from the actual SD job, regardless of UI."""
-        binding = self.material._stock_startup_file()
+        binding = self.material._stock_startup_file(allow_openace=owner == "openace")
         sd = self.material.printer.lookup_object("virtual_sdcard")
         relative = os.path.relpath(binding["path"], os.path.realpath(sd.sdcard_dirname))
         if relative == ".." or relative.startswith(".." + os.sep):
@@ -133,9 +162,9 @@ class RecoveryJobs:
                 cooperate.advance(len(raw))
         cooperate.finish()
         self.material._finish_usage_scan(usage, content.hexdigest(), binding["stream"])
-        if not tools:
+        if owner == "standalone" and not tools:
             raise ValueError("Cannot identify physical tool requirements in the SD file")
-        current = self.material._stock_startup_file()
+        current = self.material._stock_startup_file(allow_openace=owner == "openace")
         if any(current[key] != binding[key] for key in binding):
             raise ValueError("Active SD job changed while staging recovery")
         now = self.material.printer.get_reactor().monotonic()
@@ -143,8 +172,9 @@ class RecoveryJobs:
         mapping = [variables.get("box_modify_t%d" % tool) for tool in range(4)]
         if any(type(head) is not int or head not in range(4) for head in mapping):
             raise ValueError("Physical print mapping is unavailable")
-        loaded, heads = self.material._loaded_filament_status(now), {}
-        for tool in tools:
+        loaded = self.material._loaded_filament_status(now) if owner == "standalone" else {}
+        heads = {}
+        for tool in tools if owner == "standalone" else ():
             key = "h%d" % mapping[tool]
             head = loaded.get(key, {})
             if head.get("state") != "loaded" or not isinstance(head.get("identity"), dict):
@@ -152,13 +182,12 @@ class RecoveryJobs:
             self.material._validate_identity(head["identity"])
             heads[key] = {"source": head.get("source"), "identity": copy.deepcopy(head["identity"])}
         info = os.stat(binding["path"])
-        record = {"version": 1, "state": "staged", "owner": "standalone",
+        record = {"version": 1, "state": "staged", "owner": owner,
                   "id": "sd_" + uuid.uuid4().hex, "session": self.material.session_id,
                   "file": {"path": relative, "size": info.st_size, "modified": info.st_mtime,
                            "sha256": content.hexdigest()},
-                  "mapping": mapping, "required_tools": {str(tool): mapping[tool] for tool in sorted(tools)},
+                  "mapping": mapping, "required_tools": {str(tool): mapping[tool] for tool in sorted(tools)} if owner == "standalone" else {},
                   "heads": heads}
-        self.material._write_recovery_job(record)
         self._pending_recovery_submission = {"record": record, "full": binding["path"],
                                              "identity": binding["identity"]}
         return self._pending_recovery_submission
@@ -167,15 +196,25 @@ class RecoveryJobs:
     def cmd_RECOVERY_JOB_BEGIN(self, gcmd):
         self.material._bind_usage_stream()
         self.material._print_recovery_error = ""
-        if any(self.material.printer.lookup_object(owner, None) is not None for owner in ("openace", "AFC")):
+        ace = self.material.printer.lookup_object("openace", None)
+        ace_supports_recovery = False
+        if ace is not None:
+            try:
+                job = openace_status(self.material.printer, read_only=True).get("job")
+                ace_supports_recovery = isinstance(job, dict) and "current_tool" in job
+            except (OSError, ValueError, KeyError, AttributeError, TypeError):
+                pass  # Optional recovery must never prevent the print from starting.
+        if (self.material.printer.lookup_object("AFC", None) is not None
+                or (ace is not None and not ace_supports_recovery)):
             self._print_mesh_persisted = None
             self.cmd_RECOVERY_JOB_CLEAR(gcmd)
             return
+        owner = "openace" if ace is not None else "standalone"
         self._print_mesh_persisted = False
         # One fresh boundary per actual SD START_PRINT invocation. A nested
         # second BEGIN in the same source line cannot erase a current failure.
         try:
-            binding = self.material._stock_startup_file()
+            binding = self.material._stock_startup_file(allow_openace=owner == "openace")
             with open(binding["path"], "rb") as source:
                 source.seek(binding["positions"][0])
                 line = source.readline(8192).decode("utf-8", errors="replace")
@@ -196,7 +235,7 @@ class RecoveryJobs:
             pending = getattr(self, "_pending_recovery_submission", None)
             if pending:
                 try:
-                    pending = self._pending_recovery_file()
+                    pending = self._pending_recovery_file(owner)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     # An old submission cannot reserve a different current SD
                     # print. Build fresh optional evidence from the actual file.
@@ -204,7 +243,7 @@ class RecoveryJobs:
                     self._pending_recovery_submission = None
             if pending is None:
                 self.cmd_RECOVERY_JOB_CLEAR(gcmd)
-                pending = self._stage_active_sd_recovery()
+                pending = self._stage_active_sd_recovery(owner)
             if pending.get("begun"):
                 raise ValueError("Print recovery staging already began")
             self.material._begin_deposition_envelope(pending["record"])
@@ -226,7 +265,8 @@ class RecoveryJobs:
             gcmd.respond_info("No managed material snapshot; managed power-loss admission is unavailable")
             return
         try:
-            pending = self._pending_recovery_file()
+            owner = self._pending_recovery_submission["record"]["owner"]
+            pending = self._pending_recovery_file(owner)
             if not pending.get("begun"):
                 raise ValueError("Managed startup has not begun")
             now = self.material.printer.get_reactor().monotonic()
@@ -237,18 +277,18 @@ class RecoveryJobs:
                        "offsets": [variables.get("t%d_offset" % i) for i in range(4)],
                        "file_hex": record["file"]["path"].encode("utf-8").hex()}
             mesh = self.material.printer.lookup_object("bed_mesh").get_status(now)
-            if (context.get("version") != 2 or context.get("mapping") != record["mapping"]
-                    or context.get("file_hex") != record["file"]["path"].encode("utf-8").hex()
+            if (context.get("mapping") != record["mapping"]
                     or type(context.get("tool")) is not int or context["tool"] not in range(4)
                     or context.get("offsets") != [variables.get("t%d_offset" % i) for i in range(4)]
                     or any(variables.get("t%d_offset" % i) is None for i in range(4))
                     or context.get("mesh") != "wmp_print" or mesh.get("profile_name") != "wmp_print"
                     or "wmp_print" not in mesh.get("profiles", {})):
                 raise ValueError("Committed mesh, mapping or calibration differs from the managed job")
-            loaded = self.material._loaded_filament_status(now)
-            for key, saved in record["heads"].items():
-                if (not self.material._loaded_source_matches(loaded.get(key, {}), saved)):
-                    raise ValueError("Loaded filament changed during print startup")
+            if owner == "standalone":
+                loaded = self.material._loaded_filament_status(now)
+                for key, saved in record["heads"].items():
+                    if not self.material._loaded_source_matches(loaded.get(key, {}), saved):
+                        raise ValueError("Loaded filament changed during print startup")
             if any(self.material._material_operation_active(name)
                    for name in ("filament_operation", "toolhead_operation")):
                 raise ValueError("Unfinished material or tool operation at print startup")
@@ -263,8 +303,8 @@ class RecoveryJobs:
             current = self.material.printer.lookup_object("save_variables").get_status(now)["variables"]
             if current.get("wmp_print_context") != context:
                 raise ValueError("Print recovery context write was not confirmed")
-            committed = dict(record, state="committed", context=copy.deepcopy(context))
-            self.material._write_recovery_job(committed)
+            # From here the print saves only its checkpoint.
+            self.material._execution_evidence()._begin_print_capture(record["file"], context["tool"], owner)
             self._pending_recovery_submission = None
         except (OSError, ValueError, KeyError, TypeError, AttributeError,
                 self.material.printer.command_error) as error:
@@ -276,25 +316,27 @@ class RecoveryJobs:
     def cmd_RECOVERY_JOB_CLEAR(self, gcmd):
         self.material._deposition_envelope = None
         self._pending_recovery_submission = None
-        try:
-            self.material._write_recovery_job({"version": 1, "state": "invalidated",
-                                      "reason": "print-context-cleared", "session": self.material.session_id})
-            return True
-        except (OSError, ValueError) as error:
-            # The preceding macro already cleared the saved mesh context.
-            # Do not block cancellation's heater/motion cleanup on storage I/O.
-            gcmd.respond_info("Recovery material clear failed; cleared print context prevents admission: " + str(error))
-            return False
+        checkpoint_retired = True
+        if gcmd.get("RETIRE_CHECKPOINT", "0") == "1":
+            try:
+                self.material._execution_evidence()._retire_power_loss_checkpoint()
+            except OSError as error:
+                checkpoint_retired = False
+                gcmd.respond_info("Saved print could not be retired: " + str(error))
+            # The recovery mesh ([bed_mesh wmp_print] in its own file) belongs to
+            # the retired checkpoint. A file WM+ did not write is left alone.
+            try:
+                self.material._configuration_save().clear_print_mesh()
+            except (OSError, ValueError) as error:
+                checkpoint_retired = False
+                gcmd.respond_info("Recovery mesh was kept: " + str(error))
+        self.material._execution_evidence()._checkpoint_capture = None
+        return checkpoint_retired
 
 
     def _stage_recovery_job(self, gcmd, request, full, file_identity, mapping, admitted_recipes=None):
         if mapping is None:
-            # openACE must supply its own durable job/source contract. A stale
-            # standalone record must never become fallback authority for it.
-            self.material._write_recovery_job({"version": 1, "state": "owner-required",
-                                      "owner": "openace", "id": request["id"],
-                                      "session": self.material.session_id})
-            return
+            return  # openACE prints are staged from the SD file at START_PRINT.
 
         # Recovery metadata is optional, but keep its pre-scan snapshot so an
         # intervening used-head/source change cannot silently replace evidence.
@@ -309,6 +351,7 @@ class RecoveryJobs:
 
         content = hashlib.sha256()
         usage = self.material._begin_usage_scan(full)
+        used = getattr(self.material, '_submission_tool_scan', None)
         generation = getattr(self.material, '_command_generation', 0)
         preparation = self.material._print_preparation()
         attempt = preparation.state.get('id')
@@ -323,11 +366,14 @@ class RecoveryJobs:
             for chunk in iter(lambda: stream.readline(65536), b""):
                 content.update(chunk)
                 if usage is not None: usage["scanner"].feed(chunk)
+                if used is not None: used.feed(chunk)
                 # Large G-code files must not starve status/sensor processing.
                 # The G-code lock remains held; revalidate after yielding.
                 cooperate.advance(len(chunk))
             if identity(os.fstat(stream.fileno())) != file_identity:
                 raise ValueError("Print file changed during recovery staging")
+        if used is not None:
+            used.complete = True
         if identity(os.stat(full)) != file_identity:
             raise ValueError("Print file replaced during recovery staging")
         self.material.printer.get_reactor().pause(self.material.printer.get_reactor().monotonic() + .001)
@@ -372,7 +418,6 @@ class RecoveryJobs:
             "file": dict(request["file"], sha256=content.hexdigest()),
             "mapping": list(mapping), "required_tools": dict(request["mapping"]),
             "heads": heads}
-        self.material._write_recovery_job(record)
         self._pending_recovery_submission = {"record": copy.deepcopy(record),
                                              "full": full, "identity": file_identity}
 

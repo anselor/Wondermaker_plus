@@ -13,7 +13,7 @@ struct StockOptionRow {
  static void label(void*p,const std::string&text,std::uintptr_t font){
   stock_function<void(*)(void*,const char*)>(lv_label_set_text)(p,text.c_str());
   stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(p,reinterpret_cast<void*>(font),0);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,0xffeeeeeeU,0);
+  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,lv::theme::text,0);
   stock_function<void(*)(void*,int)>(lv_label_set_long_mode)(p,0);
  }
  static StockOptionRow create(void*parent,const std::string&text,const std::string&description,int x,int y,int width,int height=104,bool radio=true){
@@ -30,14 +30,14 @@ struct StockOptionRow {
    stock_object_place(ring,16,12,32,32);
    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_radius)(ring,16,0);
    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_border_width)(ring,3,0);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_border_color)(ring,0xffeeeeeeU,0);
+   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_border_color)(ring,lv::theme::text,0);
    row.dot=stock_function<void*(*)(void*)>(lv_obj_create)(ring);
    if(!row.dot){row.close();return row;}
    stock_dialog_backdrop(row.dot);stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(row.dot,2);
    // Child positions start inside the ring's three-pixel border.
    stock_object_place(row.dot,5,5,16,16);
    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_radius)(row.dot,8,0);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(row.dot,0xffff6600U,0);
+   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(row.dot,lv::theme::accent,0);
    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(row.dot,255,0);
   }
   row.title=stock_function<void*(*)(void*)>(lv_label_create)(row.object);

@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 import pytest
 from wm_material import WMMaterial
-from wmp_recovery import CalibrationCommands, ProbeSaveRecord
+from wmp_recovery import CalibrationCommands
 from test_wm_material import profile_command
 
 class Mutex:
@@ -33,6 +33,7 @@ class Reactor:
     NOW=0.;NEVER=float('inf')
     def __init__(self):self.timers=[]
     def monotonic(self):return 10.
+    def register_callback(self,callback):callback(self.monotonic())
     def register_timer(self,callback,when):self.timers.append(callback);return callback
     def update_timer(self,*args):pass
 
@@ -73,6 +74,7 @@ class Printer:
     def lookup_object(self,name,default=None):
         if name.startswith('filament_switch_sensor docked'):return NS(get_status=lambda now:{'filament_detected':True})
         return self.objects.get(name,default)
+    def add_object(self,name,value):self.objects[name]=value
     def register_event_handler(self,name,callback):self.events.setdefault(name,[]).append(callback)
     def get_reactor(self):return self.reactor
     def get_start_args(self):return {'config_file':str(self.path/'printer.cfg')}
@@ -90,9 +92,7 @@ def seed(path,state):
     (path/'wmp_recovery_attempt.json').write_text(json.dumps({'version':1,
         'request':{'id':'recover_old','session':'released-session','file':'old.gcode','execution_hash':'a'*16},
         'state':'running','stages':[{'name':'prepare','state':'running'}],'error':''}))
-    ProbeSaveRecord(str(path/'wmp_probe_save.json')).create({'version':1,'session':'a'*32,'request':'b'*32,
-        'config_path':str(path/'printer.cfg'),'section':'probe','offset':'1.500',
-        'autosave':{'probe':{'z_offset':'1.500'}},'before_sha256':'c'*64})
+    (path/'wmp_probe_save.json').write_text(json.dumps({'version':1,'session':'a'*32,'request':'b'*32}))
     # A released staged job is durable evidence; process-local pending dispatch
     # must not be resurrected from it by the new constructor.
     (path/'wmp_recovery_job.json').write_text(json.dumps({'version':1,'state':'staged','owner':'standalone',
@@ -113,16 +113,14 @@ def test_combined_old_state_boot_is_idempotent_no_replay_and_fresh_action_reacha
         for callback in list(printer.events['klippy:ready']):callback()
         assert printer.gcode.issued==[]  # no old tool, filament, cancel or recovery replay
         assert backend._pending_recovery_submission is None and backend.print_submission=={}
-        assert backend.toolhead_operation['state']=='unknown' and backend.filament_operation['state']=='unknown'
-        assert backend._print_cancel['state']=='unknown' and not backend._print_cancel_active()
+        assert backend.toolhead_operation=={} and backend.filament_operation=={}  # Nothing restored
+        assert backend._print_cancel=={} and not backend._print_cancel_active()  # Nothing restored
         assert not backend._recovery_attempt_active()
-        assert calibration.probe_editor.state=='save_review' and not calibration.probe_editor.busy()
-        assert calibration.probe_editor.save_review['configuration_matches'] is True
+        assert calibration.probe_editor.state!='save_review' and not calibration.probe_editor.busy()  # No post-restart review
         assert printer.saved['fail_flag']==-3  # startup/read-only paths do not silently clear history
         for name,data in preserved.items():
-            if name!='wmp_recovery_attempt.json':assert (tmp_path/name).read_bytes()==data
-        archived=list(tmp_path.glob('wmp_recovery_attempt_original_*.json'))
-        assert len(archived)==1 and archived[0].read_bytes()==preserved['wmp_recovery_attempt.json']
+            assert (tmp_path/name).read_bytes()==data  # old attempt journals are no longer read or rewritten
+        assert not list(tmp_path.glob('wmp_recovery_attempt_original_*.json'))
         snapshot={p.name:p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
         if stable is not None:assert snapshot==stable
         stable=snapshot
@@ -132,3 +130,26 @@ def test_combined_old_state_boot_is_idempotent_no_replay_and_fresh_action_reacha
         assert printer.saved['fail_flag']==0 and printer.gcode.issued==[fresh_action]
         # Remove only the intentional new edit before simulating the next boot.
         (tmp_path/'wmp_filaments.json').unlink()
+
+@pytest.mark.parametrize("entry,position,expected", [
+    ((299, 290, 11.2, 6.9, 5.8), [299, 290, 11.2, 6.9, 5.8], "11.200 mm (saved probe_position)"),
+    ("299, 290, 10, 6.9, 5.8", [299, 290, 10, 6.9, 5.8], "10.000 mm (saved probe_position)"),
+    (None, [299, 290, 8.5, 6.9, 5.8], "8.500 mm (tools_calibrate configuration)"),
+    ("bad", [299, 290, float("nan"), 6.9, 5.8], None),
+    ((299, 290, 3), [299, 290, 3], None),
+])
+def test_xy_probe_height_reports_vendor_side_probing_position(tmp_path, entry, position, expected):
+    printer = Printer(tmp_path)
+    printer.objects["save_variables"] = NS(allVariables={"probe_position": entry})
+    printer.objects["tools_calibrate"] = NS(_get_probe_position_var=lambda: position)
+    CalibrationCommands(printer, printer.gcode, Config(printer, tmp_path))
+    messages = []
+    command = NS(error=ValueError, respond_info=messages.append)
+    if expected is None:
+        with pytest.raises(ValueError, match="Invalid X/Y offset probing position"):
+            printer.gcode.commands["WMP_XY_PROBE_HEIGHT"](command)
+        assert not messages
+    else:
+        printer.gcode.commands["WMP_XY_PROBE_HEIGHT"](command)
+        assert messages == ["X/Y side-probing base height is " + expected + "."]
+    assert not printer.gcode.issued

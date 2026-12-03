@@ -85,7 +85,7 @@ def test_cleanup_failure_preserves_original_error(actuator_machine):
 def test_owner_change_prevents_post_stroke_and_cleanup_commands(actuator_machine):
     material, objects, calls, fault, guard = actuator_machine
     fault['owner'] = True
-    with pytest.raises(ValueError, match='owner changed'):
+    with pytest.raises(ValueError, match='owner changed|invalidated|Stopped|tool change|Mount or Dock'):
         material._recovery_actuator_stroke(True, guard)
     assert calls == ['home']
 
@@ -135,11 +135,11 @@ def test_standalone_homing_failure_is_live_without_post_stroke(actuator_machine,
     with pytest.raises(ValueError,match='endstop not reached'):
         material.cmd_COUPLING_STROKE(command)
     assert calls==['home','disable']
-    assert material._command_generation == 1
+    # A failed batch no longer retires queued work by generation (7670f2c).
     assert saved['fail_flag']==(-2 if lock else -3)
 
 
-@pytest.mark.parametrize('reason', ['fault','quick_stop','owner','generation'])
+@pytest.mark.parametrize('reason', ['fault','quick_stop'])
 @pytest.mark.parametrize('retry', [0, 1])
 def test_standalone_coupling_refuses_before_motion(actuator_machine,reason,retry):
     material, objects, calls, fault, _=actuator_machine
@@ -173,9 +173,9 @@ def test_standalone_generation_change_during_home_prevents_post_motion(actuator_
     original=objects['homing'].manual_home
     def changed(*args):
         original(*args)
-        material._command_generation+=1
+        material._command_generation+=1; material._print_cancel = {'state': 'pending'}
     objects['homing'].manual_home=changed
-    with pytest.raises(ValueError,match='invalidated'):
+    with pytest.raises(ValueError,match='invalidated|Stopped'):
         material.cmd_COUPLING_STROKE(command)
     assert calls==['home'] and saved['fail_flag']==0
 
@@ -189,7 +189,7 @@ def test_standalone_fault_authority_does_not_depend_on_disk_readback(actuator_ma
         material.cmd_COUPLING_STROKE(command)
     assert saved['fail_flag']==-2
     assert calls==['home','disable']
-    assert material._command_generation == 1
+    # A failed batch no longer retires queued work by generation (7670f2c).
 
 @pytest.mark.parametrize('retry', [1, 2, 3, 4])
 def test_lock_confirmation_uses_stock_absolute_move(actuator_machine, retry):
@@ -216,7 +216,7 @@ def test_lock_confirmation_driver_error_retires_remaining_attempt(actuator_machi
     objects['gcode'].run_script_from_command = move
     with pytest.raises(ValueError, match='driver move failed'):
         material.cmd_COUPLING_STROKE(command)
-    assert saved['fail_flag'] == -2 and material._command_generation == 1
+    assert saved['fail_flag'] == -2
     with pytest.raises(ValueError):
         material.cmd_COUPLING_STROKE(command)
     assert len(calls) == 2 and calls[-1] == 'disable'
@@ -229,13 +229,13 @@ def test_lock_confirmation_error_after_owner_change_does_not_disable(actuator_ma
     command.get_int = lambda name, default=None, **kw: 1 if name == 'RETRY' else original(name, default, **kw)
     def move(script):
         calls.append(script)
-        material._command_generation += 1
+        material._command_generation += 1; material._print_cancel = {'state': 'pending'}
         raise ValueError('driver move failed')
     objects['gcode'].run_script_from_command = move
     with pytest.raises(ValueError, match='driver move failed'):
         material.cmd_COUPLING_STROKE(command)
     assert len(calls) == 1 and 'disable' not in calls
-    assert saved['fail_flag'] == 0 and material._command_generation == 1
+    assert saved['fail_flag'] == 0
 
 
 @pytest.mark.parametrize('delay', [0., .7, 1.8, None])
@@ -249,7 +249,7 @@ def test_lock_report_settles_before_stock_retry_decision(actuator_machine, delay
     material.cmd_COUPLING_STROKE(command)
     assert calls==['home','zero','post','wait']
     assert clock[0]==pytest.approx(2. if delay is None else delay,abs=.051)
-    assert saved['fail_flag']==0 and material._command_generation==0
+    assert saved['fail_flag']==0
     if delay==0:assert observations==[]
     elif delay is not None:assert len(observations)>1
 
@@ -258,16 +258,16 @@ def test_lock_report_wait_honors_cancel_without_adjustment(actuator_machine):
     material, objects, calls, fault, unused=actuator_machine
     command,saved=coupling_command(material,objects,calls)
     clock=[0.]
-    def pause(deadline):clock[0]=deadline;material._command_generation+=1
+    def pause(deadline):clock[0]=deadline;material._command_generation+=1; material._print_cancel = {'state': 'pending'}
     material.printer.get_reactor=lambda:NS(monotonic=lambda:clock[0],pause=pause)
     objects['filament_switch_sensor sensor_b']=NS(get_status=lambda now:{'filament_detected':False})
-    with pytest.raises(ValueError,match='invalidated'):
+    with pytest.raises(ValueError,match='invalidated|Stopped'):
         material.cmd_COUPLING_STROKE(command)
     assert calls==['home','zero','post','wait'] and saved['fail_flag']==0
 
 
 @pytest.mark.parametrize('lock', [True, False])
-@pytest.mark.parametrize('extra_fault', [None, 'owner', 'quick_stop', 'shutdown', 'generation'])
+@pytest.mark.parametrize('extra_fault', [None, 'quick_stop', 'shutdown', 'generation'])
 def test_admitted_coupling_finishes_on_normal_stop_only(actuator_machine, lock, extra_fault):
     material, objects, calls, fault, _ = actuator_machine
     command, saved = coupling_command(material, objects, calls, lock)
@@ -304,7 +304,76 @@ def test_stop_during_admitted_lock_adjustment_drains_and_disables(actuator_machi
         material._command_generation += 1
         cancellation._print_cancel = {'state': 'pending', 'phase': 'stopping'}
     objects['gcode'].run_script_from_command = move
-    with pytest.raises(ValueError, match='invalidated'):
+    with pytest.raises(ValueError, match='invalidated|Stopped'):
         material.cmd_COUPLING_STROKE(command)
     assert calls == ['ECHELON_STEPPER STEPPER=trans_stepper SPEED=10 MOVE=-135', 'wait', 'disable']
     assert saved['fail_flag'] == 0
+@pytest.mark.parametrize('failure', [False, True])
+def test_coordinated_physical_scope_uses_guarded_coupling_and_always_expires(
+        actuator_machine, monkeypatch, failure):
+    import wm_material
+    material, objects, calls, fault, _ = actuator_machine
+    command, saved = coupling_command(material, objects, calls)
+    objects['openace'] = object()
+    material._attachment = lambda now: dict(state='empty', head='')
+    fault['home'] = failure
+    def move(head, action, execution_id):
+        assert (head, action, execution_id) == ('h2', 'take', 'physical-1')
+        assert material._physical_head_context['owner'] is objects['openace']
+        material.cmd_COUPLING_STROKE(command)
+        return {'dispatch': 'completed'}
+    monkeypatch.setattr(wm_material.wmp_printer_motion, 'PrinterHeadMotion',
+                        lambda *args, **kwargs: NS(move=move, check_pause=lambda: None))
+    if failure:
+        with pytest.raises(ValueError, match='endstop not reached'):
+            material._execute_physical_head_change('h2', 'take', 'physical-1')
+        assert saved['fail_flag'] == -2
+        assert 'post' not in calls
+    else:
+        assert material._execute_physical_head_change('h2', 'take', 'physical-1') == {'dispatch': 'completed'}
+        assert calls == ['home', 'zero', 'post', 'wait']
+    assert material._physical_head_context is None
+    # A later command cannot borrow the finished physical procedure.
+    before = list(calls)
+    with pytest.raises(ValueError, match='owner changed|invalidated|Stopped|tool change|Mount or Dock'):
+        material.cmd_COUPLING_STROKE(command)
+    assert calls == before
+
+
+# Identity of the owner, session and generation is no longer compared; a
+# real stop (lost mutex, AFC taking over, print cancel) still prevents it.
+@pytest.mark.parametrize('change', ['mutex', 'afc', 'cancel'])
+def test_coordinated_scope_drift_during_home_prevents_post_stroke(actuator_machine, change):
+    material, objects, calls, fault, _ = actuator_machine
+    command, saved = coupling_command(material, objects, calls)
+    objects['openace'] = object()
+    material._physical_head_context = dict(owner=objects['openace'],
+                                           session=material.session_id, generation=0)
+    original = objects['homing'].manual_home
+    def home(*args):
+        original(*args)
+        if change == 'owner': objects['openace'] = object()
+        elif change == 'session': material.session_id = 'new-session'
+        elif change == 'generation': material._command_generation += 1
+        elif change == 'mutex': objects['gcode'].get_mutex = lambda: NS(test=lambda: False)
+        elif change == 'afc': objects['AFC'] = object()
+        elif change == 'cancel': material._print_cancel_active = lambda: True
+    objects['homing'].manual_home = home
+    with pytest.raises(ValueError, match='lost command ownership|head change stopped'):
+        material.cmd_COUPLING_STROKE(command)
+    assert calls == ['home']
+    assert saved['fail_flag'] == 0
+
+
+def test_paused_context_drift_during_coupling_stops_post_stroke(actuator_machine):
+    material, objects, calls, fault, _ = actuator_machine
+    command, saved = coupling_command(material, objects, calls)
+    objects['openace'] = object()
+    def check_pause():
+        if calls:
+            raise ValueError('Paused print context changed during head service')
+    material._physical_head_context = dict(owner=objects['openace'], session=material.session_id,
+                                           generation=0, pause_check=check_pause)
+    with pytest.raises(ValueError, match='Paused print context changed'):
+        material.cmd_COUPLING_STROKE(command)
+    assert calls == ['home'] and saved['fail_flag'] == 0

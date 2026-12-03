@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import pytest
+from conftest import fake_client, published_environment
 from test_deploy import deploy
 import preload_bundle as pb
 
@@ -11,8 +12,29 @@ def publish(root,version,drop=None):
     source=stage/'screen.so';source.write_bytes(version.encode())
     (stage/'outputs.json').write_text(json.dumps({'libwmp_openace-compat.so':{'file':source.name,'sha256':pb.digest(source)}}))
     lib=root/'lib';drop=drop or root/'screen.conf'
-    pb.publish_stage(stage,lib,drop)
+    pb.publish_stage(stage,lib,drop,client=fake_client(root))
     return stage,lib,drop
+
+
+def test_sealed_screen_preflight_detects_ownership_drift_without_writes(tmp_path):
+    _, lib, drop = publish(tmp_path, 'r3')
+    screen = lib / 'libwmp_openace-compat.so'
+    inventory = pb._preload_inventory_path(lib)
+    original_inventory = inventory.read_bytes()
+    candidate = tmp_path / 'candidate.so'
+    candidate.write_bytes(b'sealed candidate')
+    digest = pb.digest(candidate)
+    pb.check_screen_ownership(lib, drop, None, digest)
+
+    screen.write_bytes(b'unknown local build')
+    with pytest.raises(ValueError, match='Preload resource changed outside installer'):
+        pb.check_screen_ownership(lib, drop, None, digest)
+    assert inventory.read_bytes() == original_inventory
+    assert screen.read_bytes() == b'unknown local build'
+
+    screen.write_bytes(candidate.read_bytes())
+    pb.check_screen_ownership(lib, drop, None, digest)
+    assert inventory.read_bytes() == original_inventory
 
 
 def test_update_then_factory_restore_does_not_restore_previous_wmp(tmp_path):
@@ -42,16 +64,6 @@ def test_existing_custom_override_and_metadata_are_restored(tmp_path):
     pb.restore_preload_factory(lib,drop)
     assert drop.read_bytes()==before
     assert drop.stat().st_mode & 0o777 == 0o640
-
-
-def test_legacy_payloads_are_archived_once_and_removed(tmp_path):
-    lib=tmp_path/'lib';lib.mkdir();old=lib/'libwmp_retired-patch.so';old.write_bytes(b'old owned payload')
-    drop=tmp_path/'screen.conf';drop.write_text('[Service]\nEnvironment="LD_PRELOAD='+str(old)+'"\n')
-    pb.adopt_legacy_preload(lib,drop)
-    pb.adopt_legacy_preload(lib,drop)
-    assert len(list(tmp_path.glob('preload-legacy-originals-*')))==1
-    pb.restore_preload_factory(lib,drop)
-    assert not old.exists() and not drop.exists()
 
 
 def test_concurrent_edit_blocks_entire_factory_restore(tmp_path):

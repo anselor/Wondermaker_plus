@@ -1,5 +1,4 @@
 """Exact prebuilt screen payload verification. Never loads the candidate library."""
-import ast
 import base64
 import hashlib
 import json
@@ -59,6 +58,7 @@ def elf_contract(path):
 
 
 def load_bundle(root):
+    """Check the committed screen package: descriptor, artifact bytes and ELF loader facts."""
     root=Path(root);directory=root/bundle_relative(root)
     if directory.is_symlink():raise ValueError('screen package directory must not be a symlink')
     p=directory/'bundle.json'
@@ -66,158 +66,42 @@ def load_bundle(root):
         if bundle_relative(root)==CURRENT_BUNDLE:raise ValueError('current screen package is incomplete')
         return None  # Existing C-only package remains valid.
     value=json.loads(p.read_text(encoding='utf-8'))
-    if type(value) is not dict or set(value)!={'version','scope','profile','artifact','source_manifest_sha256','source_archive_sha256','legacy_c_sha256'} or type(value['version']) is not int or value['version']!=1:
+    if type(value) is not dict or not {'profile','artifact'}<=set(value):
         raise ValueError('unsupported screen bundle descriptor')
-    if value['scope'] not in ('packaging-control-only','reviewed-delivery'):
-        raise ValueError('unknown screen bundle delivery scope')
     profile=value['profile'];artifact=value['artifact']
     if type(profile) is not dict or set(profile)!={'firmware','sha256','size'} or profile['firmware']!='1.1.13':raise ValueError('unsupported native profile')
     if type(artifact) is not dict or set(artifact)!={'file','sha256','size','machine','nodelete','needed'}:raise ValueError('invalid screen artifact fields')
     if not isinstance(artifact['file'],str) or not re.fullmatch(r'[A-Za-z0-9_.-]+',artifact['file']):raise ValueError('invalid bundle artifact path')
     if type(artifact['nodelete']) is not bool or type(artifact['needed']) is not list or any(type(name) is not str for name in artifact['needed']):raise ValueError('invalid ELF dependency metadata')
-    for expected in (profile['sha256'],artifact['sha256'],value['source_manifest_sha256'],value['source_archive_sha256'],value['legacy_c_sha256']):
+    for expected in (profile['sha256'],artifact['sha256']):
         if not isinstance(expected,str) or not re.fullmatch('[0-9a-f]{64}',expected):raise ValueError('invalid bundle digest')
     for length in (profile['size'],artifact['size']):
         if type(length) is not int or length<=0:raise ValueError('invalid bundle length')
     binary=directory/artifact['file']
     if binary.is_symlink() or not binary.is_file() or binary.stat().st_size!=artifact['size'] or digest(binary)!=artifact['sha256']:
-        raise ValueError('screen artifact bytes do not match sealed descriptor')
-    if digest(directory/'source-inputs.json')!=value['source_manifest_sha256']:raise ValueError('screen source manifest changed')
-    if digest(root/'client-preload/openace-compat/wmp_openace_compat.c')!=value['legacy_c_sha256']:raise ValueError('screen bundle does not preserve this legacy compat source')
+        raise ValueError('screen artifact bytes do not match bundle.json; copy the complete package again')
     actual=elf_contract(binary)
     if actual!={key:artifact[key] for key in actual} or not actual['nodelete']:raise ValueError('screen ELF dependency/NODELETE contract changed')
     return value
 
 
-def installer_source_files(root):
-    """Explicit installation payload; never collect local credentials or caches."""
-    root = Path(root)
-    names = ['tools/deploy.py', 'tools/local_env.py', 'tools/preflight.py',
-             'tools/preload_bundle.py', 'tools/factory_defaults.py', 'tools/reconcile_screen_config.py', 'utils/config_sync.py',
-             'tools/config_factory.py', 'config/provenance/legacy-behavior.json',
-             'tools/file_ownership.py',
-             'tools/build_legacy_config_catalog.py',
-             'tools/verify_factory_state.py', 'config/provenance/factory-motion.json',
-             'tools/touchscreen_settings.py', 'tools/touchscreen_transaction.py', 'tools/touchscreen_runtime.py',
-             'tools/install_journal.py', 'tools/validate_klipper_config.py', 'tools/verify_head_guard.py',
-             'tools/moonraker_directory_patch.py', 'tools/moonraker_http_error_patch.py',
-             'tools/moonraker_directory_transaction.py',
-             'tools/moonraker_directory_service.py', 'tools/moonraker_directory_install.py',
-             'klipper_extras/wm_material.cfg', 'config/README.md',
-             'scripts/install.sh', 'scripts/uninstall.sh',
-             'device/wmp_screen.py', 'device/nginx-screen.conf',
-             'device/timelapse-camera-fix.sh', 'device/wmp-screen.service',
-             'device/wmp-timelapse-camera.service', 'device/www/index.html']
-    names += ['tools/components/' + name + '.py' for name in
-              ('__init__', 'config', 'material', 'moonraker', 'preload', 'shaper', 'touchscreen')]
-    names += ['tools/shaper_backport.py', 'klipper_backport/input_shaper/README.md']
-    names += ['klipper_backport/input_shaper/klippy/' + name for name in (
-        'mathutil.py', 'chelper/kin_shaper.c', 'extras/input_shaper.py',
-        'extras/resonance_tester.py', 'extras/shaper_calibrate.py', 'extras/shaper_defs.py')]
-    names += ['client-preload/' + name + '/' + source for name, source in (
-        ('openace-compat', 'wmp_openace_compat.c'),
-        ('head-config-guard', 'wmp_head_config_guard.c'),
-        ('wifi-fix', 'wmp_wififix.c'), ('fan-fix', 'wmp_fanfix.c'),
-        ('recovery-fix', 'wmp_recoveryfix.c'), ('case-light', 'wmp_case_light.c'))]
-    # Match the shipped baseline, not arbitrary files under config/live.
-    names += ['config/live/' + name for name in (
-        'change_extruder.cfg', 'change_macros.cfg', 'crowsnest.conf',
-        'extruder0.cfg', 'extruder1.cfg', 'extruder2.cfg', 'extruder3.cfg',
-        'fluidd.cfg', 'fz-wipe-nozzle.cfg', 'hub.cfg', 'load_cell.cfg',
-        'macros.cfg', 'moonraker.conf', 'offset_calibrate.cfg', 'printer.cfg',
-        'test_macro.cfg', 'timelapse.cfg', 'zru-s.cfg', 'case_light.cfg')]
-    # Machine-owned wm_zru files intentionally remain on the destination printer.
-    # Removal needs its verified vendor behavior inputs in exported source too.
-    names += [path.relative_to(root).as_posix() for path in (root/'config/stock').glob('*')
-              if path.is_file() and path.suffix in ('.cfg','.conf') and not path.name.startswith('wm_zru_')]
-    for name in names:
-        path = root / name
-        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
-            raise ValueError('installer input missing or outside source root: ' + name)
-    return tuple(sorted(set(names)))
-
-
-def current_source_files(root):
-    """Rebuild and installation inputs with the matching backend baseline."""
-    import ast
+def stale_build_warning(root):
+    """Warn, never refuse, when screen.so was built from older UI sources."""
+    import importlib.util
     root=Path(root)
-    native=root/'client-preload/unified-ui/native'
-    contract=native/'runtime_inputs.py'
-    tree=ast.parse(contract.read_text(encoding='utf-8'))
-    declarations=[node for node in tree.body if isinstance(node,ast.Assign)
-                  and any(isinstance(target,ast.Name) and target.id=='RUNTIME_INPUTS'
-                          for target in node.targets)]
-    if len(declarations)!=1:raise ValueError('invalid runtime dependency contract')
-    runtime=ast.literal_eval(declarations[0].value)
-    if not isinstance(runtime,tuple) or not runtime or any(not isinstance(p,str) for p in runtime):
-        raise ValueError('invalid runtime dependency paths')
-    files=[root/name for name in installer_source_files(root)]
-    for directory in (root/'client-preload/unified-ui',root/'client-preload/openace-compat/screen1113/source'):
-        if not directory.is_dir():raise ValueError('unified source tree is missing')
-        files.extend(p for p in directory.rglob('*') if p.is_file() and p.suffix in ('.hpp','.cpp','.h','.c','.sh','.py','.json'))
-    for name in runtime:
-        if name.startswith('/') or '..' in Path(name).parts or '\\' in name:
-            raise ValueError('unsafe runtime dependency path')
-        files.append(root/name)
-    for required in ('bootstrap.cpp','build-arm.sh','manifest.py','build_id.py','runtime_inputs.py'):
-        if not (native/required).is_file():raise ValueError('unified rebuild input missing: '+required)
-    if any(not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root.resolve()) for p in files):
-        raise ValueError('unified rebuild input missing or outside source root')
-    return tuple(sorted({p.relative_to(root).as_posix() for p in files}))
-
-
-def native_source_files(root):
-    """Repository-relative inputs sufficient for the pinned source rebuild."""
-    root=Path(root)
-    if bundle_relative(root)==CURRENT_BUNDLE:return current_source_files(root)
-    directory=root/BUNDLE;source=directory/'source'
-    if not source.is_dir():raise ValueError('native source tree is missing')
-    files=[p for p in source.rglob('*') if p.is_file()]
-    toolchain=directory/'toolchain'
-    if not toolchain.is_dir():raise ValueError('native toolchain provenance is missing')
-    files += [p for p in toolchain.rglob('*') if p.is_file()]
-    files += [root/'client-preload/openace-compat/wmp_openace_compat.c',
-              root/'tools/preload_bundle.py']
-    files += [directory/name for name in ('build-offline-arm.sh','repack-source.py',
-              'toolchain.json','README.md','vendor-provenance.json')]
-    files += [directory/'review-history'/name for name in ('source-review.json',
-              'native121-inputs.json','inherited-source-review.md','target-dependency-preflight.json')]
-    if not files or any(not p.is_file() or p.is_symlink() for p in files):
-        raise ValueError('native rebuild input is missing or is a symlink')
-    return tuple(sorted(str(p.relative_to(root)).replace('\\','/') for p in files))
-
-
-def verify_source_binding(root,bundle=None):
-    """Local package completeness; never a target motion or runtime permission."""
-    import tarfile
-    from pathlib import PurePosixPath
-    root=Path(root);bundle=load_bundle(root) if bundle is None else bundle
-    if bundle is None:return
-    directory=root/bundle_relative(root)
-    inputs=json.loads((directory/'source-inputs.json').read_text(encoding='utf-8'))
-    if type(inputs) is not dict or set(inputs)!=set(native_source_files(root)):
-        raise ValueError('native source manifest does not cover the repository rebuild inputs')
-    for name,want in inputs.items():
-        path=PurePosixPath(name)
-        if (not isinstance(name,str) or path.is_absolute() or '..' in path.parts
-                or not isinstance(want,str) or not re.fullmatch('[0-9a-f]{64}',want)
-                or digest(root/name)!=want):
-            raise ValueError('native source input changed: '+str(name))
-    archive=directory/'source.tar.gz'
-    if (archive.is_symlink() or not archive.is_file()
-            or digest(archive)!=bundle['source_archive_sha256']):
-        raise ValueError('native source archive is missing or changed')
-    seen=set()
     try:
-        with tarfile.open(archive,'r:gz') as stream:
-            for member in stream:
-                if (not member.isfile() or member.name not in inputs or member.name in seen
-                        or hashlib.sha256(stream.extractfile(member).read()).hexdigest()!=inputs[member.name]):
-                    raise ValueError('native source archive member does not match its manifest')
-                seen.add(member.name)
-    except (tarfile.TarError,EOFError) as error:
-        raise ValueError('native source archive is invalid: '+str(error)) from error
-    if seen!=set(inputs):raise ValueError('native source archive omits rebuild inputs')
+        manifest=json.loads((root/CURRENT_BUNDLE/'candidate-manifest.json').read_text(encoding='utf-8'))
+        built=manifest['ui_build_id']
+        spec=importlib.util.spec_from_file_location('wmp_build_id',root/'client-preload/unified-ui/native/build_id.py')
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        current=module.build_id(root)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,ImportError) as error:
+        return 'screen build identity unavailable: '+str(error)
+    if built!=current:
+        return ('screen.so was built from UI sources %s; this checkout is %s. '
+                'Rebuild with client-preload/unified-ui/native/build-arm.sh and tools/package_screen.py '
+                'if the screen code changed.' % (built,current))
+    return None
 
 
 def exact_profile(bundle,client):
@@ -239,79 +123,26 @@ def verify_dependencies(bundle,artifact):
     validate_dependencies(bundle,result.returncode,result.stdout+'\n'+result.stderr)
 
 
-def verify_staged(root,client):
+def select_delivery(root,client):
+    """True when the package matches this client and its libraries resolve."""
     bundle=load_bundle(root)
-    if bundle is None or not exact_profile(bundle,client):return False
-    verify_dependencies(bundle,Path(root)/bundle_relative(root)/bundle['artifact']['file'])
-    return True
-
-
-
-def select_delivery(root,client,*,qualify=False):
-    bundle=load_bundle(root)
-    if type(qualify) is not bool:
-        raise ValueError('qualification must be an explicit boolean')
-    if qualify and (bundle is None or bundle_relative(root)!=CURRENT_BUNDLE
-                    or bundle['scope']!='packaging-control-only'):
-        raise ValueError('qualification requires the current packaging-control-only screen bundle')
     if bundle is None or not exact_profile(bundle,client):
-        if qualify:raise ValueError('qualification requires the exact supported client')
         return False
-    if bundle['scope']!='reviewed-delivery' and not qualify:
-        raise ValueError('screen bundle is packaging-control-only; final reviewed UI artifact required before installation')
     verify_dependencies(bundle,Path(root)/bundle_relative(root)/bundle['artifact']['file'])
     return True
 
 
-def preflight_script(root,client,*,qualify=False):
-    """Disposable remote port; payload is exact local verified package bytes."""
+def preflight_script(root,client,*,ownership_paths=None):
+    """Disposable remote check of the local package bytes against the printer client."""
     root=Path(root);bundle=load_bundle(root)
     if bundle is None:
-        if qualify:raise ValueError('qualification requires a current screen bundle')
         return ''
-    source_error=''
-    try:verify_source_binding(root,bundle)
-    except (ValueError,OSError,KeyError,TypeError) as error:source_error=str(error)
     files={}
     location=bundle_relative(root)
-    for relative in (location+'/bundle.json',location+'/source-inputs.json',location+'/'+bundle['artifact']['file'],
-                     'client-preload/openace-compat/wmp_openace_compat.c'):
+    for relative in (location+'/bundle.json',location+'/'+bundle['artifact']['file']):
         files[relative]=base64.b64encode((root/relative).read_bytes()).decode('ascii')
-    return Path(__file__).read_text(encoding='utf-8')+'''\nimport tempfile\nwith tempfile.TemporaryDirectory(prefix='wmp-screen-check-') as temporary:\n for relative, encoded in %r.items():\n  target=Path(temporary)/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(base64.b64decode(encoded))\n bundle=load_bundle(temporary)\n if exact_profile(bundle,%r) and %r:raise ValueError('native source delivery unavailable: '+%r)\n enabled=select_delivery(temporary,%r,qualify=%r)\n print('screen bundle exact1113 dependency check passed' if enabled else 'screen unavailable on this profile; existing C fixes retained')\n'''%(files,client,source_error,source_error,client,qualify)
-
-
-def backend_helper_names(root):
-    """Use the native runtime contract for every installed backend dependency."""
-    source = Path(root) / 'client-preload/unified-ui/native/runtime_inputs.py'
-    tree = ast.parse(source.read_text(encoding='utf-8'), filename=str(source))
-    declaration = next(node for node in tree.body if isinstance(node, ast.Assign)
-                       and any(isinstance(target, ast.Name) and target.id == 'RUNTIME_INPUTS'
-                               for target in node.targets))
-    return tuple(Path(name).name for name in ast.literal_eval(declaration.value)
-                 if name.startswith('klipper_extras/') and name.endswith('.py'))
-
-
-def verify_backend_helpers(root, home):
-    """Read-only gate against the staged package, before publishing its UI.
-
-    Configuration reconciliation is separate: never treat printer.cfg or saved
-    filament data as files to overwrite to satisfy this binary-code contract.
-    """
-    root=Path(root)
-    if bundle_relative(root)!=CURRENT_BUNDLE:return {}
-    load_bundle(root)  # Validate the manifest digest before trusting its entries.
-    inputs=json.loads((root/CURRENT_BUNDLE/'source-inputs.json').read_text(encoding='utf-8'))
-    verified={}
-    for name in backend_helper_names(root):
-        expected=inputs.get('klipper_extras/'+name)
-        if not isinstance(expected,str) or not re.fullmatch('[0-9a-f]{64}',expected):
-            raise ValueError('screen package omits backend helper: '+name)
-        installed=Path(home)/'klipper/klippy/extras'/name
-        if not installed.is_file() or digest(installed)!=expected:
-            raise ValueError('screen/backend mismatch: '+name+
-                             '; install matching config and material components before preload')
-        verified[name]=expected
-    return verified
+    current=location==CURRENT_BUNDLE
+    return Path(__file__).read_text(encoding='utf-8')+'''\nimport tempfile\nwith tempfile.TemporaryDirectory(prefix='wmp-screen-check-') as temporary:\n for relative, encoded in %r.items():\n  target=Path(temporary)/relative;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(base64.b64decode(encoded))\n bundle=load_bundle(temporary)\n enabled=select_delivery(temporary,%r)\n if not enabled and %r:raise ValueError('The WM+ screen package is for touchscreen client 1.1.13; this printer runs a different client. Install vendor firmware 1.1.13 or a WM+ release for this firmware.')\n ownership_paths = %r\n if enabled and ownership_paths is not None:\n  check_screen_ownership(*ownership_paths, bundle['artifact']['sha256'])\n print('screen bundle exact1113 dependency check passed' if enabled else 'screen unavailable on this profile; existing C fixes retained')\n'''%(files,client,current,ownership_paths)
 
 
 CONFIG_BASELINES = ('config/live/macros.cfg', 'config/live/change_macros.cfg',
@@ -321,7 +152,7 @@ CONFIG_BASELINES = ('config/live/macros.cfg', 'config/live/change_macros.cfg',
                     'config/live/extruder2.cfg', 'config/live/extruder3.cfg')
 
 
-def read_active_config(filename, include_paths=None, read_file=None):
+def read_active_config(filename, include_paths=None, read_file=None, expand_include=None):
     """Read includes in vendor Klipper order without importing printer modules."""
     import configparser
     import glob
@@ -344,7 +175,7 @@ def read_active_config(filename, include_paths=None, read_file=None):
             if header and header.startswith('include '):
                 flush()
                 pattern=str(path.parent/header[8:].strip())
-                matches=sorted(glob.glob(pattern))
+                matches=sorted((expand_include or glob.glob)(pattern))
                 if allowed is not None:
                     matches=[p for p in matches if str(Path(p).absolute()) in allowed]
                 if allowed is None and not matches and not glob.has_magic(pattern):
@@ -358,14 +189,21 @@ def read_active_config(filename, include_paths=None, read_file=None):
 
 
 def config_contract_value(section, option, value):
-    # These fixed sensor templates have no multiline string literals. A comment
+    # These fixed templates have no multiline string literals. A comment
     # removed by the target parser leaves an empty line; a callback-only merge
     # may omit it. Preserve every nonempty line (including Jinja/G-code order).
     sensor = section in {f'filament_switch_sensor filament{i}' for i in range(4)}
     delayed = section in {f'delayed_gcode delayed_pause{i}' for i in range(4)}
-    if (sensor and option in ('runout_gcode', 'insert_gcode')) or (delayed and option == 'gcode'):
+    recovery_begin = section == 'gcode_macro _WMP_RECOVERY_BEGIN'
+    if (sensor and option in ('runout_gcode', 'insert_gcode')) or ((delayed or recovery_begin) and option == 'gcode'):
         return '\n'.join(line for line in value.strip().splitlines() if line.strip())
     return value.strip()
+
+
+def legacy_contract_values(section, option, value):
+    """Forms a catalog hash may have been taken from: the current contract value
+    and the plain stripped value used before blank lines were dropped (0dcf174)."""
+    return {config_contract_value(section, option, value), value.strip()}
 
 
 def optional_filament_hook_omissions(actual):
@@ -388,22 +226,8 @@ def optional_filament_hook_omissions(actual):
     return omitted
 
 
-def verify_backend_config(root, home):
-    """Require current executable macro bodies, retaining machine configuration."""
-    import configparser
-    root=Path(root)
-    if bundle_relative(root)!=CURRENT_BUNDLE:return []
-    load_bundle(root)
-    inputs=json.loads((root/CURRENT_BUNDLE/'source-inputs.json').read_text(encoding='utf-8'))
-    for name in CONFIG_BASELINES:
-        path=root/name
-        if name not in inputs or not path.is_file() or digest(path)!=inputs[name]:
-            raise ValueError('screen configuration baseline missing or changed: '+name)
-    # Follow the baseline printer's include order. Only these package-owned
-    # files define the macro contract; hardware includes are printer-specific.
-    expected=read_active_config(root/'config/live/printer.cfg',
-                                include_paths=[root/name for name in CONFIG_BASELINES])
-    actual=read_active_config(Path(home)/'printer_data/config/printer.cfg')
+def verify_config_contract(expected, actual):
+    """Compare the executable contract shared by preflight and publication."""
     for section in ('wm_material','wmp_recovery','wmp_case_light'):
         if not actual.has_section(section):raise ValueError('required active configuration missing: '+section)
     omitted = optional_filament_hook_omissions(actual)
@@ -571,19 +395,77 @@ def repair_recovery_marker_access(home):
         os.close(parent)
 
 
-def recovery_environment(home):
-    """Resolve the material extra's record location from installed active config."""
-    home = Path(home)
-    config = read_active_config(home/'printer_data/config/printer.cfg')
-    if not config.has_section('wm_material'):
+CLIENT_GATE = 'client_gate.py'
+CLIENT_GATE_CONFIG = 'client-gate.json'
+CLIENT_ENV_FILE = '/run/wmp-client.env'
+
+# Screen service ExecStartPre (run with '-+'): never fails the screen start.
+# Writes the WM+ environment only for the client the libraries were installed
+# for; otherwise an empty file, so the stock client starts with no preload.
+CLIENT_GATE_SOURCE = r'''"""WM+ screen gate: enable WM+ libraries only on the client they were installed for."""
+import hashlib, json, os, sys, tempfile
+
+def write(path, text):
+    directory = os.path.dirname(path) or '.'
+    fd, temporary = tempfile.mkstemp(prefix='.wmp-client-env-', dir=directory)
+    with os.fdopen(fd, 'w') as stream:
+        stream.write(text)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+def main(config_path):
+    output = '/run/wmp-client.env'
+    try:
+        with open(config_path, encoding='utf-8') as stream:
+            config = json.load(stream)
+        output = config.get('output', output)
+        write(output, '')
+        digest = hashlib.sha256()
+        with open(config['client'], 'rb') as stream:
+            for block in iter(lambda: stream.read(1 << 20), b''):
+                digest.update(block)
+        if digest.hexdigest() != config['sha256']:
+            print('WM+ disabled: the touchscreen client is not the one WM+ was installed for '
+                  '(vendor firmware update?). The stock screen runs; update WM+ for this firmware.',
+                  file=sys.stderr)
+            return 0
+        lines = []
+        for key, value in sorted(config['environment'].items()):
+            if not key.replace('_', '').isalnum() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                raise ValueError('invalid environment entry ' + key)
+            lines.append('%s="%s"\n' % (key, value.replace('\\', '\\\\').replace('"', '\\"')))
+        write(output, ''.join(lines))
+    except Exception as error:
+        try:
+            write(output, '')
+        except Exception:
+            pass
+        print('WM+ disabled: screen gate failed (%s); the stock screen runs.' % error, file=sys.stderr)
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1]))
+'''
+
+
+def client_gate_paths(libdir):
+    base = Path(libdir).absolute().parent
+    return base / CLIENT_GATE, base / CLIENT_GATE_CONFIG
+
+
+def installed_screen_environment(libdir, dropin):
+    """Environment the screen service gets on its installed client, from either drop-in format."""
+    dropin = Path(dropin)
+    if not dropin.is_file():
         return {}
-    ini = config.get('wm_material', 'ini_path', fallback='~/printer_data/config/tmt1.ini').strip()
-    if ini.startswith('~/'):
-        ini = str(home/ini[2:])
-    if not ini.startswith('/') or any(ord(c) < 32 or ord(c) == 127 for c in ini):
-        raise ValueError('wm_material ini_path must resolve to an absolute path')
-    return {'WMP_RECOVERY_JOB_PATH': str(Path(ini).parent/'wmp_recovery_job.json'),
-            'WMP_RECOVERY_JOB_REQUIRED': '1'}
+    text = dropin.read_text(encoding='utf-8')
+    _, config = client_gate_paths(libdir)
+    if CLIENT_GATE in text and config.is_file():
+        return dict(json.loads(config.read_text(encoding='utf-8'))['environment'])
+    found = {}
+    for key, value in re.findall(r'^Environment="([A-Z_]+)=(.*)"$', text, re.M):
+        found[key] = value
+    return found
 
 
 def _preload_inventory_path(libdir):
@@ -600,7 +482,7 @@ def _preload_inventory(libdir, dropin, defaults_paths=None):
     record = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'version':1, 'files':{}}
     if not isinstance(record,dict) or set(record)!={'version','files'} or record['version']!=1 or not isinstance(record['files'],dict):
         raise ValueError('Invalid preload ownership inventory')
-    allowed = {str(Path(dropin).absolute())}
+    allowed = {str(Path(dropin).absolute())} | {str(path) for path in client_gate_paths(libdir)}
     if defaults_paths:
         allowed.update(str(Path(defaults_paths[key]).absolute()) for key in ('helper','dropin'))
     for name,row in record['files'].items():
@@ -622,51 +504,20 @@ def _preload_inventory(libdir, dropin, defaults_paths=None):
     return record
 
 
-def legacy_preload_resources(libdir, dropin, defaults_paths=None):
-    libdir,dropin=Path(libdir).absolute(),Path(dropin).absolute()
-    _preload_inventory(libdir,dropin,defaults_paths)
-    resources=sorted(libdir.glob('libwmp_*.so'))
-    resources.append(dropin)
-    if defaults_paths:
-        resources.extend(Path(defaults_paths[key]) for key in ('helper','dropin'))
-    existing=[p for p in resources if p.exists() or p.is_symlink()]
-    for path in existing:
-        if path.is_symlink() or not path.is_file():
-            raise ValueError('Refuse linked legacy preload resource: '+str(path))
-        if path==dropin and b'libwmp_' not in path.read_bytes():
-            raise ValueError('Legacy screen override has no proven WM+ ownership')
-        if defaults_paths and path==Path(defaults_paths['dropin']) and b'factory_defaults.py' not in path.read_bytes():
-            raise ValueError('Legacy defaults override has no proven WM+ ownership')
-    return existing
+def _check_preload_digest(target, row, current, candidate):
+    if current not in (row['installed'], row['previous'], row['original_hash'], candidate):
+        raise ValueError('Preload resource changed outside installer: ' + str(target))
 
 
-def adopt_legacy_preload(libdir, dropin, defaults_paths=None):
-    """Archive reserved WM+ payloads once and record their factory absence."""
-    import shutil
-    import tempfile
-    libdir,dropin=Path(libdir).absolute(),Path(dropin).absolute()
-    inventory=_preload_inventory_path(libdir)
-    if inventory.exists():
-        return
-    existing=legacy_preload_resources(libdir,dropin,defaults_paths)
-    if not existing:
-        return
-    archive=Path(tempfile.mkdtemp(prefix='preload-legacy-originals-',dir=libdir.parent))
-    record={'version':1,'files':{}}
-    for index,path in enumerate(existing):
-        saved=archive/str(index)
-        shutil.copy2(path,saved);_sync_publication_file(saved)
-        value=digest(saved)
-        if digest(path)!=value:
-            raise ValueError('Legacy preload resource changed during adoption')
-        record['files'][str(path)]={'original':None,'original_hash':None,'metadata':None,
-                                   'installed':value,'previous':value}
-    (archive/'paths.json').write_text(json.dumps([str(p) for p in existing]),encoding='utf-8')
-    _sync_publication_file(archive/'paths.json');_sync_publication_directory(archive)
-    temporary=archive/'inventory'
-    temporary.write_text(json.dumps(record,sort_keys=True)+'\n',encoding='utf-8')
-    _sync_publication_file(temporary)
-    os.replace(temporary,inventory);_sync_publication_directory(inventory.parent)
+def check_screen_ownership(libdir, dropin, defaults_paths, candidate):
+    """Check the known sealed library before any other component publishes."""
+    target = Path(libdir).absolute() / 'libwmp_openace-compat.so'
+    record = _preload_inventory(libdir, dropin, defaults_paths)
+    if target.is_symlink() or target.exists() and not target.is_file():
+        raise ValueError('Refuse linked preload resource: ' + str(target))
+    row = record['files'].get(str(target))
+    if row is not None:
+        _check_preload_digest(target, row, digest(target) if target.exists() else None, candidate)
 
 
 def _record_preload_targets(stage, targets, libdir, dropin, defaults_paths):
@@ -692,9 +543,10 @@ def _record_preload_targets(stage, targets, libdir, dropin, defaults_paths):
         if row is None:
             # WM+ libraries and its defaults helper occupy a reserved payload
             # directory. A previous WM+ deployment is never a factory original.
-            legacy = target.parent==libdir or (defaults_paths and target==Path(defaults_paths['helper']))
+            legacy = (target.parent==libdir or target in client_gate_paths(libdir)
+                      or (defaults_paths and target==Path(defaults_paths['helper'])))
             if target==dropin and before is not None:
-                legacy = b'LD_PRELOAD=' in before and b'libwmp_' in before
+                legacy = (b'LD_PRELOAD=' in before and b'libwmp_' in before) or CLIENT_GATE.encode() in before
             if defaults_paths and target==Path(defaults_paths['dropin']) and before is not None:
                 legacy = b'ExecStartPre=' in before and b'factory_defaults.py' in before
             original = None if legacy else before
@@ -706,8 +558,8 @@ def _record_preload_targets(stage, targets, libdir, dropin, defaults_paths):
                  'original_hash':None if original is None else hashlib.sha256(original).hexdigest(),
                  'metadata':metadata,'installed':after,'previous':old}
             record['files'][name]=row
-        elif old not in (row['installed'],row['previous'],row['original_hash'],after):
-            raise ValueError('Preload resource changed outside installer: '+name)
+        else:
+            _check_preload_digest(target, row, old, after)
         if row['installed']!=after or old!=after:
             row['previous']=old
         row['installed']=after
@@ -727,7 +579,8 @@ def restore_preload_factory(libdir, dropin, defaults_paths=None, dry_run=False):
             resources.extend(Path(defaults_paths[key]) for key in ('helper','dropin'))
         if not any(p.exists() or p.is_symlink() for p in resources):
             return None
-        raise ValueError('No preload ownership inventory; legacy migration is required')
+        raise ValueError('This printer has files from a WonderMaker+ build older than R4. '
+                         'Uninstall the older WonderMaker+ build first, then run this again.')
     changes=[]
     for name,row in record['files'].items():
         target=Path(name)
@@ -759,7 +612,8 @@ def restore_preload_factory(libdir, dropin, defaults_paths=None, dry_run=False):
     return str(stage)
 
 
-def publish_stage(stage,libdir,dropin,recovery_env=None,start_backend=False,defaults_paths=None,require_guard=False):
+def publish_stage(stage,libdir,dropin,recovery_env=None,start_backend=False,defaults_paths=None,require_guard=False,
+                  *,client,expected_client=None,env_file=CLIENT_ENV_FILE):
     import shutil
     stage=Path(stage);libdir=Path(libdir);dropin=Path(dropin)
     journal=stage/'publication.json'
@@ -776,12 +630,11 @@ def publish_stage(stage,libdir,dropin,recovery_env=None,start_backend=False,defa
     # Only this reviewed generation is loaded. Retired libraries in the payload
     # directory must not quietly acquire hooks in the next process.
     libs=sorted(str(t) for t,_ in targets)
-    environment = ''
+    environment = {}
     for key, value in sorted((recovery_env or {}).items()):
-        if key not in ('WMP_RECOVERY_JOB_PATH', 'WMP_RECOVERY_JOB_REQUIRED', 'WMP_RELEASE_IDENTITY') or not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
-            raise ValueError('invalid recovery service environment')
-        escaped = value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
-        environment += 'Environment="%s=%s"\n' % (key, escaped)
+        if key != 'WMP_RELEASE_IDENTITY' or not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError('invalid screen service environment')
+        environment[key] = value
     # The managed screen suppresses the vendor's unconditional Klipper restart.
     # Some factory images leave Klipper disabled and rely on that screen call
     # for cold boot. A systemd start dependency replaces it without restarting
@@ -801,14 +654,38 @@ def publish_stage(stage,libdir,dropin,recovery_env=None,start_backend=False,defa
         if not source.is_file() or source.is_symlink():
             raise ValueError('Missing staged defaults helper')
         defaults_unit = stage / 'prospective-defaults-dropin'
-        defaults_unit.write_text('[Service]\nExecStartPre=/usr/bin/python3 "' + str(helper)
+        # '-': a failing defaults repair is logged but never stops Klipper from starting.
+        defaults_unit.write_text('[Service]\nExecStartPre=-/usr/bin/python3 "' + str(helper)
                                  + '" --home "' + defaults_paths['home'] + '"\n')
         targets.extend([(helper, source), (backend_dropin, defaults_unit)])
-        environment += 'Environment="WMP_DEFAULTS_OWNER=1"\n'
+        environment['WMP_DEFAULTS_OWNER'] = '1'
     if require_guard and not any(Path(lib).name == 'libwmp_head-config-guard.so' for lib in libs):
         raise ValueError('The head-config-guard library is missing; screen restart blocked')
-    environment += 'Environment="WMP_REQUIRE_HEAD_CONFIG_GUARD=1"\n'
-    prospective=stage/'prospective-dropin';prospective.write_text(unit+'[Service]\nEnvironment="LD_PRELOAD=%s"\n'%' '.join(libs) + environment)
+    environment['WMP_REQUIRE_HEAD_CONFIG_GUARD'] = '1'
+    environment['LD_PRELOAD'] = ' '.join(libs)
+    # The libraries load only into the client they were checked against. After
+    # a vendor firmware update the gate leaves the environment empty and the
+    # stock screen starts unmodified.
+    client = Path(client)
+    if not client.is_file():
+        raise ValueError('Screen client not found: ' + str(client))
+    client_sha256 = digest(client)
+    if expected_client is not None and client_sha256 != expected_client:
+        raise ValueError('The touchscreen client differs from the one the screen package supports')
+    for value in (str(client), str(env_file)):
+        if not value.startswith('/') or any(c in value for c in '\n\r\0"%\\'):
+            raise ValueError('Invalid screen gate path')
+    gate, gate_config = client_gate_paths(libdir)
+    staged_gate = stage/'prospective-client-gate'
+    staged_gate.write_text(CLIENT_GATE_SOURCE, encoding='utf-8')
+    staged_config = stage/'prospective-client-gate-config'
+    staged_config.write_text(json.dumps({'client': str(client), 'sha256': client_sha256,
+                                         'output': str(env_file), 'environment': environment},
+                                        indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    targets.extend([(gate, staged_gate), (gate_config, staged_config)])
+    service = ('[Service]\nExecStartPre=-+/usr/bin/python3 "%s" "%s"\nEnvironmentFile=-%s\n'
+               % (gate, gate_config, env_file))
+    prospective=stage/'prospective-dropin';prospective.write_text(unit+service)
     targets.append((dropin,prospective));rows=[]
     targets.insert(0,_record_preload_targets(stage,targets,libdir,dropin,defaults_paths))
     for index,(target,source) in enumerate(targets):

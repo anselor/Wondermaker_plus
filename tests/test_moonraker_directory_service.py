@@ -65,7 +65,8 @@ def test_service_stopped_at_publication_and_no_klipper_restart(prepared, monkeyp
         assert not service.running
         # A second process cannot interfere while service is stopped.
         with pytest.raises(BlockingIOError):
-            tx.transition(target, state)
+            with tx.locked(target, state):
+                pass
         return original(*args, **kwargs)
     monkeypatch.setattr(tx, 'publish', publish)
     assert lifecycle.execute(target, state, service)

@@ -281,6 +281,10 @@ The user reported good visual results and the print completed with cleanup.
 
 ## Managed recovery admission (R22 implementation contract)
 
+The sections from here to the end are the November 2026 implementation log.
+R5 removed the review tickets, retained job record and save archives they
+describe; Continue and Discard act on the saved checkpoint as it is now.
+
 This is required work on the standalone UI branch, not an implemented guarantee.
 The existing coordinate/mesh checks and the historical recovery trials above
 do not establish managed filament readiness.

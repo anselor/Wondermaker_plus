@@ -17,7 +17,7 @@ EXPECTED = ['start_admitted', 'before_homing', 'homed', 'before_mesh', 'mesh_sav
 MACROS = ROOT / 'config/live/macros.cfg'
 
 
-def render_start_print(printer_overrides=None, params=None):
+def render_start_print(printer_overrides=None, params=None, adaptive_mesh=True):
     """Return rendered, non-empty, stripped START_PRINT lines."""
     model = HeaterModel(ROOT / 'config/live')
     model.p['configfile']['settings']['printer'] = {'max_velocity': 600, 'max_accel': 10000}
@@ -26,7 +26,7 @@ def render_start_print(printer_overrides=None, params=None):
     merged = {'BED': '60', 'EXTRUDER': '220', 'INITIAL_TOOL': '1'}
     merged.update(params or {})
     script = model.templates['START_PRINT'].render(
-        printer=model.p, params=merged, adaptive_mesh_enable=True,
+        printer=model.p, params=merged, adaptive_mesh_enable=adaptive_mesh,
         action_respond_info=lambda *a: '',
         action_raise_error=lambda message: (_ for _ in ()).throw(ValueError(message)))
     return [line.strip() for line in script.splitlines() if line.strip()]
@@ -71,8 +71,8 @@ def test_start_print_key_command_order():
     assert admitted < at('M118 START_PRINT begin')
     assert admitted < at('SET_HEATER_TEMPERATURE HEATER=heater_bed')
     assert at('TEMPERATURE_WAIT') < at('_WMP_STOP_POINT PHASE=before_homing') < at('G28')
-    assert at('G28') < at('_WMP_STOP_POINT PHASE=homed') < at('M190')
-    assert at('M190') < at('_WMP_STOP_POINT PHASE=before_mesh') < at('BED_MESH_CALIBRATE')
+    assert at('G28') < at('_WMP_STOP_POINT PHASE=homed') < at('_WMP_WAIT_START_BED')
+    assert at('_WMP_WAIT_START_BED') < at('_WMP_STOP_POINT PHASE=before_mesh') < at('BED_MESH_CALIBRATE')
     assert at('M118 START_PRINT adaptive_mesh') < at('_WMP_STOP_POINT PHASE=mesh_saved')
     assert at('M400') < at('_WMP_STOP_POINT PHASE=before_initial_tool')
     assert at('M109') < at('_WMP_STOP_POINT PHASE=purged') < at('_WMP_PRINT_CONTEXT_COMMIT')
@@ -103,9 +103,8 @@ def test_no_stop_point_inside_purge_line():
     assert not [line for line in lines[start:end + 1] if line.startswith('_WMP_STOP_POINT')]
 
 
-@pytest.mark.parametrize('owner', ['openace', 'AFC'])
-def test_start_print_renders_no_stop_lines_with_openace_or_afc(owner):
-    overrides = {owner: {'tool_extruder_index': {'1': 1}}}
+def test_start_print_renders_no_stop_lines_with_afc():
+    overrides = {'AFC': {'tool_extruder_index': {'1': 1}}}
     lines = render_start_print(printer_overrides=overrides)
     assert not [line for line in lines if line.startswith(('_WMP_STOP_POINT', '_WMP_STOP_WAITS'))]
 
@@ -138,3 +137,45 @@ def test_start_and_resume_together_cover_every_registered_macro_stop_point():
                       'resume_return_ready', 'resume_returned']
     assert set(EXPECTED).isdisjoint(resume)
     assert set(EXPECTED) | set(resume) == set(stop_point_keys())
+
+
+def test_openace_startup_wait_and_mesh_have_stop_points():
+    lines = render_start_print(printer_overrides={'openace': {'tool_extruder_index': {'1': 1}}})
+    assert lines.index('_WMP_STOP_WAITS ENABLE=1') < lines.index('_WMP_PRINT_STAGE PHASE=bed')
+    assert lines.index('_WMP_STOP_POINT PHASE=before_mesh') < lines.index('_WMP_PRINT_STAGE PHASE=mesh')
+
+
+@pytest.mark.parametrize('saved', [False, True])
+def test_startup_reports_actual_mesh_path(saved):
+    profiles = {'default': {}} if saved else {}
+    lines = render_start_print(printer_overrides={'bed_mesh': {'profiles': profiles}}, adaptive_mesh=False)
+    mode, stage = ('load', 'mesh_load') if saved else ('probe', 'mesh')
+    assert '_WMP_PRINT_PREPARE_BEGIN CHAMBER=0.0 MESH=' + mode in lines
+    assert '_WMP_PRINT_STAGE PHASE=' + stage in lines
+    assert any(line.startswith('BED_MESH_CALIBRATE ') for line in lines) == (not saved)
+
+
+def test_openace_resume_heat_waits_opt_in_to_print_stop():
+    model = HeaterModel(ROOT / 'config/live')
+    model.p.update(wm_material={}, openace={})
+    model.p['heater_bed']['target'] = 40
+    for i in range(4): model.p['save_variables']['variables']['box_modify_t%d_backup' % i] = i
+    lines = model.templates['RESUME'].render(printer=model.p, params={}, resume_bed=60,
+        resume_temperature0=220, resume_temperature1=0, resume_temperature2=0,
+        resume_temperature3=0, fan=0, afan=0, airfan=0).splitlines()
+    commands = [line.strip() for line in lines]
+    start = commands.index('_WMP_STOP_WAITS ENABLE=1')
+    done = commands.index('_WMP_STOP_POINT PHASE=resume_heated')
+    assert start < commands.index('M190 S60') < done
+    assert start < next(i for i, line in enumerate(commands) if line.startswith('TEMPERATURE_WAIT')) < done
+    assert commands.index('_WMP_STOP_WAITS ENABLE=0') > done
+
+
+def test_dry_start_keeps_prime_travel_without_extrusion():
+    normal = render_start_print()
+    dry = render_start_print(params={'PRIME': '0'})
+    assert dry == ['G1 Y150.0 F1000.0' if line == 'G1 Y150.0 E20 F1000.0' else line
+                   for line in normal]
+    assert 'G1 Y150.0 E20 F1000.0' in normal
+    with pytest.raises(ValueError, match='PRIME must be 0 or 1'):
+        render_start_print(params={'PRIME': 'invalid'})

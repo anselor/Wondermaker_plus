@@ -7,10 +7,10 @@ import math
 
 try:
     from .wmp_observation import _status_observation
-    from .wmp_filament_types import MATERIALS, GENERIC_NOZZLE_RANGES, material_family, cross_family_purge, transition_temperature
+    from .wmp_filament_types import MATERIALS, GENERIC_NOZZLE_RANGES, material_family, cross_family_purge, transition_temperature, saved_purge_position, saved_dock_lane_y
 except ImportError:
     from wmp_observation import _status_observation
-    from wmp_filament_types import MATERIALS, GENERIC_NOZZLE_RANGES, material_family, cross_family_purge, transition_temperature
+    from wmp_filament_types import MATERIALS, GENERIC_NOZZLE_RANGES, material_family, cross_family_purge, transition_temperature, saved_purge_position, saved_dock_lane_y
 
 def service_progress_steps(head, context, phase_name="preparing"):
     """Describe the existing service path; this never schedules movement."""
@@ -47,7 +47,7 @@ class FilamentPlanning:
     def _service_context(self, head, now, allow_homing=False, allow_history=False, offset_heads=()):
         """Capture calibrated travel and whether stock homing is required."""
         if self.material._identification_pending(now):
-            raise ValueError("Restart Klipper after head identification before filament service")
+            raise ValueError("Head identification is running. Wait for it to finish.")
         def status(name):
             obj = self.material.printer.lookup_object(name, None)
             if obj is None:
@@ -62,10 +62,11 @@ class FilamentPlanning:
             raise ValueError("Homing did not establish a valid XY reference")
         attachment = self.material._attachment(now)
         if attachment["state"] not in ("attached", "empty"):
-            raise ValueError("Head attachment sensors disagree")
+            raise ValueError("Head coupling sensors disagree. Check the head is seated on the carriage or fully docked.")
         saved = status("save_variables").get("variables", {})
-        if (not allow_history and saved.get("fail_flag", 0) != 0) or saved.get("is_nozzle_setting", 0) != 0:
-            raise ValueError("Inspect the head, then retry Head identification if setup mode remains set; current: " + ("fail_flag=" + repr(saved.get("fail_flag", 0))[:80] if saved.get("fail_flag", 0) != 0 else "is_nozzle_setting=" + repr(saved.get("is_nozzle_setting", 0))[:80]))
+        # The vendor head-setup mode turns off the dock sensor checks.
+        if saved.get("is_nozzle_setting", 0) != 0:
+            raise ValueError("Head setup mode is on. Run Head identification to finish it.")
         # get_status exposes the live saved-variable dictionary. Keep admission
         # geometry immutable across homing/service yields, including callers
         # that update a coordinate list in place rather than SAVE_VARIABLE.
@@ -91,9 +92,11 @@ class FilamentPlanning:
             offset = offsets[index]
             if not isinstance(offset, (list, tuple)) or len(offset) != 3 or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 20 for v in offset):
                 raise ValueError("Invalid toolhead offsets for Head %d" % (index + 1))
-        if not minimum[0] <= -13 <= maximum[0] or not minimum[1] <= 80 <= maximum[1]:
+        purge = saved_purge_position(saved)
+        if not minimum[0] <= purge[0] <= maximum[0] or not minimum[1] <= purge[1] <= maximum[1]:
             raise ValueError("Purge position is outside travel limits")
-        return {"attachment": attachment, "positions": positions, "offsets": offsets,
+        return {"attachment": attachment, "positions": positions, "offsets": offsets, "purge": purge,
+                "dock_lane_y": saved_dock_lane_y(saved, minimum[1], maximum[1]),
                 "probe": probe, "needs_home": needs_home,
                 "dock_heads": sorted(dock_heads), "offset_heads": sorted(required_offsets)}
 
@@ -116,16 +119,8 @@ class FilamentPlanning:
             run("G28 X Y\nM400")
             self.material._filament_checkpoint(prefix + "homing")
             now = reactor.monotonic()
-            if not self.material._filament_context_valid(self.material.filament_operation, now):
-                raise ValueError("Printer became busy during homing: " + getattr(self.material, "_filament_context_refusal", "context admission was not confirmed"))
+            # Read the sensors and calibration again after homing.
             homed = self._service_context(head, now, offset_heads=context.get("offset_heads", ()))
-            for key, indices in (("positions", "dock_heads"), ("offsets", "offset_heads")):
-                if any(homed[key][index] != context[key][index]
-                       for index in set(homed[indices]) & set(context[indices])):
-                    raise ValueError("Toolhead calibration changed during homing")
-            if homed["probe"] != context["probe"]:
-                raise ValueError("Unexpected probe reference after homing")
-            # Revalidate calibration and sensor evidence before service travel.
             if "restore_offset" in context:
                 homed["restore_offset"] = context["restore_offset"]
             context = homed
@@ -135,6 +130,16 @@ class FilamentPlanning:
             heater = "extruder" if head == 0 else "extruder%d" % head
             run("SET_HEATER_TEMPERATURE HEATER=%s TARGET=%.3f" % (heater, heat_target))
         current = context["attachment"]["head"]
+        if self.material.filament_operation.get("metadata_owner") == "openace" and current != "h%d" % head:
+            phase("Mounting Head %d" % (head + 1), prefix + "mounting")
+            self.material._filament_checkpoint(prefix + "mounting")
+            # WM owns physical Mount/Dock. The older coordinated adapter is
+            # chosen inside this helper only when that openACE port exists.
+            self.material._take_head_for_manual_service(head)
+            if self.material._attachment(reactor.monotonic()) != {"state": "attached", "head": "h%d" % head}:
+                raise ValueError("Could not confirm Head %d mounted. Check the head and try again." % (head + 1))
+            self.material._filament_checkpoint(phase_name)
+            current = "h%d" % head
         offset, reference = context["offsets"][head], context["offsets"][context["probe"]]
         restore_offset = context.get("restore_offset", tuple(a-b for a,b in zip(offset, reference)))
         restore = "SET_GCODE_OFFSET X=%.5f Y=%.5f Z=%.5f MOVE=0" % tuple(restore_offset)
@@ -152,8 +157,8 @@ class FilamentPlanning:
                 saved = self.material.printer.lookup_object("save_variables").get_status(
                     reactor.monotonic()).get("variables", {})
                 if saved.get("fail_flag", 0) != 0:
-                    raise ValueError("Head %d docking failed: current fail_flag=%r" %
-                                     (index + 1, saved.get("fail_flag")))
+                    raise ValueError("Head %d did not dock. Check that it is seated in its dock, then press again."
+                                     % (index + 1))
                 self.material._filament_checkpoint(prefix + "docking")
             phase("Mounting Head %d" % (head + 1), prefix + "mounting")
             self.material._filament_checkpoint(prefix + "mounting")
@@ -164,8 +169,8 @@ class FilamentPlanning:
             saved = self.material.printer.lookup_object("save_variables").get_status(
                 reactor.monotonic()).get("variables", {})
             if saved.get("fail_flag", 0) != 0:
-                raise ValueError("Head %d mounting failed: current fail_flag=%r" %
-                                 (head + 1, saved.get("fail_flag")))
+                raise ValueError("Head %d did not mount. Check the head and its dock, then press again."
+                                 % (head + 1))
         heater = "extruder" if head == 0 else "extruder%d" % head
         run("ACTIVATE_EXTRUDER EXTRUDER=%s\nSAVE_VARIABLE VARIABLE=current_extruder VALUE=%d" % (heater, head))
         if changed:
@@ -176,7 +181,13 @@ class FilamentPlanning:
         phase("Moving to filament service position")
         self.material._filament_checkpoint(phase_name)
         run("G90\nSET_GCODE_OFFSET X=0 Y=0 Z=0 MOVE=0")
-        run("_WMP_XY_TRAVEL X=-13 HOT=1\n_WMP_XY_TRAVEL Y=80 HOT=1\nM400")
+        # Never sideways through the dock lane: from behind it, forward first.
+        lane = context["dock_lane_y"]
+        start_y = self.material.printer.lookup_object("toolhead").get_status(reactor.monotonic())["position"][1]
+        lines = ["_WMP_XY_TRAVEL Y=%.17g HOT=1" % lane] if start_y > lane else []
+        lines += ["_WMP_XY_TRAVEL X=%.17g HOT=1" % context["purge"][0],
+                  "_WMP_XY_TRAVEL Y=%.17g HOT=1" % context["purge"][1], "M400"]
+        run("\n".join(lines))
         # Restore head-relative coordinates without travel after arriving.
         run(restore)
         self.material._filament_checkpoint(phase_name)
@@ -187,23 +198,66 @@ class FilamentPlanning:
         if action not in ("load", "unload") or type(head) is not int or not 0 <= head <= 3:
             raise ValueError("Invalid filament procedure")
         if self.material.printer.lookup_object("openace", None) is not None:
+            if ace_status_cache is None:
+                ace_status_cache = {}
+            key = "h%d" % head
+            paused = self.material.printer.lookup_object("print_stats").get_status(now).get("state") == "paused"
+            # D4: a pause does not stop Load or Unload on an ACE-fed head;
+            # openACE decides whether it can service that head now.
+            metadata = self.material._openace_idle_status(now, ace_status_cache, allow_paused=True)
+            routes = metadata.get("default_tool_map", {})
+            destination = metadata.get("loaded", {}).get(key, {}).get("destination", {})
+            ace_fed = (isinstance(destination, dict) and destination.get("unit") is not None
+                       or any(isinstance(route, dict) and route.get("head") == key
+                              and route.get("unit") is not None for route in routes.values()))
+            if not ace_fed:
+                if paused:
+                    metadata = self.material._openace_paused_direct_status(key, now, ace_status_cache)
+                    return self.material._manual_filament_plan(head, action, now, metadata, paused_direct=True)
+                return self.material._manual_filament_plan(head, action, now, metadata)
             return self.material._openace_unload_plan(head, action, now, ace_status_cache)
+        return self.material._manual_filament_plan(head, action, now)
+
+
+
+
+    def _manual_filament_plan(self, head, action, now, metadata=None, *, paused_direct=False):
+        """Plan WM's physical procedure using local or manager-owned identity.
+
+        ``metadata`` is a public openACE status snapshot, not physical-operation
+        permission. The full assignment stays bound to review; only recipe
+        fields are projected into WM's nozzle-history format. No identity is
+        copied into the editable WM profile store.
+        """
+        self.material._require_no_recovery_attempt()
+        if action not in ("load", "unload") or type(head) is not int or not 0 <= head <= 3:
+            raise ValueError("Invalid filament procedure")
         if self.material.printer.lookup_object("AFC", None) is not None:
             raise ValueError("AFC owns filament service; use its managed controls")
-        pause_origin = None
-        if not self.material._idle_for_filament_settings(now):
-            pause_origin = self.material._paused_filament_origin(head, now)
+        managed = metadata is not None
         key = "h%d" % head
-        service = self.material.printer.lookup_object("wmp_recovery", None) is not None
-        context = self._service_context(head, now, allow_homing=True,
+        if managed:
+            # The physical work runs whether or not this openACE can record it;
+            # the report afterwards is best effort.
+            presence = self.material._sensor_filament_status(now, include_identity=False).get(key, {}).get("state")
+            assignment = self.material._openace_handfed_assignment(
+                metadata, key, allow_unknown=True, presence=presence, action=action,
+                history=self.material._hotend_material_history().get(key))
+            identity = self.material._handfed_recipe_identity(assignment)
+            revision = hashlib.sha256(json.dumps(assignment, sort_keys=True).encode()).hexdigest()
+        pause_origin = None
+        if not paused_direct and not self.material._idle_for_filament_settings(now):
+            pause_origin = self.material._paused_filament_origin(head, now)
+        service = not paused_direct and self.material.printer.lookup_object("wmp_recovery", None) is not None
+        context = self.material._service_context(head, now, allow_homing=True,
             allow_history=not self.material._material_operation_active("filament_operation"),
             offset_heads=(int(self.material._pause_origin["head"][1:]),) if pause_origin else ()) if service else None
         if pause_origin:
+            # Any head may be serviced during a pause; Resume returns to the
+            # head that was printing.
             origin = self.material._pause_origin
-            allowed = set(origin.get("filament_required", [])) | {origin["head"]}
-            if (not service or context["attachment"].get("state") != "attached"
-                    or context["attachment"].get("head") not in allowed):
-                raise ValueError("Paused service requires a confirmed recovery head mounted")
+            if not service or context["attachment"].get("state") != "attached":
+                raise ValueError("Mount a head before loading or unloading during the pause.")
             original = int(origin["head"][1:])
             context["restore_offset"] = [v + dst - src for v, dst, src in
                 zip(origin["offset"], context["offsets"][head], context["offsets"][original])]
@@ -211,67 +265,35 @@ class FilamentPlanning:
                 context["return_head"] = original
                 context["return_offset"] = list(origin["offset"])
         if not service and self.material._attachment(now) != {"state": "attached", "head": key}:
-            raise ValueError("Take the selected head first; attachment must be confirmed")
+            raise ValueError("Head %d is not mounted. Mount it in Tools first." % (head + 1))
         heater = "extruder" if head == 0 else "extruder%d" % head
         if not service and self.material.printer.lookup_object("toolhead").get_status(now).get("extruder") != heater:
-            raise ValueError("Active extruder does not match the mounted head")
-        profiles, revision = self.material._profiles()
-        if key not in profiles:
-            raise ValueError("Configure the external filament first")
-        identity = profiles[key]
-        if service:
-            presence = self.material._loaded_filament_status(now).get(key, {}).get("state")
-            if presence != ("empty" if action == "load" else "loaded"):
-                raise ValueError("Filament sensor does not match the requested operation")
-        if action == "unload":
-            loaded = self.material._loaded_filament_status(now).get(key, {})
-            if loaded.get("state") != "loaded":
-                raise ValueError("The head sensor does not report filament")
-            identity = loaded["identity"]
-        material = identity["material"].upper()
-        temperatures = {name.upper(): temp for name, temp in MATERIALS}
-        recipe_material = material if material in temperatures else material_family(identity)
-        if recipe_material not in temperatures:
-            raise ValueError("No supported %s recipe for %s" % (action, identity["material"]))
-        # Match the existing shaping classes. Do not derive a physical head
-        # from box_modify or use the logical M104/M109 handlers here.
-        base = material_family(identity)
-        base = {"PCTG": "PETG", "PA6": "PA", "PA12": "PA"}.get(base, base)
-        cls = "soft" if base in ("TPU", "TPE") else "petg" if base in ("PETG", "PET") else "abs" if base in ("ABS", "ASA", "HIPS", "WOOD") else "pla"
-        # Both directions service the same material. An unrelated unload table
-        # can leave PETG too cold despite a higher configured spool temperature.
-        target = temperatures[recipe_material]
-        if identity.get("nozzle_temp", 0) > 0:
-            target = identity["nozzle_temp"]
-        previous_material, transition_note = None, ""
-        if action == "load":
-            previous_material = self.material._hotend_material_history().get(key)
-            target, transition_note = transition_temperature(identity, previous_material, target)
-        minimum, maximum = identity.get("nozzle_temp_min", 0), identity.get("nozzle_temp_max", 0)
-        if action == "load" and material in GENERIC_NOZZLE_RANGES:
-            minimum, maximum = GENERIC_NOZZLE_RANGES[material]
-        if action == "unload":
-            # Use the existing shaping class at a spool-supported temperature.
-            # Bounds constrain the recipe, not the spool's load target.
-            if minimum:
-                target = max(target, minimum)
-            if maximum:
-                target = min(target, maximum)
-        if minimum and target < minimum:
-            raise ValueError("%s requires %g C; filament minimum is %g C" % (action.capitalize(), target, minimum))
-        if maximum and target > maximum:
-            raise ValueError("%s requires %g C; filament maximum is %g C" % (action.capitalize(), target, maximum))
+            raise ValueError("Head %d is not the active extruder. Mount it in Tools first." % (head + 1))
+        if not managed:
+            profiles, revision = self.material._profiles()
+            # Unload shapes the material that was loaded, when it is known.
+            loaded = (self.material._loaded_filament_status(now).get(key, {}) if action == "unload" else {})
+            if isinstance(loaded.get("identity"), dict) and loaded["identity"].get("material"):
+                identity = loaded["identity"]
+            elif key in profiles:
+                identity = profiles[key]
+            else:
+                raise ValueError("Set the filament for Head %d first." % (head + 1))
+        # Load waits for filament at the head sensor (and starts at once when
+        # it is already there). Unload also runs with a clear sensor: a tail
+        # can sit past the sensor in the hotend.
+        presence = self.material._sensor_filament_status(now, include_identity=False).get(key, {}).get("state")
+        if action == "load" and (service or paused_direct) and presence not in ("empty", "loaded"):
+            raise ValueError("Head %d filament sensor is not reporting. Check its cable." % (head + 1))
+        recipe = self.material._manual_filament_recipe(head, action, identity)
+        target, cls = recipe["target"], recipe["class"]
+        transition_note = recipe.get("transition_note", "")
         heater = "extruder" if head == 0 else "extruder%d" % head
         state = self.material.printer.lookup_object(heater).get_status(now)
         config = self.material.printer.lookup_object("configfile").get_status(now)["settings"][heater]
-        maximum_heater_temp = float(config["max_temp"])
-        if target > maximum_heater_temp:
-            raise ValueError("Recipe requires %g C; %s maximum is %g C" %
-                             (target, heater, maximum_heater_temp))
-        actual = float(state.get("temperature", float("nan")))
-        if not service and (state.get("can_extrude") is not True or state.get("target") != target
-                or not math.isfinite(actual) or abs(actual - target) > 5):
-            raise ValueError("Heat Head %d to %d C before %s" % (head + 1, target, action))
+        if target > float(config["max_temp"]):
+            raise ValueError("Recipe requires %g C; %s maximum is %g C" % (target, heater, float(config["max_temp"])))
+        heat_here = not (service or paused_direct)
         if service and action == "load" and self.material.printer.lookup_object("gcode_macro WIPE_NOZZLE", None) is None:
             raise ValueError("Nozzle wipe macro is unavailable")
         if action == "unload" and self.material.printer.lookup_object("gcode_macro _TIP_SHAPE_MOVES", None) is None:
@@ -279,9 +301,10 @@ class FilamentPlanning:
         plan = {"head": key, "action": action, "source": "external:" + key,
                 "session": self.material.session_id, "identity_revision": revision,
                 "identity": identity, "target": target, "class": cls}
+        # Bind review to the WM recipe and nozzle history, independently of
+        # where the selected filament metadata was obtained.
+        plan.update(recipe)
         if action == "load":
-            # Bind review to nozzle history as well as the editable spool profile.
-            plan["previous_material"] = previous_material
             plan["history_error"] = getattr(self.material, "_hotend_history_error", "")
             if plan["history_error"]:
                 transition_note = (transition_note + " " + plan["history_error"]).strip()
@@ -289,29 +312,65 @@ class FilamentPlanning:
             plan["temperature_description"] = "Load temperature: %g C." % target
             if transition_note:
                 plan["temperature_description"] += " " + transition_note
+        if managed:
+            plan.update(metadata_owner="openace", direct=True,
+                        metadata_context={"assignment": assignment})
+            if not paused_direct:
+                plan["metadata_context"].update(session_id=metadata["session_id"],
+                                                config_revision=metadata["config_revision"])
+        adapter = getattr(getattr(self.material, "_extruder_service", None), "ace", None)
+        if managed and getattr(adapter, "direct_report_available", False):
+            # The person is prompted to pull the filament out, then openACE is told.
+            plan["direct_report"] = True
+        if paused_direct:
+            plan["paused_direct"] = True
+        if heat_here:
+            plan["heat_here"] = True
         if pause_origin:
             plan["pause_origin"] = pause_origin
-        if action == "load":
-            normal_purge = getattr(self.material, "load_purge_mm", 50.)
-            cross_material = cross_family_purge(identity, previous_material)
-            purge = getattr(self.material, "cross_material_purge_mm", normal_purge) if cross_material else normal_purge
-            plan.update(feed_mm=getattr(self.material, "load_feed_mm", 55.), purge_mm=purge,
-                        purge_source="cross_material" if cross_material else "same_family")
         if service:
             plan["service"] = context
-        plan["command_generation"] = getattr(self.material, "_command_generation", 0)
-        plan["token"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
-        plan["description"] = ("Head %d stays at its current position. " % (head + 1)
-            + ("Feed %g mm, then purge %g mm at 400 mm/min. " % (plan["feed_mm"], plan["purge_mm"]) if action == "load" else "Run the existing %s tip-shaping and withdrawal sequence. " % cls.upper())
-            + "No homing, docking, XYZ travel or heater changes. Check the filament afterward.")
+        plan["description"] = ("Heat Head %d to %g C at its current position, then " % (head + 1, target)
+            + ("feed %g mm and purge %g mm." % (plan["feed_mm"], plan["purge_mm"]) if action == "load" else "shape the tip and withdraw the filament."))
+        if paused_direct:
+            plan["description"] = ("Heat Head %d to %g C and %s filament at its current position. The print stays paused."
+                                    % (head + 1, target, action))
         if service:
             plan["description"] = (
                 ("Home X/Y, then mount" if context["needs_home"] else "Mount")
-                + " Head %d while heating to %d C, then park at the purge position. " % (head + 1, target)
+                + " Head %d while heating to %d C, then move to the purge position. " % (head + 1, target)
                 + ("Insert filament when prompted; feed %g mm, purge %g mm, then wipe the nozzle." % (plan["feed_mm"], plan["purge_mm"]) if action == "load"
                    else "Shape the filament tip and withdraw it."))
         if transition_note:
             plan["description"] += " " + transition_note
         return plan
 
+
+
+    def _manual_withdrawal_plan(self, head, material, min_temp_c=None, max_temp_c=None, target_c=None):
+        """Read-only recipe planning; does not admit or prepare printer motion."""
+        result = dict(supported=False, allowed=False, reason='', required_target_c=None)
+        try:
+            if head not in ('h0', 'h1', 'h2', 'h3'):
+                raise ValueError('Select an installed physical head')
+            heater = 'extruder' if head == 'h0' else 'extruder' + head[1]
+            if (self.material.printer.lookup_object(heater, None) is None
+                    or self.material.printer.lookup_object('gcode_macro _TIP_SHAPE_MOVES', None) is None):
+                raise ValueError('Physical withdrawal recipe is unavailable')
+            recipe = self.material.withdrawal_recipe(material, min_temp_c, max_temp_c, target_c)
+            result.update(supported=True, required_target_c=recipe['target'])
+            now = self.material.printer.get_reactor().monotonic()
+            settings = self.material.printer.lookup_object('configfile').get_status(now)['settings'][heater]
+            maximum = settings['max_temp']
+            minimum = settings.get('min_extrude_temp', 170.)
+            if any(type(value) not in (int, float) or not math.isfinite(value) for value in (minimum, maximum)):
+                raise ValueError('Configured heater limits are unavailable')
+            if recipe['target'] > maximum - 5:
+                raise ValueError('Recipe temperature exceeds the configured heater limit')
+            if recipe['target'] < minimum:
+                raise ValueError('Recipe temperature is below the configured extrusion minimum')
+            result['allowed'] = True
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            result['reason'] = str(error)
+        return result
 

@@ -56,7 +56,8 @@ class CouplingRegions:
         if self.scope is not None:
             raise gcmd.error('Another coupling invocation is still active')
         if not self._fault_free():
-            raise gcmd.error('Resolve the printer fault before coupling')
+            # Shutdown, quick-stop, or a failed step of this same tool change.
+            raise gcmd.error('The tool change stopped. Check the head, then press again.')
         try:
             from .wmp_stop_points import check_operation_boundary
         except ImportError:
@@ -120,9 +121,6 @@ class CouplingRegions:
         scope = self.scope
         if not self._live_stop(scope):
             return False
-        if (gcmd.get('SESSION') != scope['session']
-                or gcmd.get_int('GENERATION') not in (scope['generation'], scope['generation'] + 1)):
-            return False
         name = getattr(gcmd, 'get_command', lambda: '')().upper()
         if name == '_WMP_COUPLING_STROKE':
             return gcmd.get_int('LOCK') == (1 if scope['kind'] == 'pickup' else 0)
@@ -138,11 +136,9 @@ class CouplingRegions:
         scope = self.scope
         if (not self._owned(scope) or scope['active'] or not self._fault_free()
                 or self.material._print_cancel_active()
-                or gcmd.get('SESSION') != scope['session']
-                or gcmd.get_int('GENERATION') != scope['generation']
                 or getattr(self.material, '_command_generation', 0) != scope['generation']
                 or gcmd.get('KIND') != scope['kind'] or gcmd.get_int('HEAD') != scope['head']):
-            raise gcmd.error('Coupling approach was not admitted by its original invocation')
+            raise gcmd.error('The tool change stopped before the head moved to the dock. Press again.')
         scope['geometry'] = self._geometry(self._saved())
         scope['active'] = True
 
@@ -151,7 +147,7 @@ class CouplingRegions:
         if (not self._owned(scope) or not scope['active'] or not self._fault_free()
                 or gcmd.get('KIND') != scope['kind'] or gcmd.get_int('HEAD') != scope['head']
                 or self._geometry(self._saved()) != scope['geometry']):
-            raise gcmd.error('Coupling completion ownership or printer state changed')
+            raise gcmd.error('The tool change stopped while coupling. Check the head, then press again.')
         self.material._check_command_generation(gcmd, coupling_region=True, coupling_owner=self.service)
         stopped_pickup = scope['kind'] == 'pickup' and self._live_stop(scope)
         if stopped_pickup:

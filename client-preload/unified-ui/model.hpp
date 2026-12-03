@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <nlohmann/json.hpp>
+#include "colour_assignment.hpp"
+#include "mode_policy.hpp"
 #include <algorithm>
 #include <functional>
 #include <cmath>
@@ -18,7 +20,7 @@ using Json = nlohmann::json;
 // Ordinary paused jobs and other owners never gain manual coupling permission.
 inline bool paused_toolhead_repair_available(const Json&data){
  const auto permission=data.value("toolchange_pause",Json::object());
- return data.value("fresh",false)&&data.value("owner","")=="standalone"
+ return mode_of(data).live_standalone()
   &&data.value("job",Json::object()).value("state","")=="paused"
   &&permission.is_object()&&permission.value("manual_toolhead_available",Json())==Json(true);
 }
@@ -27,7 +29,7 @@ inline bool paused_toolhead_repair_available(const Json&data){
 // pause context. The backend revalidates this observation before moving.
 inline bool paused_toolhead_action_available(const Json&data,const std::string&head,const std::string&action){
  if(paused_toolhead_repair_available(data))return true;
- if(!data.value("fresh",false)||data.value("owner","")!="standalone"||data.value("job",Json::object()).value("state","")!="paused")return false;
+ if(!data.value("fresh",false)||!mode_of(data).standalone()||data.value("job",Json::object()).value("state","")!="paused")return false;
  const auto permission=data.value("paused_toolhead_actions",Json::object());
  if(!permission.is_object()||permission.value("head","")!=head)return false;
  const auto actions=permission.value("actions",Json::array());
@@ -55,6 +57,61 @@ inline std::string rejection_value(const std::string&value){
  return out.empty()?"<empty>":out;
 }
 
+// Read-only hub progress belongs to the physical head, regardless of which
+// client started selection. It never supplies a command or cancellation token.
+inline std::string hub_search_text(const Json&data,const std::string&head="",bool active_only=false)try{
+ if(!mode_of(data).openace())return {};
+ const auto&h=data.at("hub_search");
+ const std::string id=h.at("head"), phase=h.at("phase");
+ if(id.size()!=2||id[0]!='h'||id[1]<'0'||id[1]>'3'||(!head.empty()&&id!=head))return {};
+ const bool terminal=phase=="confirmed"||phase=="stopped";
+ if(active_only&&terminal)return {};
+ std::string stage=phase=="probing"?"Feeding":phase=="relieving"?"Backing off":phase=="withdrawing"?"Withdrawing":
+                   phase=="arrived"?"At inlet":phase=="confirmed"?"Confirmed":phase=="stopped"?"Stopped":"";
+ if(stage.empty())return {};
+ auto source=[](const Json&s){
+  const std::string unit=s.at("unit");const auto slot=s.at("slot");
+  if(unit.empty()||unit.size()>64||!slot.is_number_integer()||slot<0||slot>3)throw std::invalid_argument("source");
+  return unit+" / Slot "+std::to_string(slot.get<int>()+1);
+ };
+ auto mm=[](const Json&v){if(!v.is_number())throw std::invalid_argument("distance");
+  const double n=v.get<double>();if(!std::isfinite(n)||n<0||n>1000000)throw std::invalid_argument("distance");
+  return std::to_string(static_cast<int>(std::round(n)))+" mm";};
+ const auto&inlet=h.at("inlet_present");
+ if(!inlet.is_boolean()&&!inlet.is_null())return {};
+ return (data.value("fresh",false)?"":"Last known: ")+stage+" - "+head_label(id)+
+  "\n"+source(h.at("departing"))+(h.at("measured_withdrawal_mm").is_null()?" / awaiting encoder":" withdrawn "+mm(h.at("measured_withdrawal_mm")))+
+  "\n"+source(h.at("incoming"))+" inlet "+(inlet.is_null()?"unreadable":inlet==true?"present":"clear")+
+  (phase=="confirmed"&&h.contains("saved_clearance_mm")&&!h.at("saved_clearance_mm").is_null()?" / saved "+mm(h.at("saved_clearance_mm")):"");
+}catch(...){return {};}
+
+// Only a coordinated Load/Unload that is running or waiting for the person
+// holds other controls. A finished record of any shape is history.
+inline bool filament_service_blocked(const Json&data)try{
+ const auto record=data.value("filament_service",Json::object());
+ if(!record.is_object())return false;
+ const auto state=record.value("state","");
+ return state=="pending"||state=="running"||state=="waiting";
+}catch(...){return false;}
+inline std::string filament_service_summary(const Json&data)try{
+ if(!filament_service_blocked(data))return "";
+ if(!data.value("fresh",false))return "Filament change\nWaiting for printer status";
+ const auto record=data.value("filament_service",Json::object());
+ const auto head=record.value("head","");const auto action=record.value("action","");
+ if(head.size()!=2||head[0]!='h'||head[1]<'0'||head[1]>'3'||(action!="load"&&action!="unload"))return "Filament change\nIn progress";
+ const auto title=std::string(action=="load"?"Load":"Unload")+" - "+head_label(head);
+ const auto state=record.value("state","");
+ if(record.value("cancel_requested",false))return title+"\nStopping...";
+ if(state=="waiting"){
+  const auto kind=record.value("result",Json::object()).value("waiting",Json::object()).value("kind","");
+  return title+(kind=="insert_filament"?"\nInsert filament":kind=="remove_filament"?"\nRemove filament":"\nWaiting for confirmation");
+ }
+ return title+"\nIn progress";
+}catch(...){return "";}
+inline bool step_reverse_available(const Json&data,const std::string&head){
+ const auto heads=data.value("step_reverse_heads",Json::object());
+ return heads.is_object()&&!heads.empty()?heads.value(head,false):data.value("step_reverse",false);
+}
 inline std::string brand_sort_key(std::string name){
  for(auto&c:name)if(c>='A'&&c<='Z')c=char(c-'A'+'a');
  return name;
@@ -84,25 +141,64 @@ inline bool paused_filament_for(const Json&data,const std::string&head=""){
  const auto id=origin.value("id","");const auto physical=pause.value("head","");
  const auto required=pause.value("filament_required",Json::array());
  const bool permitted=head.empty()||head==physical||(required.is_array()&&head.size()==2&&head[0]=='h'&&head[1]>='0'&&head[1]<='3'&&std::find(required.begin(),required.end(),head)!=required.end());
- return data.value("fresh",false)&&data.value("owner","")=="standalone"&&data.value("job",Json::object()).value("state","")=="paused"&&
+ return mode_of(data).live_standalone()&&data.value("job",Json::object()).value("state","")=="paused"&&
   pause.value("available",false)&&physical.size()==2&&physical[0]=='h'&&physical[1]>='0'&&physical[1]<='3'&&permitted&&
   origin.value("head","")==physical&&!data.value("session","").empty()&&origin.value("session","")==data.value("session","")&&
   id.size()==32&&id.find_first_not_of("0123456789abcdef")==std::string::npos;
 }
+inline bool paused_direct_filament_for(const Json&data,const std::string&head="",const std::string&action=""){
+ if(!data.value("fresh",false)||!mode_of(data).openace()||
+    data.value("job",Json::object()).value("state","")!="paused")return false;
+ for(const auto&plan:data.value("procedures",Json::array())){
+  const auto physical=plan.value("head","");
+  if(plan.value("paused_direct",false)&&plan.value("source","")=="external:"+physical&&
+     (head.empty()||physical==head)&&(action.empty()||plan.value("action","")==action))return true;
+ }
+ return false;
+}
 inline bool filament_cosmetic_edit(const Json&before,const Json&after){
  if(!before.is_object()||!after.is_object())return false;
  auto previous=before,next=after;
- for(const auto*key:{"brand","color","appearance"}){previous.erase(key);next.erase(key);}
+ for(const auto*key:{"brand","color","additional_colors","appearance"}){previous.erase(key);next.erase(key);}
  return previous==next;
 }
+inline bool filament_hex_colour(const Json&value){
+ if(!value.is_string())return false;
+ const auto text=value.get<std::string>();
+ return text.size()==7&&text[0]=='#'&&text.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos;
+}
+inline bool filament_colour_list(const Json&value){
+ if(!value.is_array())return false;
+ for(const auto&entry:value)if(!filament_hex_colour(entry))return false;
+ return true;
+}
+// "color" is the primary colour; "additional_colors" lists the others
+// (contract agreed with openACE 2026-11-29). Gradient allows 5 colours in
+// total, co-extrusion 3, standard and translucent exactly 1.
+inline std::size_t filament_colour_limit(const Json&identity){
+ const auto appearance=identity.value("appearance","standard");
+ return appearance=="gradient"?5:appearance=="co-extrusion"?3:1;
+}
+// Write rule: Standard and Translucent clear the extra colours.
+inline void filament_write_identity(Json&identity){
+ if(identity.is_object()&&filament_colour_limit(identity)==1)identity.erase("additional_colors");
+}
+inline std::string filament_colours_reason(const Json&identity){
+ if(!identity.contains("additional_colors"))return {};
+ if(!filament_colour_list(identity["additional_colors"]))return "Extra filament colours must be a list of #RRGGBB values.";
+ const auto appearance=identity.value("appearance","standard");
+ const std::size_t limit=filament_colour_limit(identity);
+ if(1+identity["additional_colors"].size()<=limit)return {};
+ return limit==1?"A "+appearance+" filament has one colour.":"A "+appearance+" filament can have at most "+std::to_string(limit)+" colours.";
+}
 inline std::string filament_recipe_service_reason(const Json&data,const std::string&head){
- if(data.value("owner","")!="standalone")return {};
+ if(!mode_of(data).standalone())return {};
  const auto operation=data.value("filament_operation",Json::object());
  const auto state=operation.value("state","");
  if(state!="pending"&&state!="running")return {};
  const auto active=operation.value("head","");
  if(active.size()!=2||active[0]!='h'||active[1]<'0'||active[1]>'3')return "Cannot identify the head used by the active filament operation. Wait for it to finish before changing the recipe.";
- if(active==head)return "Wait for the filament operation on Head "+std::to_string(active[1]-'0'+1)+" to finish before changing its recipe.";
+ if(active==head)return "Wait for the filament operation on "+head_label(active)+" to finish before changing its recipe.";
  return {};
 }
 inline bool filament_details_ready(const Json&data){
@@ -111,7 +207,7 @@ inline bool filament_details_ready(const Json&data){
 // Backend proves this physical head is unused by the current stream. This is
 // additive permission, never an inference from displayed logical mappings.
 inline bool filament_recipe_write_allowed(const Json&data,const std::string&head){
- if(data.value("owner","")!="standalone"||!data.value("fresh",false)||head.size()!=2||head[0]!='h'||head[1]<'0'||head[1]>'3')return false;
+ if(!mode_of(data).standalone()||!data.value("fresh",false)||head.size()!=2||head[0]!='h'||head[1]<'0'||head[1]>'3')return false;
  const auto protocol=data.value("filament_recipe_write_protocol",Json());
  const auto writes=data.value("filament_recipe_write",Json());
  if(!protocol.is_number_integer()||protocol!=1||!writes.is_object()||!writes.contains(head)||!writes[head].is_object())return false;
@@ -119,21 +215,39 @@ inline bool filament_recipe_write_allowed(const Json&data,const std::string&head
 }
 inline bool filament_identity_editable(const Json&data,const std::string&head){
  if(filament_recipe_write_allowed(data,head))return true;
+ if(filament_service_blocked(data))return false;
  const auto job=data.value("job",Json::object()).value("state","");
  if(job=="idle"||job=="complete")return filament_recipe_service_reason(data,head).empty();
+ if(job=="paused"&&mode_of(data).openace())return data.value("fresh",false);
  if(!paused_filament_for(data,head))return false;
  for(const auto*key:{"filament_operation","toolhead_operation"}){const auto state=data.value(key,Json::object()).value("state","");if(state=="running"||state=="unknown")return false;}
  for(const auto&h:data.value("heads",Json::array()))if(h.value("id","")==head)return h.value("loaded",Json::object()).value("state","")=="empty";
  return false;
 }
+inline Json filament_edit_identity(const Json&source){
+ return source.value("last_used_identity",source.value("identity",Json::object()));
+}
 inline bool filament_source_edit_context_matches(const Json&data,const Json&context,const Json&source){
- // Routing eligibility changes when filament reaches the switch. It is not
- // a profile edit and must not invalidate an external-filament draft.
- const bool external=data.value("owner","")=="standalone"&&source.value("kind","")=="external";
- for(const auto*key:{"owner","session","identity_revision"})if(data.value(key,"")!=context.value(key,""))return false;
- if(!external&&data.value("revision","")!=context.value("revision",""))return false;
- for(const auto*key:{"job","paused_filament","command_generation"})if(data.value(key,Json())!=context.value(key,Json()))return false;
- unsigned matches=0;for(const auto&s:data.value("sources",Json::array()))if(s.value("id","")==source.value("id","")){if(s!=source)return false;++matches;}
+ if(data.value("owner","")!=context.value("owner",""))return false;
+ const auto original_job=context.value("job",Json::object());
+ const auto current_job=data.value("job",Json::object());
+ if(!original_job.is_object()||!current_job.is_object())return false;
+ if(mode_of(data).standalone()){
+  for(const auto*key:{"session","identity_revision","job","paused_filament","command_generation"})
+   if(data.value(key,Json())!=context.value(key,Json()))return false;
+  // Inserting external filament changes routing eligibility, not the draft.
+  if(!external_source(source)&&data.value("revision",Json())!=context.value("revision",Json()))return false;
+ }
+ if(original_job.value("state","")=="paused"&&
+    (current_job.value("state","")!="paused"||current_job.value("id","")!=original_job.value("id","")))return false;
+ unsigned matches=0;
+ for(const auto&current:data.value("sources",Json::array())){
+  if(current.value("id","")!=source.value("id",""))continue;
+  for(const auto*key:{"kind","unit","slot","head","accepted_identity"})
+   if(current.value(key,Json())!=source.value(key,Json()))return false;
+  if(filament_edit_identity(current)!=filament_edit_identity(source))return false;
+  ++matches;
+ }
  return matches==1;
 }
 inline std::string filament_identity_reason(const Json&data,const std::string&head){
@@ -141,7 +255,8 @@ inline std::string filament_identity_reason(const Json&data,const std::string&he
  const auto job=data.value("job",Json::object()).value("state","");
  if(job=="idle"||job=="complete")return filament_recipe_service_reason(data,head);
  if(!data.value("fresh",false))return "Paused filament edit requires fresh status.";
- if(data.value("owner","")!="standalone")return "Paused filament edit requires standalone ownership; current="+rejection_value(data.value("owner",""))+".";
+ if(job=="paused"&&mode_of(data).openace())return filament_service_blocked(data)?"Wait for filament service to finish.":"";
+ if(!mode_of(data).standalone())return "Filament edit requires idle, complete or paused job; current="+rejection_value(job)+".";
  if(job!="paused")return "Filament edit requires idle, complete or captured paused job; current="+rejection_value(job)+".";
  const auto pause=data.value("paused_filament",Json::object());const auto origin=pause.value("origin",Json::object());const auto physical=pause.value("head","");
  if(!pause.value("available",false))return "Captured paused-filament context is unavailable.";
@@ -149,8 +264,8 @@ inline std::string filament_identity_reason(const Json&data,const std::string&he
  const auto required=pause.value("filament_required",Json::array());
  if(!head.empty()&&head!=physical&&!(required.is_array()&&head.size()==2&&head[0]=='h'&&head[1]>='0'&&head[1]<='3'&&std::find(required.begin(),required.end(),head)!=required.end()))return "Selected head is outside the captured paused context: selected="+rejection_value(head)+", paused="+rejection_value(physical)+".";
  if(origin.value("head","")!=physical)return "Paused origin physical head changed.";
- if(data.value("session","").empty())return "Paused edit printer session is missing.";
- if(origin.value("session","")!=data.value("session",""))return "Paused origin belongs to a different printer session.";
+ if(data.value("session","").empty())return "Waiting for the printer...";
+ if(origin.value("session","")!=data.value("session",""))return "The printer restarted during the pause. Resume or cancel the print first.";
  const auto id=origin.value("id","");if(id.size()!=32||id.find_first_not_of("0123456789abcdef")!=std::string::npos)return "Paused origin identifier is malformed.";
  for(const auto*key:{"filament_operation","toolhead_operation"}){const auto state=data.value(key,Json::object()).value("state","");if(state=="running"||state=="unknown")return std::string(key)+" prevents paused editing: state="+rejection_value(state)+".";}
  for(const auto&h:data.value("heads",Json::array()))if(h.value("id","")==head)return "Paused filament editing requires empty head; loaded.state="+rejection_value(h.value("loaded",Json::object()).value("state",""))+".";
@@ -175,19 +290,12 @@ struct Backend {
  virtual Receipt submit(const Request&) = 0;
 };
 struct StubBackend : Backend {
- std::string unavailable(const std::string& action) const override {
-  return "Backend support for " + action + " is not connected yet.";
+ std::string unavailable(const std::string&) const override {
+  return "This action is not available on this printer.";
  }
- Receipt submit(const Request&) override {return {"", "refused", "Backend unavailable; nothing sent."};}
+ Receipt submit(const Request&) override {return {"", "refused", "This action is not available on this printer."};}
 };
-struct Widget {
- std::string id, text, kind="label", color, reason, parent, image_path;
- int image_width=0,image_height=0;
- int x=0,y=0,w=0,h=0;
- bool enabled=true, selected=false, faded=false, busy=false;
- Json json() const {return {{"id",id},{"text",text},{"kind",kind},{"x",x},{"y",y},{"w",w},{"h",h},
-  {"image_path",image_path},{"image_width",image_width},{"image_height",image_height},{"parent",parent},{"enabled",enabled},{"selected",selected},{"faded",faded},{"color",color},{"reason",reason},{"busy",busy}};}
-};
+// Print-preview and source-picker controller for native/stock_preview_page.hpp.
 class App {
 public:
  explicit App(Backend& backend):backend_(backend){}
@@ -208,9 +316,9 @@ public:
   if(!valid(snapshot)){data_["fresh"]=false;notice_="Invalid printer status; changes disabled";return;}
   if(!data_.value("revision","").empty()&&(snapshot["revision"]!=data_["revision"]||
      snapshot.value("session","")!=data_.value("session","")||snapshot.value("owner","")!=data_.value("owner","")||
-     (snapshot.value("owner","")=="standalone"&&snapshot.value("fresh",false)&&!selection_.empty()))) {
+     (mode_of(snapshot).standalone()&&snapshot.value("fresh",false)&&!selection_.empty()))) {
    const auto previous_selection=selection_;
-   if(snapshot.value("owner","")=="standalone"&&data_.value("owner","")=="standalone"&&
+   if(mode_of(snapshot).standalone()&&mode_of(data_).standalone()&&
       snapshot.value("session","")==data_.value("session","")&&snapshot.value("fresh",false)){
     Json kept=Json::object();
     for(auto it=selection_.begin();it!=selection_.end();++it){
@@ -224,19 +332,7 @@ public:
    }
   }
   data_=std::move(snapshot);
-  if(busy()&&(operation_.value("owner","")!=data_.value("owner","")||operation_.value("session","")!=data_.value("session",""))) {operation_["state"]="unknown";operation_["allowed_actions"]=Json::array();notice_="Backend session changed. Operation outcome must be reconciled.";}
-  if (!find("heads", head_)) head_=data_["heads"].empty()?"":data_["heads"][0].value("id", "");
-  for(const auto&key:{"control_request","cancel_request"})if(operation_.contains(key)) {
-   auto&control=operation_[key];if(!unresolved(control))continue;
-   if(control.value("owner","")!=data_.value("owner","")||control.value("session","")!=data_.value("session","")){control["state"]="unknown";continue;}
-   auto receipts=data_.value("receipts",Json::object());auto id=control.value("id","");
-   if(receipts.contains(id)) {const auto&r=receipts[id];
-    if(r.value("owner","")==control.value("owner","")&&r.value("session","")==control.value("session","")&&r.value("action","")==control.value("action","")) {
-     auto state=r.value("state","unknown");control["state"]=(state=="complete"||state=="refused")?state:"unknown";
-     control["message"]=r.value("message","");
-    }
-   }
-  }
+  if(busy()&&(operation_.value("owner","")!=data_.value("owner","")||operation_.value("session","")!=data_.value("session",""))) {operation_["state"]="unknown";operation_["allowed_actions"]=Json::array();notice_="The printer restarted. Check the result before trying again.";}
   // Acknowledgement alone never clears pending work; only a matching receipt.
   if (unresolved(operation_) && data_.contains("receipts") && data_["receipts"].is_object()) {
    auto id=operation_.value("id", "");
@@ -246,27 +342,6 @@ public:
      if(data_.value("session","")!=operation_.value("session","")||data_.value("owner","")!=operation_.value("owner","")||r.value("owner","")!=operation_.value("owner","")||r.value("session","")!=operation_.value("session","")||r.value("action","")!=operation_.value("action",""))return;
      auto result=r.value("state", "unknown");
      if(result!="pending"&&result!="partial"&&result!="unknown"&&result!="complete"&&result!="refused"&&result!="failed")result="unknown";
-     // Configuration completion requires both receipt and exact readback.
-     if(result=="complete"&&(operation_.value("action","")=="save_unit"||operation_.value("action","")=="save_identity")) {
-      const auto&saved=operation_["arguments"]["draft"];auto current=find(operation_["action"]=="save_unit"?"units":"sources",saved.value("id",""));
-      bool matches=current&&current->value("id","")==saved.value("id","");
-      if(matches&&operation_["action"]=="save_identity")matches=current->value("identity",Json::object())==saved.value("identity",Json::object());
-      if(matches&&operation_["action"]=="save_unit")matches=current->value("name","")==saved.value("name","")&&current->value("assignments",Json::object())==saved.value("assignments",Json::object());
-      if(!matches){result="pending";}else if(draft_==saved){
-       draft_=Json();baseline_=data_.value("revision","");
-       if(page_=="operation"){page_=operation_.value("origin","filaments");modal_.clear();}
-      }
-     }
-     // Adoption is complete only when the registered unit is visible. Open
-     // its assignment draft once, without stealing navigation or newer edits.
-     if(result=="complete"&&operation_.value("action","")=="adopt") {
-      auto unit=find("units",operation_.value("arguments",Json::object()).value("logical_name",""));
-      if(!unit)result="pending";
-      else if(page_=="operation"&&!dirty()){
-       draft_=*unit;baseline_=data_.value("revision","");draft_kind_="unit";
-       origin_="filaments";modal_.clear();page_="unit";
-      }
-     }
      operation_["state"]=result;operation_["message"]=r.value("message", "");operation_["allowed_actions"]=r.value("allowed_actions",Json::array());
      notice_=operation_.value("action","")+" · "+result+" · "+r.value("message", "");
     }
@@ -274,7 +349,6 @@ public:
   }
  }
  const Json& data()const{return data_;}
- const Json& draft()const{return draft_;}
  const Json& operation()const{return operation_;}
  const std::string& page()const{return page_;}
  const std::string& notice()const{return notice_;}
@@ -296,7 +370,7 @@ public:
   if(notice.empty()&&reason.empty()&&file&&!file->value("usage_known",true))notice="Usage unavailable; all filament presets are shown.";
   return {{"file",file?*file:Json()}, {"rows",rows},{"mapping_summary",mapping_summary()},{"options",options_},
    {"timelapse_available",timelapse_available_},{"fresh",data_.value("fresh",false)},
-   {"editable",data_.value("fresh",false)&&!busy()&&data_.value("owner","unknown")!="unknown"&&(data_.value("job",Json::object()).value("state","")=="idle"||data_.value("job",Json::object()).value("state","")=="complete")},
+   {"editable",data_.value("fresh",false)&&!busy()&&!mode_of(data_).unknown()&&(data_.value("job",Json::object()).value("state","")=="idle"||data_.value("job",Json::object()).value("state","")=="complete")},
    {"revision",data_.value("revision","")},{"session",data_.value("session","")},
    {"can_start",page_=="preview"&&reason.empty()},
    {"reason",reason},{"notice",notice},{"operation",operation_},{"material_review",!material_review_.is_null()},{"material_warning",material_warning()}};
@@ -318,105 +392,24 @@ public:
  void loading_preview(const std::string&path){material_review_=Json();file_=path;selection_=Json::object();navigate("preview-loading");}
  std::string unavailable(const std::string& action) const {
   if(!data_.value("fresh",false))return "Printer status is unavailable: fresh=false. Refresh before making changes.";
-  if(data_.value("owner","unknown")=="unknown")return "Printer control owner is unknown.";
-  if (busy() && action!="stop" && action!="reconcile" && action!="cancel_print") return "Another operation is unresolved: action="+rejection_value(operation_.value("action",""))+", state="+rejection_value(operation_.value("state",""))+", control.state="+rejection_value(operation_.value("control_request",Json::object()).value("state",""))+", cancel.state="+rejection_value(operation_.value("cancel_request",Json::object()).value("state",""))+".";
-  if(action=="cancel_print"&&unresolved(operation_)&&operation_.value("action","")=="cancel_print")return "Cancellation is already pending; wait for its result.";
-  if(action=="cancel_print"&&operation_.contains("cancel_request")&&unresolved(operation_["cancel_request"]))return "Cancellation is already pending; wait for its result.";
-  if((action=="stop"||action=="reconcile")&&operation_.contains("control_request")&&unresolved(operation_["control_request"]))return "A control request is already unresolved.";
-  if(action=="stop"||action=="reconcile") {
-   auto allowed=operation_.value("allowed_actions",Json::array());
-   if(operation_.empty()||std::find(allowed.begin(),allowed.end(),action)==allowed.end())return "Backend has not permitted this action for the operation.";
-  }
-  if(action=="prepare"||action=="prime"||action=="confirm-material"||action=="resume") {
-   auto allowed=data_.value("job",Json::object()).value("allowed_actions",Json::array());
-   if(std::find(allowed.begin(),allowed.end(),action)==allowed.end())return "Recovery phase has not permitted action="+rejection_value(action)+"; job.state="+rejection_value(data_.value("job",Json::object()).value("state",""))+".";
-  }
+  if(mode_of(data_).unknown())return "Printer control owner is unknown.";
+  if (busy()) return "Another operation is unresolved: action="+rejection_value(operation_.value("action",""))+", state="+rejection_value(operation_.value("state",""))+", control.state="+rejection_value(operation_.value("control_request",Json::object()).value("state",""))+", cancel.state="+rejection_value(operation_.value("cancel_request",Json::object()).value("state",""))+".";
   const auto job=data_.value("job",Json::object()).value("state","unknown");
-  if(action=="cancel_print"&&job!="paused"&&job!="printing")return "No active print to cancel.";
   if(action=="start_print"&&job!="idle"&&job!="complete")return "Another print is active.";
-  bool cosmetic=false,recipe_write=false;
-  if(action=="save_identity"&&data_.value("owner","")=="standalone"&&draft_.is_object()){
-   const auto source=find("sources",draft_.value("id",""));
-   recipe_write=filament_recipe_write_allowed(data_,draft_.value("head",""));
-   cosmetic=source&&source->value("kind","")=="external"&&source->value("head","")==draft_.value("head","")&&filament_cosmetic_edit(source->value("identity",Json()),draft_.value("identity",Json()));
-   const auto identification=data_.value("identification",Json::object()).value("state","");
-   if(identification=="pending"||identification=="running")return "Wait for head identification to finish before saving filament settings: identification.state="+rejection_value(identification)+".";
-   if(!cosmetic&&(job=="idle"||job=="complete")){const auto why=filament_recipe_service_reason(data_,draft_.value("head",""));if(!why.empty())return why;}
-  }
-  if (job=="unknown"&&!cosmetic) return "Print state is unknown.";
-  if ((action=="remove_unit" || action=="save_unit" || action=="adopt" || (action=="save_identity"&&!cosmetic&&!recipe_write) || action=="import_profiles") && job!="idle" && job!="complete") return "Action="+rejection_value(action)+" requires idle or complete job; current="+rejection_value(job)+".";
-  if (!data_.value("capabilities",Json::object()).value(action,false)) return "Backend capability is unavailable: "+rejection_value(action)+"=false.";
+  if (job=="unknown") return "Print state is unknown.";
+  if (!data_.value("capabilities",Json::object()).value(action,false)) return "This action is not available on this printer.";
   return backend_.unavailable(action);
  }
- // UI events carry stable IDs, never raw G-code. Renderer only dispatches IDs
- // present in the current layout. Tests/adapters may call this method directly.
- void event(const std::string& id, const std::string& value="") {
+ // UI events carry stable IDs, never raw G-code.
+ void event(const std::string& id) {
   notice_.clear();
-  if (id=="stay") {pending_page_.clear();modal_.clear();return;}
-  if (id=="discard") {draft_=Json();modal_.clear();page_=pending_page_;pending_page_.clear();return;}
   if(id=="source-picker-back"){if(modal_=="routes"){modal_="sources";source_.clear();}return;}
-  if (id=="close") {if(modal_=="unavailable"){modal_=explanation_return_;explanation_return_.clear();return;}modal_.clear();pending_page_.clear();return;}
-  if(id.compare(0,8,"explain:")==0){auto view=render();for(const auto&w:view["widgets"])if(w["id"]==id.substr(8)&&w["kind"]=="button"&&w["enabled"]==false){explanation_=w.value("reason","");if(explanation_.empty())explanation_="This control is unavailable in the current state.";explanation_return_=modal_;modal_="unavailable";return;}return;}
-  if (id=="nav:home" || id=="nav:files" || id=="nav:filaments" || id=="nav:tools" || id=="nav:job" || id=="nav:import") {navigate(id.substr(4));return;}
-  if (id.compare(0,9,"settings:")==0) {settings_=id.substr(9);navigate(settings_=="Filament"?"filaments":"retained");return;}
-  if (id.compare(0,10,"home-head:")==0) {if(find("heads",id.substr(10))){head_=id.substr(10);navigate("tools");}return;}
-  if (id=="back") {navigate(origin_);return;}
-  if (id.compare(0,5,"head:")==0) {if(find("heads",id.substr(5)))head_=id.substr(5);return;}
-  if (id.compare(0,5,"step:")==0) {const auto s=id.substr(5);if(s=="1"||s=="5"||s=="10"||s=="25"||s=="50")step_=std::stoi(s);return;}
-  if (id=="temperature") {key_target_="temperature";key_text_=std::to_string(temperature_);modal_="keypad";return;}
-  if (id=="unit-name" && !draft_.is_null()) {key_target_="name";key_text_=draft_.value("name","");modal_="keyboard";return;}
-  if (id.compare(0,4,"key:")==0) {auto k=id.substr(4);if(k=="backspace"){if(!key_text_.empty()){auto end=key_text_.size()-1;while(end>0&&(static_cast<unsigned char>(key_text_[end])&0xc0)==0x80)--end;key_text_.erase(end);}}else if(k=="space")key_text_+=" ";else if(key_text_.size()<48)key_text_+=k;return;}
-  if (id=="key-save") {if(key_target_=="temperature") {
-    try {std::size_t used=0;auto n=std::stoi(key_text_,&used);if(used!=key_text_.size()||n<0||n>350)throw std::runtime_error("range");temperature_=n;}catch(...){notice_="Enter a temperature from 0 to 350 C. The backend also checks this head's limits.";return;}
-   }else if(!draft_.is_null())draft_["name"]=key_text_;modal_.clear();return;}
-  if (id.compare(0,5,"unit:")==0) {if(dirty()){notice_="Save or discard the current draft first.";return;}auto p=find("units",id.substr(5));if(!p)return;origin_=page_;draft_=*p;baseline_=data_.value("revision","");draft_kind_="unit";modal_.clear();page_="unit";return;}
-  if (id.compare(0,7,"assign:")==0 && draft_kind_=="unit" && !draft_.is_null()) {slot_=id.substr(7);modal_="assign";return;}
-  if (id.compare(0,11,"assignment:")==0 && draft_kind_=="unit" && !draft_.is_null()) {
-   auto h=id.substr(11);if(h!=""&&!find("heads",h))return;draft_["assignments"][slot_]=h;modal_.clear();return;}
-  if (id=="quick-all" && draft_kind_=="unit" && !draft_.is_null()) {for(auto&s:data_["sources"])if(s.value("unit","")==draft_.value("id",""))draft_["assignments"][s["id"].get<std::string>()]=head_;return;}
-  if (id=="quick-distribute" && draft_kind_=="unit" && !draft_.is_null()) {std::size_t i=0;for(auto&s:data_["sources"])if(s.value("unit","")==draft_.value("id","")&&!data_["heads"].empty())draft_["assignments"][s["id"].get<std::string>()]=data_["heads"][i++%data_["heads"].size()]["id"];return;}
-  if (id.compare(0,5,"edit:")==0) {if(dirty()){notice_="Save or discard the current draft first.";return;}auto p=find("sources",id.substr(5));if(!p)return;origin_=page_;draft_=*p;baseline_=data_.value("revision","");draft_kind_="identity";modal_.clear();page_="identity";return;}
-  if (id=="edit-loaded"&&data_.value("owner","")=="standalone") {auto source=external(head_);if(!source.empty())event("edit:"+source);return;}
-  if (id=="edit-loaded") {auto h=find("heads",head_);if(!h)return;auto source=h->value("loaded",Json::object()).value("source","");if(source.empty()&&h->value("loaded",Json::object()).value("state","")=="empty"&&!ace_sources(head_))source=external(head_);if(source.empty()&&h->value("loaded",Json::object()).value("state","")=="empty"){modal_="edit-source";return;}if(source.empty()){notice_="Loaded source is unknown. Resolve its identity before editing.";return;}event("edit:"+source);return;}
-  if (id.compare(0,9,"material:")==0 && draft_kind_=="identity" && !draft_.is_null()) {draft_["identity"]["material"]=id.substr(9);if(modal_=="materials")modal_.clear();return;}
-  if(id=="brands"||id=="materials"){modal_offset_=0;modal_=id;return;}
-  if (id.compare(0,6,"brand:")==0 && draft_kind_=="identity" && !draft_.is_null()) {draft_["identity"]["brand"]=id.substr(6);modal_.clear();return;}
-  if (id.compare(0,6,"color:")==0 && draft_kind_=="identity" && !draft_.is_null()) {draft_["identity"]["color"]=id.substr(6);return;}
-  if (id=="save") {if(draft_.is_null())return;if(baseline_!=data_.value("revision","")){notice_="Configuration changed. Keep this draft for review; reopen the editor to refresh.";return;}
-   if(!assignment_problem().empty()){notice_=assignment_problem();return;}
-   submit(draft_kind_=="unit"?"save_unit":"save_identity",{{"draft",draft_}},origin_);return;}
-  if (id=="remove") {modal_="remove";return;}
-  if (id=="remove-confirm" && !draft_.is_null()) {submit("remove_unit",{{"unit",draft_["id"]}},"filaments");return;}
-  if (id=="nav:adopt") {navigate("adopt");return;}
-  if (id.compare(0,6,"adopt:")==0) {candidate_=id.substr(6);modal_="adopt";return;}
-  if (id=="adopt-confirm") {auto c=find("candidates",candidate_);if(c)submit("adopt",*c,"filaments");else notice_="This discovery is no longer available. Refresh the device list.";return;}
-  if (id=="load") {procedure_revision_=data_.value("revision","");intent_="load";operation_origin_="tools";modal_offset_=0;modal_="load-source";return;}
-  if (id=="unload") {procedure_revision_=data_.value("revision","");auto h=find("heads",head_);if(!h)return;auto loaded=h->value("loaded",Json::object());
-   if(loaded.value("state","")!="loaded"){notice_="No confirmed loaded material.";return;}source_=loaded.value("source","");intent_="unload";operation_origin_="tools";review_procedure();return;}
-  if (id.compare(0,12,"load-source:")==0) {auto s=find("sources",id.substr(12));if(!s||s->value("head","")!=head_||!s->value("available",false))return;source_=id.substr(12);review_procedure();return;}
-  if (id=="begin") {
-   if(modal_!="procedure")return;
-   if(procedure().is_null()){notice_="Procedure changed or unavailable. Close and review again.";return;}
-   auto bound_head=operation_origin_=="recovery"?recovery_context_.value("head",""):head_;
-   if(!find("heads",bound_head)){notice_="Required head is unavailable.";return;}
-   submit(intent_,{{"head",bound_head},{"source",source_},{"procedure_token",procedure().at("token")},{"job",operation_origin_=="recovery"?recovery_context_:data_.value("job",Json::object())}},operation_origin_);return;}
-
-  if (id=="extrude" || id=="retract") {submit("step",{{"head",head_},{"mm",id=="retract"?-step_:step_}},"tools",false);return;}
-  if (id=="heat" || id=="off") {submit("temperature",{{"head",head_},{"target",id=="off"?0:temperature_}},"tools",false);return;}
-  if (id=="take" || id=="dock") {procedure_revision_=data_.value("revision","");intent_=id;source_.clear();operation_origin_="tools";review_procedure();return;}
-  if (id=="operation") {navigate("operation");return;}
-  if (id=="operation-back") {
-   if(!draft_.is_null()){page_=draft_kind_=="unit"?"unit":"identity";return;}
-   navigate(operation_.value("origin","tools"));return;
-  }
-  if (id=="reconcile") {submit("reconcile",{{"operation",operation_}},operation_.value("origin","tools"));return;}
-  if (id=="stop") {submit("stop",{{"operation",operation_}},operation_.value("origin","tools"));return;}
-  if (id.compare(0,5,"file:")==0) {file_=id.substr(5);selection_=Json::object();preview_revision_=data_.value("revision","");navigate("preview");return;}
-  if (id=="thumbnail") {modal_="thumbnail";return;}
+  if (id=="close") {modal_.clear();return;}
+  if (id.compare(0,5,"file:")==0) {file_=id.substr(5);selection_=Json::object();preview_revision_=data_.value("revision","");navigate("preview");if(page_=="preview")suggest_mapping();return;}
   if (id.compare(0,4,"map:")==0) {
    auto file=find("files",file_);bool found=false;if(file)for(const auto&row:file->value("sliced",Json::array()))if(row.value("id","")==id.substr(4))found=true;
    if(page_!="preview"||!found||!preview_state().value("editable",false))return;
-   row_=id.substr(4);picker_revision_=data_.value("revision","");modal_offset_=0;modal_="sources";return;
+   row_=id.substr(4);picker_revision_=data_.value("revision","");modal_="sources";return;
   }
   if (id.compare(0,13,"route-source:")==0) {if(modal_!="sources"||picker_revision_!=data_.value("revision",""))return;source_=id.substr(13);modal_="routes";return;}
   if (id.compare(0,7,"choose:")==0) {if((modal_!="sources"&&modal_!="routes")||picker_revision_!=data_.value("revision","")||!preview_state().value("editable",false))return;auto r=find("routes",id.substr(7));if(!r||!eligible(*r,row_))return;selection_[row_]=r->at("id");preview_revision_=data_.value("revision","");modal_.clear();return;}
@@ -427,53 +420,21 @@ public:
    if(!reason.empty()){material_review_=Json();notice_=reason;return;}
    const bool confirm=id=="material-review-confirm";
    if(confirm&&(material_review_.is_null()||material_review_!=material_binding())){material_review_=Json();notice_="Print context changed. Review the filament selection again.";return;}
-   if(!confirm&&(data_.value("owner","")=="standalone"||!material_warning().empty())){material_review_=material_binding();return;}
+   if(!confirm&&(mode_of(data_).standalone()||!material_warning().empty())){material_review_=material_binding();return;}
    Json args={{"file",file_},{"routes",selection_},{"options",options_}};
-   if(data_.value("owner","")=="standalone"&&data_.value("print_material_confirmation_protocol",0)==1)args["material_confirmation"]=confirm;
+   if(mode_of(data_).standalone()&&data_.value("print_material_confirmation_protocol",0)==1)args["material_confirmation"]=confirm;
    material_review_=Json();submit("start_print",args,"job");return;
   }
-  if (id=="recovery") {navigate("recovery");return;}
-  if (id=="resume" || id=="confirm-material" || id=="prepare" || id=="prime") {
-   if(id=="prepare"||id=="prime") {procedure_revision_=data_.value("revision","");recovery_context_=data_.value("job",Json::object());intent_=id;operation_origin_="recovery";source_=data_.value("job",Json::object()).value("source","");review_procedure();return;}
-   submit(id,{{"job",data_.value("job",Json::object())}},"recovery");return;}
-  if (id=="cancel-print") {cancel_context_={{"job",data_.value("job",Json::object())},{"session",data_.value("session","")},{"owner",data_.value("owner","")}};modal_="cancel";return;}
-  if (id=="cancel-confirm") {if(cancel_context_!=Json{{"job",data_.value("job",Json::object())},{"session",data_.value("session","")},{"owner",data_.value("owner","")}}){notice_="Print context changed. Review cancellation again.";return;}submit("cancel_print",{{"job",data_.value("job",Json::object())}},"job");return;}
-  if (id=="import-usb") {modal_offset_=0;modal_="import-file";return;}
-  if (id.compare(0,12,"import-file:")==0) {import_file_=id.substr(12);modal_="import-review";return;}
-  if (id=="import-confirm") {if(!data_.value("validated_imports",Json::object()).contains(import_file_)){notice_="Import must be validated by the backend first.";return;}submit("import_profiles",{{"file",import_file_}},"filaments");return;}
-  if (id=="scroll-next") {if(modal_.empty())++offset_;else ++modal_offset_;return;}
-  if(id=="scroll-prev") {auto&offset=modal_.empty()?offset_:modal_offset_;if(offset)--offset;return;}
-  (void)value;
  }
- Json render();
 private:
  Backend& backend_;
  Json material_review_;
- Json data_={{"revision",""},{"owner","unknown"},{"fresh",false},{"heads",Json::array()},{"sources",Json::array()},{"units",Json::array()}},draft_,operation_=Json::object(),selection_=Json::object(),options_=Json::object();
+ Json data_={{"revision",""},{"owner","unknown"},{"fresh",false},{"heads",Json::array()},{"sources",Json::array()},{"units",Json::array()}},operation_=Json::object(),selection_=Json::object(),options_=Json::object();
  bool timelapse_available_=true;
- std::string page_="home",origin_="filaments",head_,settings_="Filament",modal_,pending_page_,notice_,draft_kind_,baseline_,slot_,key_target_,key_text_,candidate_,source_,intent_,operation_origin_,file_,row_,preview_revision_,import_file_;
- int step_=10,temperature_=220;std::size_t offset_=0,modal_offset_=0;
- std::string explanation_,explanation_return_;
- Json recovery_context_=Json::object(),cancel_context_=Json::object(),reviewed_procedure_;std::string procedure_revision_;std::string picker_revision_;
- std::vector<Widget> widgets_;
- void review_procedure(){reviewed_procedure_=current_procedure();modal_="procedure";
-  auto source=find("sources",source_);
-  auto job=data_.value("job",Json::object()).value("state","");
-  if((job=="idle"||job=="complete")&&reviewed_procedure_.is_null()&&intent_=="load"&&operation_origin_=="tools"&&data_.value("owner","")=="openace"&&source&&source->value("kind","")=="external")modal_="external-load";
- }
- Json procedure()const {
-  auto plan=current_procedure();
-  return !plan.is_null()&&plan==reviewed_procedure_?plan:Json();
- }
- Json current_procedure()const {
-  if(procedure_revision_!=data_.value("revision","")||(operation_origin_=="recovery"&&recovery_context_!=data_.value("job",Json::object())))return Json();
-  auto head=operation_origin_=="recovery"?recovery_context_.value("head",""):head_;
-  for(const auto&p:data_.value("procedures",Json::array()))if(p.value("action","")==intent_&&p.value("head","")==head&&p.value("source","")==source_&&p.value("revision","")==procedure_revision_&&!p.value("token","").empty())return p;
-  return Json();
- }
+ std::string page_="home",modal_,notice_,source_,file_,row_,preview_revision_,picker_revision_;
  static bool valid(const Json&s) {
   try {
-   if(s.value("owner","")!="unknown"&&s.value("owner","")!="standalone"&&s.value("owner","")!="openace")return false;
+   if(s.value("owner","")!="unknown"&&!mode_of(s).controlled())return false;
    if(!s.contains("session")||!s["session"].is_string()||!s.at("fresh").is_boolean()||!s.at("owner").is_string()||!s.at("job").is_object()||!s.at("job").at("state").is_string()||!s.at("capabilities").is_object())return false;
    for(const auto&v:s["capabilities"])if(!v.is_boolean())return false;
    for(const auto&key:{"heads","sources","units","routes","files","candidates"}) {
@@ -484,11 +445,11 @@ private:
      for(const auto&field:{"name","head","source","unit","kind","label","context","logical_name","device_label","mounting"})if(row.contains(field)&&!row[field].is_string())return false;
      for(const auto&field:{"actual","target"})if(row.contains(field)&&!row[field].is_number_integer())return false;
      for(const auto&field:{"available","connected","eligible"})if(row.contains(field)&&!row[field].is_boolean())return false;
-     if(row.value("kind","")=="ace"&&(!row.contains("slot")||!row["slot"].is_number_integer()||row["slot"].get<int>()<0||row["slot"].get<int>()>255))return false;
-     if(row.contains("identity")){if(!row["identity"].is_object())return false;for(auto it=row["identity"].begin();it!=row["identity"].end();++it)if(!(s["owner"]=="standalone"&&(it.key()=="brand"||it.key()=="color"))&&!it.value().is_string()&&!((it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp")&&it.value().is_number()))return false;}
-     if(row.contains("loaded")){const auto&l=row["loaded"];if(!l.is_object()||!l.at("state").is_string())return false;if(l.contains("source")&&!l["source"].is_string())return false;if(l.contains("identity")){if(!l["identity"].is_object())return false;for(auto it=l["identity"].begin();it!=l["identity"].end();++it)if(!(s["owner"]=="standalone"&&(it.key()=="brand"||it.key()=="color"))&&!it.value().is_string()&&!((it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp")&&it.value().is_number()))return false;}}
+     if(ace_source(row)&&(!row.contains("slot")||!row["slot"].is_number_integer()||row["slot"].get<int>()<0||row["slot"].get<int>()>255))return false;
+     if(row.contains("identity")){if(!row["identity"].is_object())return false;for(auto it=row["identity"].begin();it!=row["identity"].end();++it)if(!(s["owner"]=="standalone"&&(it.key()=="brand"||it.key()=="color"))&&!(it.key()=="additional_colors"&&filament_colour_list(it.value()))&&!it.value().is_string()&&!((it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp")&&it.value().is_number()))return false;}
+     if(row.contains("loaded")){const auto&l=row["loaded"];if(!l.is_object()||!l.at("state").is_string())return false;if(l.contains("source")&&!l["source"].is_string())return false;if(l.contains("identity")){if(!l["identity"].is_object())return false;for(auto it=l["identity"].begin();it!=l["identity"].end();++it)if(!(s["owner"]=="standalone"&&(it.key()=="brand"||it.key()=="color"))&&!(it.key()=="additional_colors"&&filament_colour_list(it.value()))&&!it.value().is_string()&&!((it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp")&&it.value().is_number()))return false;}}
      if(row.contains("assignments")){if(!row["assignments"].is_object())return false;for(const auto&v:row["assignments"])if(!v.is_string())return false;}
-     if(row.contains("sliced")){if(!row["sliced"].is_array())return false;for(const auto&v:row["sliced"]){if(!v.is_object())return false;for(auto it=v.begin();it!=v.end();++it){if(it.key()=="filament_used_g"||it.key()=="filament_used_mm"){if(!it.value().is_number()||!std::isfinite(it.value().get<double>())||it.value().get<double>()<0)return false;}else if(!it.value().is_string())return false;}}}
+     if(row.contains("sliced")){if(!row["sliced"].is_array())return false;for(const auto&v:row["sliced"]){if(!v.is_object())return false;for(auto it=v.begin();it!=v.end();++it){if(it.key()=="filament_used_g"||it.key()=="filament_used_mm"){if(!it.value().is_number()||!std::isfinite(it.value().get<double>())||it.value().get<double>()<0)return false;}else if(it.key()=="color_known"){if(!it.value().is_boolean())return false;}else if(!it.value().is_string())return false;}}}
      if(row.contains("sliced_rows")){if(!row["sliced_rows"].is_array())return false;for(const auto&v:row["sliced_rows"])if(!v.is_string())return false;}
     }
    }
@@ -509,28 +470,17 @@ private:
   return nullptr;
  }
  static bool unresolved(const Json&item) {const auto s=item.value("state","");return s!=""&&s!="complete"&&s!="refused"&&s!="failed";}
- bool busy()const {
-  auto active=[&](const Json&r){return unresolved(r)&&!(data_.value("owner","")=="standalone"&&r.value("state","")=="unknown"&&!r.value("delivery_pending",false));};
-  return active(operation_)||(operation_.contains("control_request")&&active(operation_["control_request"]))||(operation_.contains("cancel_request")&&active(operation_["cancel_request"]));
- }
- bool ace_sources(const std::string&head)const {if(data_.value("owner","")!="openace")return false;for(const auto&s:data_["sources"])if(s.value("kind","")=="ace"&&s.value("head","")==head)return true;return false;}
- std::string assignment_problem()const {if(draft_kind_!="unit"||draft_.is_null()||data_.value("capabilities",Json::object()).value("save_assignments",false))return "";auto current=find("units",draft_.value("id",""));if(current&&current->value("assignments",Json::object())!=draft_.value("assignments",Json::object()))return "Slot assignment changes are preview only; restore the original assignments to save a name.";return "";}
- std::string external(const std::string& head)const {for(const auto&s:data_["sources"])if(s.value("kind","")=="external"&&s.value("head","")==head)return s.value("id","");return "";}
- bool dirty()const {if(draft_.is_null())return false;auto p=find(draft_kind_=="unit"?"units":"sources",draft_.value("id",""));return !p||*p!=draft_;}
- void navigate(const std::string& target) {material_review_=Json();if(dirty()){pending_page_=target;modal_="discard";return;}draft_=Json();page_=target;modal_.clear();offset_=0;}
- void submit(const std::string& action,Json args,const std::string& origin,bool progress=true) {
+ bool busy()const {return unresolved(operation_)&&(operation_.value("state","")!="unknown"||operation_.value("delivery_pending",false));}
+ void navigate(const std::string& target) {material_review_=Json();page_=target;modal_.clear();}
+ void submit(const std::string& action,Json args,const std::string& origin) {
   auto why=unavailable(action);
   if(!why.empty()){notice_=why;return;}
   auto receipt=backend_.submit({action,data_.value("revision",""),data_.value("owner","unknown"),args});
   notice_=receipt.message;
   if(receipt.state=="refused"||receipt.id.empty())return;
   if(receipt.state!="pending"&&receipt.state!="unknown")receipt.state="unknown";
-  if(action=="stop"||action=="reconcile"||(action=="cancel_print"&&busy())) {
-   operation_[action=="cancel_print"?"cancel_request":"control_request"]={{"id",receipt.id},{"owner",data_.value("owner","")},{"session",data_.value("session","")},{"action",action},{"state",receipt.state}};
-   notice_="Request sent; waiting for the original operation's reconciled result.";modal_.clear();page_="operation";return;
-  }
   operation_={{"id",receipt.id},{"owner",data_.value("owner","")},{"session",data_.value("session","")},{"action",action},{"arguments",args},{"origin",origin},{"state",receipt.state},{"message",receipt.message}};
-  modal_.clear();if(progress)page_="operation";
+  modal_.clear();page_="operation";
  }
  // A metadata revision does not invalidate unrelated selected print rows.
  // Compare the selected row's binding, not live temperature or other heads.
@@ -559,13 +509,13 @@ private:
    const auto head=route->value("head","");
    if(head.size()!=2||head[0]!='h'||head[1]<'0'||head[1]>'3')continue;
    if(!text.empty())text+='\n';
-   text+="T"+id+": Head "+std::to_string(head[1]-'0'+1);
+   text+="T"+id+": "+head_label(head);
   }
   return text;
  }
  Json material_binding()const {auto f=find("files",file_);return {{"file",file_},{"file_identity",f?f->value("file_identity",Json()):Json()},{"routes",selection_},{"options",options_},{"revision",data_.value("revision","")},{"session",data_.value("session","")}};}
  std::string material_warning()const {
-  if(data_.value("owner","")!="standalone"||data_.value("print_material_confirmation_protocol",0)!=1)return "";
+  if(!mode_of(data_).standalone()||data_.value("print_material_confirmation_protocol",0)!=1)return "";
   std::string text;for(auto it=selection_.begin();it!=selection_.end();++it){auto r=find("routes",it.value());if(!r)continue;auto warnings=r->value("material_warnings",Json::object());if(warnings.contains(it.key())){if(!text.empty())text+="\n";text+=warnings[it.key()].get<std::string>();}}
   return text;
  }
@@ -574,28 +524,115 @@ private:
   if(!s||!s->value("available",false)||s->value("head","").empty()||!route.value("eligible",false))return false;
   auto allowed=route.value("sliced_rows",Json::array());return std::find(allowed.begin(),allowed.end(),row)!=allowed.end();
  }
+ // Fill the draft once. Live refreshes may invalidate a choice, but never
+ // silently replace a suggestion or an operator edit.
+ void suggest_mapping(){
+  const auto file=find("files",file_);
+  if(!file||!file->value("metadata_error","").empty()||!preview_state().value("editable",false))return;
+  struct Match {std::string row,source,route;int distance;};
+  std::vector<Match> matches;
+  for(const auto&slice:file->value("sliced",Json::array())){
+   const auto row=slice.value("id","");
+   const auto family=mapping_family(slice.value("material",""));
+   const int colour=mapping_rgb(slice);
+   if(family.empty()||colour<0)continue;
+   for(const auto&route:data_.value("routes",Json::array())){
+    if(!eligible(route,row))continue;
+    const auto source=find("sources",route.value("source",""));
+    const auto source_id=source->value("id","");
+    auto identity=source->value("identity",Json::object());
+    if(ace_source(*source)){
+     if(source->value("present",Json())!=true||source->value("color_known",Json(true))!=true)continue;
+    }else{
+     const auto head=find("heads",source->value("head",""));
+     const auto loaded=head?head->value("loaded",Json::object()):Json::object();
+     if(loaded.value("state","")!="loaded"||loaded.value("source","")!=source_id||loaded.value("color_known",Json(true))!=true)continue;
+     identity=loaded.value("identity",Json::object());
+    }
+    if(mapping_family(identity.value("material",""))!=family)continue;
+    const auto appearance=identity_display_text(identity,"appearance","standard");
+    if(appearance!="standard"&&appearance!="translucent")continue;
+    const int actual=mapping_rgb(identity);
+    if(actual<0)continue;
+    matches.push_back({row,source_id,route.value("id",""),mapping_distance(colour,actual)});
+   }
+  }
+  std::map<std::string,std::size_t> rows,sources;
+  for(const auto&match:matches){
+   if(!rows.count(match.row))rows.emplace(match.row,rows.size());
+   if(!sources.count(match.source))sources.emplace(match.source,sources.size());
+  }
+  if(rows.empty())return;
+
+  // Fill as many rows as possible, then maximize exact matches, then
+  // minimize total colour distance. Dummy columns allow unassigned rows.
+  const long long approximate=(1LL<<28)*rows.size();
+  const long long missing=approximate*(rows.size()+1), ineligible=2*missing;
+  const auto source_count=sources.size();
+  std::vector<std::vector<long long>> costs(rows.size(),
+    std::vector<long long>(source_count+rows.size(),missing));
+  std::vector<std::vector<const std::string*>> routes(rows.size(),
+    std::vector<const std::string*>(source_count,nullptr));
+  for(auto&row:costs)std::fill_n(row.begin(),source_count,ineligible);
+  for(const auto&match:matches){
+   const auto row=rows.find(match.row),source=sources.find(match.source);
+   if(row==rows.end()||source==sources.end())continue;
+   auto&cost=costs[row->second][source->second];
+   auto&route=routes[row->second][source->second];
+   const auto score=match.distance==0?0:approximate+match.distance;
+   if(score<cost){cost=score;route=&match.route;}
+   else if(score==cost)route=nullptr; // Equivalent route aliases.
+  }
+  const auto best=minimum_colour_assignment(costs);
+  for(const auto&row:rows){
+   const auto column=best.columns[row.second];
+   if(column>=source_count||!routes[row.second][column])continue;
+   auto&cost=costs[row.second][column];
+   const auto original=cost;
+   cost=ineligible;
+   const bool unique=minimum_colour_assignment(costs).cost>best.cost;
+   cost=original;
+   if(unique)selection_[row.first]=*routes[row.second][column];
+  }
+ }
+ static std::string mapping_family(std::string material){
+  const auto first=material.find_first_not_of(" \t");
+  if(first==std::string::npos)return "";
+  material=material.substr(first,material.find_last_not_of(" \t")-first+1);
+  for(char&c:material)if(c>='a'&&c<='z')c=char(c-'a'+'A');
+  if(material=="UNKNOWN")return "";
+  if(material=="PLA+"||material=="PLA PLUS"||material=="PLA MATTE"||material=="MATTE PLA"||
+     material=="PLA TRANSLUCENT"||material=="TRANSLUCENT PLA")return "PLA";
+  if(material=="PLA SILK")return "SILK PLA";
+  return material;
+ }
+ static int mapping_rgb(const Json&identity){
+  if(identity.value("color_known",Json(true))!=true)return -1;
+  const auto value=identity.value("color",Json());
+  if(!value.is_string())return -1;
+  const auto colour=value.get<std::string>();
+  if(colour.size()!=7||colour[0]!='#'||colour.find_first_not_of("0123456789abcdefABCDEF",1)!=std::string::npos)return -1;
+  return std::stoi(colour.substr(1),nullptr,16);
+ }
+ static int mapping_distance(int first,int second){
+  const int red=(first>>16)-(second>>16);
+  const int green=((first>>8)&255)-((second>>8)&255);
+  const int blue=(first&255)-(second&255);
+  const int mean_red=((first>>16)+(second>>16))/2;
+  return (512+mean_red)*red*red+1024*green*green+(767-mean_red)*blue*blue;
+ }
  std::string preview_problem()const {
   if(preview_revision_!=data_.value("revision",""))return "Configuration changed. Review the filament mapping again.";
   auto f=find("files",file_);if(!f)return "File is unavailable.";
-  if(!f->value("metadata_error","").empty())return data_.value("owner","")=="standalone"?f->value("metadata_error",""):"File metadata is unavailable. Refresh the preview before starting.";
+  if(!f->value("metadata_error","").empty())return mode_of(data_).standalone()?f->value("metadata_error",""):"File metadata is unavailable. Refresh the preview before starting.";
   if(f->value("sliced",Json::array()).empty())return "No sliced filament metadata available.";
-  if(data_.value("owner","")=="standalone")for(const auto&s:f->value("sliced",Json::array())){
+  if(mode_of(data_).standalone())for(const auto&s:f->value("sliced",Json::array())){
    const auto id=s.value("id","");
    if(id.size()!=1||id[0]<'0'||id[0]>'3')return "Standalone: reslice using tools T0–T3.";
   }
   for(const auto&s:f->value("sliced",Json::array())) {auto id=s.value("id","");if(!selection_.contains(id))return f->value("usage_known",true)?"Choose a source for every sliced filament.":"Usage unavailable. Choose a source for every preset.";auto r=find("routes",selection_[id]);if(!r||!eligible(*r,id))return "A selected source is no longer eligible.";}
   return "";
  }
- Widget& add(std::string id,std::string text,int x,int y,int w,int h,std::string kind="label") {
-  Widget item;item.id=std::move(id);item.text=std::move(text);item.x=x;item.y=y;item.w=w;item.h=h;item.kind=kind;widgets_.push_back(item);return widgets_.back();
- }
- void button(std::string id,std::string text,int x,int y,int w,int h=40,std::string reason="") {auto&b=add(id,text,x,y,w,h,"button");b.enabled=reason.empty();b.reason=reason;}
- void action(std::string id,std::string text,std::string command,int x,int y,int w,int h=40) {button(id,text,x,y,w,h,unavailable(command));}
- std::string head_name(const std::string& id)const {auto h=find("heads",id);return h?h->value("name",id):"Unassigned";}
- static std::string identity_text(const Json& id) {return identity_display_text(id,"brand","Generic")+"\n"+id.value("material","Unknown");}
- void tabs(int y);
- void sources(int y,bool picker=false,bool loading=false,bool editing=false);
- void identity_card(const Json& s,int x,int y,int w,int h,const std::string& click,bool faded=false);
- void modal();
 };
 }
+#include "mode_policy_rules.hpp"

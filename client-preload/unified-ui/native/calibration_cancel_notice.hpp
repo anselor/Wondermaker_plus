@@ -6,19 +6,19 @@ namespace wmp_ui { namespace native {
 // stock warning when a fresh, matching receipt proves cleanup completed. Neither
 // Stop intent alone nor text resembling a cancellation is enough authority.
 inline bool confirmed_calibration_cancel_notice(const Json&data,
- const std::string&session,const std::string&request,const std::string&ticket,
+ const std::string&session,const std::string&request,
  const std::string&text)noexcept {
  try {
-  if(session.size()!=32||request.size()!=32||ticket.empty()||text.empty()
+  if(session.size()!=32||request.size()!=32||text.empty()
      ||!data.value("fresh",false)||data.value("printer_state","")!="ready"
-     ||data.value("owner","")!="standalone"||data.value("calibration_active",true)
+     ||!mode_of(data).standalone()||data.value("calibration_active",true)
      ||data.value("calibration_session","")!=session
      ||!data.value("maintenance_cancel_requested",false)
      ||data.value("maintenance_cancel_session","")!=session
      ||data.value("maintenance_cancel_request","")!=request)return false;
   const auto attempt=data.value("calibration_attempt",Json::object());
   if(attempt.value("protocol",0)!=1||attempt.value("session","")!=session
-     ||attempt.value("request","")!=request||attempt.value("ticket","")!=ticket
+     ||attempt.value("request","")!=request
      ||attempt.value("state","")!="failed"||!attempt.value("cancel_requested",false)
      ||attempt.value("error","")!=text)return false;
   const auto phase=attempt.value("cancel_phase","");

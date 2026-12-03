@@ -60,7 +60,17 @@ def build(root, ref, vendor_factory=None):
                     sections.setdefault(section,{}).setdefault(key,set()).add(digest)
     factory=factory_options(root/'config/stock')
     existing=root/config_factory.CATALOG
-    prior=json.loads(existing.read_text(encoding='utf-8')).get('factory_sections',{}) if existing.exists() else {}
+    previous=json.loads(existing.read_text(encoding='utf-8')) if existing.exists() else {}
+    prior=previous.get('factory_sections',{})
+    # The catalog only grows: hashes recorded earlier (including ones taken
+    # before a contract-form change) stay recognisable.
+    for section,options in previous.get('sections',{}).items():
+        for key,hashes in options.items():
+            sections.setdefault(section,{}).setdefault(key,set()).update(hashes)
+    for name,hashes in previous.get('helpers',{}).items():
+        helpers.setdefault(name,set()).update(hashes)
+    for name,hashes in previous.get('files',{}).items():
+        files.setdefault(name,set()).update(hashes)
     sources=[prior]
     if vendor_factory:
         client=Path(vendor_factory).parent/'bin/client'

@@ -8,9 +8,9 @@ class StockIdentityEdit {
 public:
  bool begin(const Json&s,const std::string&head,const std::string&field) {
   cancel();if(!ready(s,field))return reject(ready_reason(s,field));
-  if(s.value("owner","")!="standalone")return reject("Physical filament editor requires standalone ownership; current="+rejection_value(s.value("owner",""))+".");
+  if(!mode_of(s).standalone())return reject("Physical filament editor requires standalone ownership; current="+rejection_value(s.value("owner",""))+".");
   for(const auto&source:s.value("sources",Json::array()))
-   if(source.value("kind","")=="external"&&source.value("head","")==head){
+   if(external_source(source)&&source.value("head","")==head){
     if(draft_.is_object()){cancel();return reject("Filament source selection is duplicated.");}
     draft_=source;
    }
@@ -20,7 +20,7 @@ public:
  // several slots may feed one head, and none may currently be loaded.
  bool begin_source(const Json&s,const std::string&id,const std::string&field){
   cancel();if(!ready(s,field))return reject(ready_reason(s,field));
-  if(s.value("owner","")!="openace"&&s.value("owner","")!="standalone")return reject("Filament editor requires standalone or openACE ownership; current="+rejection_value(s.value("owner",""))+".");
+  if(!mode_of(s).controlled())return reject("Filament editor requires standalone or openACE ownership; current="+rejection_value(s.value("owner",""))+".");
   if(id.empty())return reject("Filament source identifier is missing.");
   for(const auto&source:s.value("sources",Json::array()))if(source.value("id","")==id){
    if(draft_.is_object()){cancel();return reject("Filament source selection is duplicated.");}
@@ -55,17 +55,31 @@ public:
    found=true;
   }
   if(!found)return refused("Filament source is no longer available.");
-  if(!cosmetic&&!filament_identity_editable(s,draft_.value("head","")))return refused(filament_identity_reason(s,draft_.value("head","")));
+  if(!cosmetic){const auto edit=mode_of(s).filament_edit(draft_.value("head",""));if(!edit)return refused(edit.reason);}
   const auto why=backend.unavailable("save_identity");if(!why.empty())return refused(why);
-  if(!fields.is_object()||fields.empty()||fields.size()>(owner_=="standalone"?8u:3u))return refused("Invalid filament fields.");
+  if(!fields.is_object()||fields.empty()||fields.size()>(owner_=="standalone"?9u:4u))return refused("Invalid filament fields.");
   for(auto it=fields.begin();it!=fields.end();++it){
    const bool text=it.key()=="brand"||it.key()=="material"||it.key()=="color"||(owner_=="standalone"&&it.key()=="appearance");
-   const bool temperature=owner_=="standalone"&&(it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp");
-   if((text&&!it.value().is_string())||(temperature&&!it.value().is_number())||(!text&&!temperature))return refused("Invalid filament fields.");
+   const bool temperature=it.key()=="nozzle_temp"||(owner_=="standalone"&&(it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp"));
+   const bool palette=owner_=="standalone"&&it.key()=="additional_colors";
+   if((text&&!it.value().is_string())||(temperature&&!it.value().is_number())||
+      (palette&&!it.value().is_array())||(!text&&!temperature&&!palette))return refused("Invalid filament fields.");
   }
-  if(owner_=="standalone"&&fields.contains("material")&&fields["material"]!=draft_["identity"].value("material",""))
+  if(fields.contains("material")&&fields["material"]!=draft_["identity"].value("material",""))
    for(const auto*key:{"nozzle_temp","nozzle_temp_min","nozzle_temp_max","bed_temp"})draft_["identity"].erase(key);
   for(auto it=fields.begin();it!=fields.end();++it)draft_["identity"][it.key()]=it.value();
+  // openACE publishes RGB in uppercase. Keep the submitted draft comparable
+  // to the authoritative identity that confirms this save.
+  if(owner_=="openace"){
+   const auto uppercase=[](Json&value){
+    if(auto*colour=value.get_ptr<std::string*>())
+     for(char&digit:*colour)if(digit>='a'&&digit<='f')digit=char(digit-'a'+'A');
+   };
+   auto&identity=draft_["identity"];
+   if(identity.contains("color"))uppercase(identity["color"]);
+   if(identity.contains("additional_colors")&&identity["additional_colors"].is_array())
+    for(auto&colour:identity["additional_colors"])uppercase(colour);
+  }
   Json args={{"draft",draft_}};if(!cosmetic&&!recipe_write&&paused_filament_for(s,draft_.value("head","")))args["pause_origin"]=s["paused_filament"]["origin"];
   return backend.submit({"save_identity",revision_,owner_,args});
  }
@@ -86,14 +100,14 @@ private:
  }
  static bool ready(const Json&s,const std::string&field){
   if(!s.is_object()||!s.value("fresh",false)||(field!="color"&&field!="material"&&field!="brand")||s.value("session","").empty()||s.value("revision","").empty())return false;
-  const auto job=s.value("job",Json::object()).value("state","");return s.value("owner","")=="standalone"||job=="idle"||job=="complete"||paused_filament_for(s);
+  const auto job=s.value("job",Json::object()).value("state","");return mode_of(s).standalone()||job=="idle"||job=="complete"||(job=="paused"&&mode_of(s).openace());
  }
  bool capture(const Json&s,const std::string&field){
   if(!draft_.is_object()){cancel();return reject("Filament source is unavailable.");}
-  if(s.value("owner","")!="standalone"&&!filament_identity_editable(s,draft_.value("head",""))){const auto head=draft_.value("head","");cancel();return reject(filament_identity_reason(s,head));}
+  {const auto edit=mode_of(s).filament_edit(draft_.value("head",""));if(!mode_of(s).standalone()&&!edit){cancel();return reject(edit.reason);}}
   if(!draft_.contains("identity")||!draft_["identity"].is_object()){cancel();return reject("Filament source identity object is unavailable.");}
   job_=s.value("job",Json::object());pause_=s.value("paused_filament",Json::object());
-  original_=draft_;owner_=s.at("owner");session_=s.at("session");revision_=s.at("revision");
+  original_=draft_;draft_["identity"]=filament_edit_identity(original_);owner_=s.at("owner");session_=s.at("session");revision_=s.at("revision");
   identity_revision_=s.value("identity_revision","");field_=field;active_=true;return true;
  }
  static Receipt refused(const std::string&why){return {"","refused",why};}

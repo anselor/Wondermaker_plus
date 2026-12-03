@@ -22,14 +22,14 @@ touch target need not enlarge its visible bar or text.
 
 Regenerate `profile1113.hpp` and `profile1113.json` with `make_profile.py` against
 the exact supported vendor client. Add symbols to the generator; never patch
-only the generated header. Rebuild the native library once a coherent source
-batch is ready, then export a matching package. Development exports default to
-`packaging-control-only`; `--reviewed-release` is an explicit release decision,
-not a way to make an integrity test pass.
+only the generated header. Rebuild the native library with `build-arm.sh` and
+copy it into the package with `tools/package_screen.py` at a release point; see
+the [packaging guide](native-screen-packaging.md). The installer only warns when
+the committed screen.so is older than the UI sources.
 
 Run `python -m pytest` from a prepared test environment to collect `tests/` and
 `klipper_extras/`. The README gives the dependency command. ARM artifact tests
-use the worktree's sealed package, not a shared `analysis/` development build.
+use the worktree's committed package, not a shared `analysis/` development build.
 Host UI tests model interactions and widget lifetime; actual font layout and
 printer operation still require device verification.
 

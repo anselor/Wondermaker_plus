@@ -14,6 +14,9 @@ controls. Saved timelapse videos are under **Files → Video**.
 
 - Record each head's filament brand, material, colour and loaded state across
   restarts. Choose from ten colour families with six large shade buttons each.
+  Gradient filaments take up to 5 colours and Co-extrusion up to 3.
+- A head whose sensor sees filament while idle shows as loaded and offers
+  Unload, even when WM+ did not load it.
 - Load and unload filament with automatic head pickup, heating, feeding,
   tip shaping and wiping. Follow the current step or stop the procedure from
   the screen.
@@ -27,6 +30,9 @@ controls. Saved timelapse videos are under **Files → Video**.
 Load and Unload home X/Y when needed without homing Z. The same procedures are
 available from the console as `LOAD_FILAMENT HEAD=2` and
 `UNLOAD_FILAMENT HEAD=2`, where `HEAD` is the physical head counted from zero.
+The purge spot is `save_variables` `purge_position` (default `[-13.0, 80.0]`);
+a spot behind the dock lane is reached through `dock_lane_y` (default `260`).
+See the [configuration guide](config/README.md#purge-spot-and-dock-lane).
 
 ### Printing and reliability
 
@@ -51,6 +57,9 @@ available from the console as `LOAD_FILAMENT HEAD=2` and
   is resolved.
 - **Homing and calibration:** use the mounted head for full homing, add motion
   clearance, and stop failed screen calibration before saving results.
+  `WMP_DISCARD_BED_MESH` discards an unsaved bed mesh without a restart.
+- **Bed lowering faults:** after the bed fails to lower during Z homing, the XYZ
+  tab offers **Raise bed 25 mm**. Home Z then homes to the bottom only.
 - **Filament handling:** load on request instead of triggering a duplicate
   insertion-sensor purge; use material-specific unloading recipes and an
   adjustable wipe speed.
@@ -109,8 +118,11 @@ uv run --with paramiko --with jinja2 python tools/deploy.py install all
 uv run --with paramiko python tools/deploy.py status
 ```
 
-The R4 screen package is reviewed for normal installation on the supported
-factory 1.1.13 client; no development qualification flag is needed.
+A normal installation needs no flags. The screen package supports the factory
+1.1.13 touchscreen client; other clients are refused with that message.
+
+Updates are supported from R4 (`fw-1.1.13/r4`) or from a stock printer. If the
+printer has an earlier WM+ build, uninstall it with that build's checkout first.
 
 The installer checks all selected components before applying changes. It refuses
 installation during a running or paused print, or when printer state cannot be
@@ -120,10 +132,10 @@ Installation restarts the affected services, including the screen program and
 Klipper. `--no-restart` defers only the final configuration restart; component
 service restarts still occur.
 
-If installation fails, the tool attempts to restore changed components and
-reports anything it cannot confirm. Recovery journals are saved under
-`.wmp-install-journals/`. Follow the [recovery guide](docs/installation-recovery.md)
-if installation is interrupted or rollback is unconfirmed.
+If installation fails, the tool restores the components it changed and reports
+anything it cannot confirm. If an install or uninstall is interrupted, for
+example by a lost connection, run it again: it first finishes or undoes the
+interrupted operation. See the [recovery guide](docs/installation-recovery.md).
 
 ### Components
 
@@ -162,17 +174,18 @@ uv run --with paramiko python tools/deploy.py status
 ```
 
 Removal handles the screen before its backend dependencies and restarts affected
-services. If a component cannot be removed, it stops and retains later
-dependencies; resolve the reported error before continuing. Removing WM+ is not
-a factory reset. For an interrupted installation, use the printed installer
-journal and the [recovery guide](docs/installation-recovery.md) instead.
+services. Removing a component also removes what depends on it: `material`
+includes `config`, and `config` includes `preload`. If a component cannot be
+removed, it stops and retains later dependencies; resolve the reported error
+before continuing. Filament data stays for a later reinstall. A "Touchscreen"
+webcam defined in `moonraker.conf` is left as found. Removing WM+ is not a
+factory reset.
 
 To downgrade, finish removal first, then choose a complete earlier release that
 supports the printer's installed vendor firmware, as described in the
 [release guide](docs/releases.md). Run that release's installation instructions.
 Do not mix its screen binary with newer macros or backend helpers. Keep the
-current checkout and its recovery journal until removal and the replacement
-installation are verified. Restoring an earlier WM+ release does not downgrade
+current checkout until removal and the replacement installation are verified. Restoring an earlier WM+ release does not downgrade
 the vendor firmware or restore earlier calibration values.
 
 ## Documentation
@@ -186,6 +199,7 @@ the vendor firmware or restore earlier calibration values.
 | [Vibration tools](utils/README.md) | Measuring resonance and choosing shaper settings |
 | [OrcaSlicer options](docs/orca-print-dialog-integration.md) | Print-start bed leveling and timelapse |
 | [Troubleshooting](docs/troubleshooting.md) | Recovering from an MCU reset failure |
+| [R5 release notes](docs/release-notes-r5.md) | Changes compared with R4 |
 | [Documentation index](docs/README.md) | Additional guides and technical records |
 
 ## Development
@@ -204,9 +218,9 @@ restart and touch-frame checks in addition to the emulation and font checks.
 Static checks do not establish physical motion safety; see the
 [validation scope](config/README.md#configuration-validation).
 
-Prebuilt screen binaries are included in the checkout and verified against their
-source and installer files. Changes to those files require resealing the package
-or rebuilding the screens; see the [packaging guide](docs/native-screen-packaging.md).
+Prebuilt screen binaries are included in the checkout and rebuilt at release
+points. The installer warns when the screen is older than its UI sources; see
+the [packaging guide](docs/native-screen-packaging.md).
 
 ## License and disclaimer
 

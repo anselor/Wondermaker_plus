@@ -355,7 +355,13 @@ def test_fluidd_macros_and_print_hooks(light):
         commands = [line.split('#', 1)[0].strip() for line in section.split('gcode:', 1)[1].splitlines()
                     if line.split('#', 1)[0].strip()]
         if name == 'START_PRINT':
-            assert commands[0] == '_WMP_CASE_LIGHT_PRINT_START'
+            # Parameter checks come first (Jinja only); the light turns on before
+            # any heating, homing or probing.
+            hook = commands.index('_WMP_CASE_LIGHT_PRINT_START')
+            physical = [i for i, line in enumerate(commands)
+                        if line.split()[0] in ('G28', 'M190', 'M104', 'M109', 'M140',
+                                               'SET_HEATER_TEMPERATURE', 'BED_MESH_CALIBRATE')]
+            assert physical and hook < physical[0]
         else:
             assert commands[-1] == '_WMP_CASE_LIGHT_PRINT_END'
 
