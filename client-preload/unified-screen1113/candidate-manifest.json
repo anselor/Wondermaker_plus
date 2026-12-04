@@ -2,10 +2,10 @@
   "scope": "unified-native-development-candidate",
   "activated": false,
   "toolchain_image": "sha256:86fdcabbf2da48f1023d39362d3edc92495da739c716716b83b973aee91d54a8",
-  "ui_build_id": "659967232ab47b68",
+  "ui_build_id": "26281c0374583609",
   "artifact": {
     "path": "libwmp_unified_screen_candidate.so",
-    "sha256": "5c0c0f8f743d5c2a881dec67107a2a15519408dce809b60773ccd7af35c33651"
+    "sha256": "e4dfab03c1a67886d509ad27449a4eb9406f65d458726c51d655636fdaca6183"
   },
   "runtime_dependencies": {
     "klipper_extras/wmp_component.py": "2157ddcccb944ca6e89222b896715671d51f8ee3ad4e04ad3f294eb82ca1cd94",
@@ -129,7 +129,7 @@
     "client-preload/unified-ui/native/bootstrap.cpp": "561a356a0ba355f5735fa9981667bb51bd7692184e107a56863cdac1ba59c87a",
     "client-preload/unified-ui/native/bounded_worker.hpp": "a97bc643a85d1dca1c912a70676cbbb29e94dd4edc1c86227da3f5c028a718e6",
     "client-preload/unified-ui/native/build-arm.sh": "d9f5f647277684ffdf869ab0fa8cefc8283095bb84c9323f9f846a014c221303",
-    "client-preload/unified-ui/native/build_id.py": "1d804899ce0e75b4c36f15f7f4f595434c701fa2ef5dbdefa02659e799504e94",
+    "client-preload/unified-ui/native/build_id.py": "3294825641844bafa7b18fbf187ff902f971c3db4afbd94876d49cb91caf4f25",
     "client-preload/unified-ui/native/button_caption.hpp": "fd6cbf4fe4fb9735e7b905fd2ddd151c1aa80a7c1401699b2b64a1d05bc8f442",
     "client-preload/unified-ui/native/calibration_cancel_notice.hpp": "bf865df49c3004f422cc071a10f9b3b3cc327922403f6bd72825c5a03c7a4de3",
     "client-preload/unified-ui/native/calibration_cancel_worker.hpp": "09176dad5aa7415cccc7c2bb46d6ff10102f34c9a6b61cc3e8ee2305e4629149",
@@ -146,7 +146,7 @@
     "client-preload/unified-ui/native/loopback_http.hpp": "fb7822e0d7c5e1bb7f6d9eb39f2727928b001a9877475ce124d4e99a7c3023d7",
     "client-preload/unified-ui/native/loopback_websocket.hpp": "896abbbc60bcae5aff1ca5af7b4a6a5b32fc8856c9898e226e5b5f1794f80842",
     "client-preload/unified-ui/native/make_profile.py": "e47c97933110a3faba5312f0e6d2376d86198ede4257b1b5e97fc31a54809379",
-    "client-preload/unified-ui/native/manifest.py": "1e9723ea0d37830b8090016a2dc16fac896824e5b4050c5381eaa1f4672a6fb9",
+    "client-preload/unified-ui/native/manifest.py": "451e7b56da31ecc3ca409cccf70e955ac8c6cca7fb694865a87be957954f3f51",
     "client-preload/unified-ui/native/manual_command_worker.hpp": "3e837fff414461bc1584e270128fbc71b009e030c652dad440935c671f148c7f",
     "client-preload/unified-ui/native/material_poll.hpp": "4df4b57a9ca514c967532d40962f8b3568c2965780914e8bb33ec685fc8ba0f9",
     "client-preload/unified-ui/native/nozzle_scrub_art.hpp": "cb434cbed9fd459c147e9ec8b6d2eee82e1381a713af8323ca67bcf220cdef06",
