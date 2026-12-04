@@ -52,6 +52,9 @@ def install(ctx):
             material.rollback(ctx, helpers)
         raise ctx.DeployError('Configuration publication failed: ' + result.get('error', 'unconfirmed result'))
     print('Published merged configuration; backup: ' + str(result.get('backup')))
+    import kept_copy
+    for copy in result.get('kept') or []:
+        print(kept_copy.message(reconcile_screen_config.FILENAME, copy))
     return {'kind': 'preserved-screen-config',
             'plan': json.loads(json.dumps(ctx.screen_config_plan)),
             'backup': result.get('backup'), 'helpers': helpers}

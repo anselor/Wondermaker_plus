@@ -90,8 +90,9 @@ def config_plan(ctx):
         try:
             verify_planned_screen_config(directory, texts)
         except ValueError as error:
-            # The merge deliberately keeps user-edited WM+ macros; say so, never refuse.
-            print('Configuration note: kept your edited configuration; the screen may not match it: ' + str(error))
+            # WM+ always writes its own macros now, so a mismatch is a packaging fault.
+            raise ctx.DeployError('The screen and the WM+ configuration do not match; nothing was installed. '
+                                  'Report this with the message: ' + str(error)) from error
     # Validate the behavior we publish, not untouched factory/custom macros.
     validate_klipper(ctx, {reconcile_screen_config.FILENAME:
                            texts[reconcile_screen_config.FILENAME]})

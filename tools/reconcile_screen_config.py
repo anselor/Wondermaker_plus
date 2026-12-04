@@ -20,6 +20,7 @@ from config_publication import (  # noqa: F401  re-exported
 
 HEADER = '# WM+ managed screen runtime configuration (v1).\n'
 OWNERSHIP = '# WM+ generated option hashes: '
+FILE_DIGEST = '# WM+ generated file sha256: '
 BLOCK = ('\n# >>> WM+ screen runtime include\n[include ' + FILENAME + ']\n'
          '# <<< WM+ screen runtime include\n')
 SAVE_MARKER = b'#*# <---------------------- SAVE_CONFIG ---------------------->'
@@ -54,6 +55,15 @@ def generated_ownership(text):
         return values
     except (ValueError, TypeError):
         return None
+
+
+def generated_digest(text):
+    """The whole-file digest WM+ records in its generated file, or None."""
+    lines = text.split('\n', 2)
+    if len(lines) < 3 or lines[0] + '\n' != HEADER or not lines[1].startswith(FILE_DIGEST):
+        return None
+    value = lines[1][len(FILE_DIGEST):]
+    return value if re.fullmatch('[a-f0-9]{64}', value) else None
 
 
 def plan(root, directory):
@@ -136,62 +146,55 @@ def plan(root, directory):
                 value = expected.get(section, option)
                 if not base.has_option(section, option) or bundle.config_contract_value(section, option, base.get(section, option)) != bundle.config_contract_value(section, option, value):
                     output.set(section, option, value)
-        # Retain variable/timer values in original files. Defaults that only
-        # existed in our previous generated file must survive its replacement.
+        # Variable/timer values in the user's own files stay there. The
+        # generated file is WM+'s: it always carries the shipped defaults.
         for option in expected.options(section):
             if option not in options and not base.has_option(section, option):
-                value = actual.get(section, option) if actual.has_option(section, option) else expected.get(section, option)
-                output.set(section, option, value)
+                output.set(section, option, expected.get(section, option))
         if not output.options(section):
             output.remove_section(section)
     for section in ('wmp_recovery', 'wm_material', 'wmp_case_light'):
         if not base.has_section(section):
             output.add_section(section)
-            # Retain settings if a prior generated helper section had them.
-            if section != 'wm_material' and actual.has_section(section):
-                for option, value in actual.items(section):
-                    output.set(section, option, value)
 
     # Three-way ownership: previous generated value, current value, new value.
     # Store only hashes of values we actually supply, never user-retained values.
     ownership = {section: {option: option_hash(value) for option, value in output.items(section)
                           if expected.has_option(section, option) and value == expected.get(section, option)
-                          and (option in owned_options(section) or not actual.has_option(section, option))}
+                          and (option in owned_options(section) or not base.has_option(section, option))}
                  for section in output.sections()}
+    # The generated file is WM+'s own. It is always replaced; a copy that is
+    # not what WM+ wrote is kept next to it first (owner rule, 2026-12-05).
+    keep_copy = False
     if managed in reads:
         previous_text = reads[managed].decode('utf-8')
-        provenance = generated_ownership(previous_text)
-        provenance = provenance or {}
-        previous = configparser.RawConfigParser(strict=False)
-        previous.read_string(previous_text)
-        for section in previous.sections():
-            for option, value in previous.items(section):
-                owned = provenance.get(section, {}).get(option)
-                if owned == option_hash(value):
-                    if output.has_option(section, option):
-                        ownership.setdefault(section, {})[option] = option_hash(output.get(section, option))
-                    continue  # unchanged package output can be updated/retired
-                if section in omitted and section.startswith('filament_switch_sensor '):
-                    raise ValueError('Edited sensor hook has no machine-owned sensor; restore its hardware section or remove the custom hook: ' + section + ' / ' + option)
-                if output.has_option(section, option) and output.get(section, option) == value:
-                    if owned:
-                        ownership.get(section, {}).pop(option, None)
-                    continue
-                if not owned and base.has_option(section, option) and base.get(section, option) == value and not output.has_option(section, option):
-                    continue  # already preserved in the underlying config
-                if not output.has_section(section):
-                    output.add_section(section)
-                output.set(section, option, value)
-                ownership.get(section, {}).pop(option, None)
-                warnings.append('Preserved user or unproven managed setting: ' + section + ' / ' + option)
+        recorded = generated_digest(previous_text)
+        if recorded is not None:
+            keep_copy = recorded != hashlib.sha256(previous_text.split('\n', 2)[2].encode()).hexdigest()
+        else:
+            # Releases before the file digest: an option WM+ cannot prove it
+            # wrote, and that differs from what it writes now, is not ours.
+            provenance = generated_ownership(previous_text) or {}
+            previous = configparser.RawConfigParser(strict=False)
+            previous.read_string(previous_text)
+            for section in previous.sections():
+                for option, value in previous.items(section):
+                    if provenance.get(section, {}).get(option) == option_hash(value):
+                        continue
+                    if output.has_option(section, option) and output.get(section, option) == value:
+                        continue
+                    if base.has_option(section, option) and base.get(section, option) == value and not output.has_option(section, option):
+                        continue
+                    keep_copy = True
 
     import io
     stream = io.StringIO()
     output.write(stream)
     material_include = '[include wm_material*.cfg]\n\n' if not base.has_section('wm_material') else ''
-    generated = (HEADER + OWNERSHIP + json.dumps(ownership, sort_keys=True, separators=(',', ':')) + '\n'
-                 + '# Generated behavior only; machine settings remain in their original files.\n'
-                 + ''.join('# ' + warning + '\n' for warning in warnings) + '\n' + material_include + MESH_INCLUDE + '\n' + stream.getvalue()).encode()
+    rest = (OWNERSHIP + json.dumps(ownership, sort_keys=True, separators=(',', ':')) + '\n'
+            + '# Generated behavior only; machine settings remain in their original files.\n'
+            + ''.join('# ' + warning + '\n' for warning in warnings) + '\n' + material_include + MESH_INCLUDE + '\n' + stream.getvalue())
+    generated = (HEADER + FILE_DIGEST + hashlib.sha256(rest.encode()).hexdigest() + '\n' + rest).encode()
     original_body, marker, calibration = without.encode().partition(SAVE_MARKER)
     # Put the block before any trailing blank lines: SAVE_CONFIG writes one
     # blank line before its marker, and uninstall leaves it in place, so
@@ -210,7 +213,7 @@ def plan(root, directory):
         updated_main = reads[main]
     changes = []
     if not output.sections() and managed not in reads and BLOCK not in main_text:
-        return {'changes': [], 'include_matches': include_matches, 'read_targets': {str(path.relative_to(directory)): target for path, target in read_targets.items()}, 'read_hashes': {str(path.relative_to(directory)): hashlib.sha256(data).hexdigest() for path, data in reads.items()}, 'managed_sections': []}
+        return {'changes': [], 'include_matches': include_matches, 'read_targets': {str(path.relative_to(directory)): target for path, target in read_targets.items()}, 'read_hashes': {str(path.relative_to(directory)): hashlib.sha256(data).hexdigest() for path, data in reads.items()}, 'managed_sections': [], 'keep_copies': []}
     # Drop the obsolete per-print profile from the vendor autosave block.
     body, marker, saved = updated_main.partition(SAVE_MARKER)
     legacy = re.search(rb'(?m)^#\*# \[bed_mesh wmp_print\][ \t]*\r?\n(?:#\*#(?! \[)[^\n]*(?:\n|$))*', saved)
@@ -228,6 +231,8 @@ def plan(root, directory):
             'read_targets': {str(path.relative_to(directory)): target for path, target in read_targets.items()},
             'read_hashes': {str(path.relative_to(directory)): hashlib.sha256(data).hexdigest() for path, data in reads.items()},
             'managed_sections': output.sections(), 'warnings': warnings,
+            'keep_copies': [FILENAME] if keep_copy and any(change['file'] == FILENAME and change['before'] is not None
+                                                        for change in changes) else [],
             'provenance_files': sorted(provenance_files)}
 
 
@@ -510,7 +515,7 @@ def remote_script(root, directory, reviewed=None, *, action='publish', backup=No
             or (action == 'recover' and (reviewed is not None or backup is None))):
         raise ValueError('Invalid configuration transaction action')
     sources = {name: (root / 'tools' / (name + '.py')).read_text(encoding='utf-8')
-               for name in ('preload_bundle', 'config_factory', 'config_publication', 'reconcile_screen_config')}
+               for name in ('kept_copy', 'preload_bundle', 'config_factory', 'config_publication', 'reconcile_screen_config')}
     script = '''import json, pathlib, sys, tempfile, types
 for name, source in %r.items():
     module = types.ModuleType(name)
@@ -543,7 +548,8 @@ except Exception as error:
         return script + '''
 try:
     backup = r.publish(directory, planned, %r)
-    print(json.dumps({'state': 'published', 'backup': str(backup) if backup else None}))
+    print(json.dumps({'state': 'published', 'backup': str(backup) if backup else None,
+                      'kept': planned.get('kept_copies', [])}))
 except Exception as error:
     print(json.dumps({'state': 'failed', 'rollback_confirmed': not isinstance(error, r.RollbackUnconfirmed), 'error': str(error)}))
 ''' % (str(backup) if backup is not None else None)

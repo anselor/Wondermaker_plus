@@ -18,6 +18,11 @@ DESTINATIONS = {MESH_FILE, 'printer.cfg', FILENAME, 'wm_material.cfg',
                 'timelapse.cfg', 'zru-s.cfg'}
 DESTINATIONS.update(('crowsnest.conf','moonraker.conf'))
 
+try:
+    from kept_copy import keep_copy
+except ImportError:  # shipped to the printer as a preloaded module
+    keep_copy = None
+
 
 class RollbackUnconfirmed(RuntimeError):
     pass
@@ -84,6 +89,13 @@ def publish(directory, planned, backup=None):
             raise ValueError('Configuration file changed during installation; run the install again: ' + change['file'])
     if not planned['changes']:
         return None
+    # A WM+ file that is not what WM+ wrote is kept next to it before anything
+    # is written. Failing to keep it stops here, with nothing changed.
+    kept = []
+    for change in planned['changes']:
+        if change['file'] in planned.get('keep_copies', ()) and change['before'] is not None:
+            kept.append(keep_copy(directory/change['file'], change['before']))
+    planned['kept_copies'] = kept
     if backup is None:
         backup = Path(tempfile.mkdtemp(prefix='.wmp-config-backup-', dir=directory))
     else:

@@ -794,7 +794,7 @@ def test_plan_preserves_disabled_manager(printer, owner):
 def test_exported_plan_roundtrips_utf8_on_ascii_host(printer, tmp_path, monkeypatch):
     # Simulate a Windows/non-UTF8 host when exporting both Python and config.
     exported = tmp_path / 'exported'
-    for name in ('tools/preload_bundle.py', 'tools/config_factory.py', 'tools/config_publication.py', 'tools/reconcile_screen_config.py', *bundle.CONFIG_BASELINES):
+    for name in ('tools/kept_copy.py', 'tools/preload_bundle.py', 'tools/config_factory.py', 'tools/config_publication.py', 'tools/reconcile_screen_config.py', *bundle.CONFIG_BASELINES):
         target = exported / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes((ROOT / name).read_bytes() + '\n# café 日本\n'.encode('utf-8'))
@@ -1016,20 +1016,24 @@ def test_remote_removal_preserves_custom_dynamic_targets(printer):
     assert 'gcode_macro _WMP_REQUIRE_RELEASE' in planned['retained_sections']
 
 
-def test_managed_user_addition_survives_upgrade(printer):
+def test_managed_user_addition_is_replaced_and_kept_as_a_copy(printer):
     apply_plan(printer, reconcile.plan(ROOT, printer))
     with (printer / reconcile.FILENAME).open('a') as stream:
         stream.write('\n[printer]\nmax_accel: 999\n')
+    edited = (printer / reconcile.FILENAME).read_bytes()
     planned = reconcile.plan(ROOT, printer)
-    assert any('printer / max_accel' in warning for warning in planned['warnings'])
-    apply_plan(printer, planned)
-    assert vendor_parser(printer).get('printer', 'max_accel') == '999'
+    assert planned['keep_copies'] == [reconcile.FILENAME]
+    assert not any('Preserved' in warning for warning in planned['warnings'])
+    reconcile.publish(printer, planned)
+    [copy] = planned['kept_copies']
+    assert Path(copy).read_bytes() == edited and Path(copy).parent == printer
+    assert vendor_parser(printer).get('printer', 'max_accel', fallback=None) != '999'
     assert not reconcile.plan(ROOT, printer)['changes']
 
 
 @pytest.mark.parametrize('edited', [False, True])
 @pytest.mark.parametrize('legacy', [False, True])
-def test_obsolete_generated_option_three_way(printer, monkeypatch, edited, legacy):
+def test_obsolete_generated_option_is_never_carried(printer, monkeypatch, edited, legacy):
     read = bundle.read_active_config
     def old_release(path, **kwargs):
         parsed = read(path, **kwargs)
@@ -1040,20 +1044,20 @@ def test_obsolete_generated_option_three_way(printer, monkeypatch, edited, legac
         patch.setattr(bundle, 'read_active_config', old_release)
         planned = reconcile.plan(ROOT, printer)
         if legacy:
+            # A release before the file digest and the option hashes.
             for change in planned['changes']:
                 if change['file'] == reconcile.FILENAME:
-                    change['after'] = b''.join(line for line in change['after'].splitlines(keepends=True) if not line.startswith(reconcile.OWNERSHIP.encode()))
+                    change['after'] = b''.join(line for line in change['after'].splitlines(keepends=True)
+                                               if not line.startswith((reconcile.OWNERSHIP.encode(), reconcile.FILE_DIGEST.encode())))
         reconcile.publish(printer, planned)
     managed = printer/reconcile.FILENAME
     if edited:
         managed.write_bytes(managed.read_bytes().replace(b'variable_retired_test = 1', b'variable_retired_test = 2'))
-    apply_plan(printer, reconcile.plan(ROOT, printer))
-    parsed = vendor_parser(printer)
-    # Legacy artifacts cannot prove whether a variable came from the factory
-    # or was carried through from user configuration. Preserve that ambiguity.
-    assert parsed.has_option('gcode_macro G29', 'variable_retired_test') == (edited or legacy)
-    if edited or legacy:
-        assert parsed.get('gcode_macro G29', 'variable_retired_test') == ('2' if edited else '1')
+    planned = reconcile.plan(ROOT, printer)
+    # Without hashes a legacy file cannot prove it holds only WM+ output.
+    assert planned['keep_copies'] == ([reconcile.FILENAME] if edited or legacy else [])
+    apply_plan(printer, planned)
+    assert not vendor_parser(printer).has_option('gcode_macro G29', 'variable_retired_test')
 
 
 @pytest.mark.parametrize('missing', [1, 2, 3, 4])
