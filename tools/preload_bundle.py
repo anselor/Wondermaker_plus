@@ -572,8 +572,12 @@ def _record_preload_targets(stage, targets, libdir, dropin, defaults_paths, diff
     return (_preload_inventory_path(libdir), source)
 
 
-def restore_preload_factory(libdir, dropin, defaults_paths=None, dry_run=False):
-    """Restore immutable originals once; leave per-update rollback independent."""
+def restore_preload_factory(libdir, dropin, defaults_paths=None, dry_run=False, kept=None):
+    """Restore immutable originals once; leave per-update rollback independent.
+
+    A file that is not what WM+ installed is kept beside it first (owner rule,
+    2026-12-05), then restored like the others; kept gets [name, copy] rows.
+    """
     import tempfile
     libdir,dropin=Path(libdir).absolute(),Path(dropin).absolute()
     record=_preload_inventory(libdir,dropin,defaults_paths)
@@ -591,14 +595,17 @@ def restore_preload_factory(libdir, dropin, defaults_paths=None, dry_run=False):
         if target.is_symlink() or target.exists() and not target.is_file():
             raise ValueError('Refuse linked preload resource: '+name)
         current=digest(target) if target.exists() else None
-        if current not in (row['installed'],row['previous'],row['original_hash']):
-            raise ValueError('Preload resource changed before removal: '+name)
         if current!=row['original_hash']:
             changes.append((target,row,current))
     if dry_run:
         return [str(target) for target,_,_ in changes]
     if not changes:
         return None
+    for target,row,current in changes:
+        if current is not None and current not in (row['installed'],row['previous']):
+            copy=keep_copy(target,target.read_bytes())
+            if kept is not None:
+                kept.append([target.name,copy])
     stage=Path(tempfile.mkdtemp(prefix='preload-factory-restore-',dir=libdir.parent))
     rows=[]
     for index,(target,record,current) in enumerate(changes):

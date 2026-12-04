@@ -67,9 +67,11 @@ def test_existing_custom_override_and_metadata_are_restored(tmp_path):
     assert drop.stat().st_mode & 0o777 == 0o640
 
 
-def test_concurrent_edit_blocks_entire_factory_restore(tmp_path):
+def test_edited_file_is_kept_beside_it_then_factory_restored(tmp_path):
     _,lib,drop=publish(tmp_path,'r4')
     drop.write_text('operator edit')
-    with pytest.raises(ValueError,match='changed before removal'):
-        pb.restore_preload_factory(lib,drop)
-    assert (lib/'libwmp_openace-compat.so').read_bytes()==b'r4'
+    kept=[]
+    pb.restore_preload_factory(lib,drop,kept=kept)
+    assert not drop.exists() and not (lib/'libwmp_openace-compat.so').exists()
+    [[name,copy]]=kept
+    assert name==drop.name and open(copy).read()=='operator edit'

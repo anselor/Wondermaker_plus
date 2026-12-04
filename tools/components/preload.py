@@ -467,8 +467,12 @@ def uninstall(ctx):
     defaults={'helper':_home(ctx)+'/factory_defaults.py','dropin':DEFAULTS_DROPIN}
     # The service is stopped before unlinking/replacing mapped libraries.
     _checked(ctx,c,'systemctl stop '+SERVICE,sudo=True)
-    _helper(ctx,c,'restore_preload_factory(%r,%r,%r)\nPath(%r).unlink(missing_ok=True)' % (
+    output=_helper(ctx,c,'kept=[]\nrestore_preload_factory(%r,%r,%r,kept=kept)\nPath(%r).unlink(missing_ok=True)\nprint(json.dumps(kept))' % (
         _home(ctx)+'/lib',DROPIN,defaults,preload_bundle.CLIENT_ENV_FILE),sudo=True)
+    import kept_copy
+    lines=[line for line in (output or '').splitlines() if line.strip()]
+    for name, copy in (json.loads(lines[-1]) if lines and lines[-1].startswith('[') else []):
+        print(kept_copy.removal_message(name, copy))
     _restart(ctx, c, expected_guard=False)
     ctx.backend_restore_verified=True
     print("Restored original screen resources; restarted and verified the stock screen.")
