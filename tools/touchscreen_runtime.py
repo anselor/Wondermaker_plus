@@ -376,7 +376,8 @@ def execute(action, source, journal):
             factory_candidate(tx.receipt['factory_before'], tx.receipt, journal.name)
             # Owner rule (2026-12-05): keep every differing copy beside its file
             # before the first write; a copy that cannot be saved stops here.
-            kept = [[Path(row['path']).name, keep_copy(row['path'], bytes.fromhex(row['before']['data']))]
+            kept = [[Path(row['path']).name, keep_copy(row['path'], bytes.fromhex(row['before']['data']),
+                                                       directory=transaction.copy_directory(row['path']))]
                     for row in differing_files(tx.receipt['factory_before'], tx.receipt)]
             tx.save()
             transaction.atomic(directory/'factory-pending', json.dumps({'journal':journal.name}).encode())

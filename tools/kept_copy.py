@@ -14,14 +14,18 @@ from pathlib import Path
 SUFFIX = '.bak-'
 
 
-def copy_path(path, now=None):
-    return str(path) + SUFFIX + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))
+def copy_path(path, now=None, directory=None):
+    name = Path(path).name if directory is not None else str(path)
+    prefix = str(Path(directory) / name) if directory is not None else name
+    return prefix + SUFFIX + time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))
 
 
-def keep_copy(path, data, now=None):
-    """Write data as a new file next to path; never replace an existing one."""
+def keep_copy(path, data, now=None, directory=None):
+    """Write data as a new file next to path (or in directory); never replace one."""
     path = Path(path)
-    base = copy_path(path, now)
+    if directory is not None:
+        Path(directory).mkdir(mode=0o755, parents=True, exist_ok=True)
+    base = copy_path(path, now, directory)
     for index in range(100):
         candidate = Path(base if index == 0 else '%s-%d' % (base, index))
         try:

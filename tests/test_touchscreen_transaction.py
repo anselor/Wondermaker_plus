@@ -79,16 +79,16 @@ def test_api_lost_response_recovers_files_services_and_settings(tmp_path,path):
     assert (api.cameras,api.selected)==cameras and services.states==states
 
 
-def test_operator_file_edit_is_kept_and_the_rest_is_restored(tmp_path, capsys):
+def test_operator_file_edit_is_copied_and_everything_is_restored(tmp_path, capsys):
     transaction,api,services,directory,before,cameras,states=fixture(tmp_path,True)
     transaction.install()
     (directory/'screen.py').write_bytes(b'operator update')
     transaction.restore()
-    assert (directory/'screen.py').read_bytes()==b'operator update'
-    after={p.name:tx.snapshot(p) for p in directory.iterdir()}
-    after.pop('screen.py'); before=dict(before); before.pop('screen.py',None)
+    [copy]=list(directory.glob('screen.py.bak-*'))
+    assert copy.read_bytes()==b'operator update'
+    after={p.name:tx.snapshot(p) for p in directory.iterdir() if p!=copy}
     assert after==before
-    assert 'Kept '+str(directory/'screen.py')+': it was changed after installation' in capsys.readouterr().out
+    assert ('Removed WM+ from screen.py; your previous copy is at %s if you want to compare.' % copy) in capsys.readouterr().out
 
 
 def test_process_loss_mid_file_publication_recovers_from_disk(tmp_path,monkeypatch):
@@ -151,7 +151,7 @@ def test_bridge_without_timelapse_preserves_or_disables_fixer_as_reviewed(tmp_pa
     assert services.states == before
 
 
-def test_operator_change_during_failed_install_is_kept_by_the_undo(tmp_path):
+def test_operator_change_during_failed_install_is_copied_by_the_undo(tmp_path):
     transaction,api,services,directory,*_=fixture(tmp_path,True)
     service=services.__call__
     def edit_then_fail(action,unit):
@@ -163,8 +163,10 @@ def test_operator_change_during_failed_install_is_kept_by_the_undo(tmp_path):
     transaction.services=edit_then_fail
     with pytest.raises(OSError,match='health check failed'):
         transaction.install()
-    # The failed install is undone; the operator's file is kept as it is.
-    assert (directory/'screen.py').read_bytes()==b'operator data'
+    # The failed install is undone; the operator's file is copied beside it.
+    assert (directory/'screen.py').read_bytes()==b'previous screen'
+    [copy]=list(directory.glob('screen.py.bak-*'))
+    assert copy.read_bytes()==b'operator data'
     assert json.loads(transaction.path.read_text())['state']=='restored'
 
 

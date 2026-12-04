@@ -11,8 +11,20 @@ import stat
 import tempfile
 import touchscreen_settings as settings
 
+from kept_copy import keep_copy, removal_message
+
 SCREEN = 'wmp-screen.service'
 FIXER = 'wmp-timelapse-camera.service'
+
+
+
+def copy_directory(path):
+    """Copies of served web files go outside the served directory."""
+    parts = Path(path).parts
+    if 'wondermaker_plus' in parts and 'www' in parts[parts.index('wondermaker_plus'):]:
+        base = Path(*parts[:parts.index('wondermaker_plus') + 1])
+        return base / 'backups' / Path(*parts[parts.index('wondermaker_plus') + 1:-1])
+    return None
 
 
 def atomic(path, data, mode=0o600):
@@ -132,7 +144,7 @@ class Transaction:
         return snapshot(path)
 
     def validate_restore(self):
-        """Files changed after installation are kept as they are (see restore)."""
+        """Files changed after installation are copied beside them, then restored (see restore)."""
 
     def edited(self, row):
         """True for a file someone changed after WM+ wrote it."""
@@ -215,11 +227,14 @@ class Transaction:
                 expected = self.installed_service_state(unit)
                 if self.services('state', unit) != expected:
                     raise ValueError('Touchscreen service changed after installation: ' + unit)
-        # A file changed after installation is the operator's: keep it, finish
-        # the rest of the restoration, and say which file was kept.
-        kept = set(self.receipt.get('kept', []))
-        kept.update(row['path'] for row in self.receipt['files'] if self.edited(row))
-        self.receipt['kept'] = sorted(kept)
+        # A file changed after installation is copied beside it (owner rule,
+        # 2026-12-05) before anything is restored; every file is then restored.
+        copies = dict(self.receipt.get('copies', {}))
+        for row in self.receipt['files']:
+            if self.edited(row) and row['path'] not in copies:
+                data = bytes.fromhex(self.current(row)['data'])
+                copies[row['path']] = keep_copy(row['path'], data, directory=copy_directory(row['path']))
+        self.receipt['copies'] = copies
         self.receipt['state'] = 'restoring'
         self.save()
         # Prevent the boot-time fixer from changing the selection during undo.
@@ -229,16 +244,15 @@ class Transaction:
         settings.restore(self.request, self.receipt['camera'], self.checkpoint_camera)
         for row in reversed(self.receipt['files']):
             current = self.current(row)
-            if current == row['before'] or row['path'] in kept:
+            if current == row['before']:
                 continue
-            if current != row['after']:
+            if current != row['after'] and row['path'] not in copies:
                 raise ValueError('Touchscreen file changed during restoration')
             replace(row['path'], row['before'])
-        if any(self.current(row) != row['before'] for row in self.receipt['files']
-               if row['path'] not in kept):
+        if any(self.current(row) != row['before'] for row in self.receipt['files']):
             raise ValueError('Touchscreen restoration readback mismatch')
-        for path in sorted(kept):
-            print('Kept ' + path + ': it was changed after installation, so it was left as it is.')
+        for path, copy in sorted(copies.items()):
+            print(removal_message(Path(path).name, copy))
         self.services('check', 'nginx')
         self.services('reload', 'daemon')
         for unit, state in self.receipt['services'].items():

@@ -51,17 +51,26 @@ def test_interrupted_inventory_commit_is_completed_from_applied_receipt(tmp_path
     assert json.loads((tmp_path/'factory-baseline').read_text())['generation']==first.path.name
 
 
-def test_unknown_edit_is_kept_and_factory_restore_completes(tmp_path, capsys):
+def test_unknown_edit_is_copied_and_factory_restore_completes(tmp_path, capsys):
     first, _, _, directory, _, _, _=fixture(tmp_path,False)
     first.receipt['factory_before']=None;first.save();first.install()
     runtime.commit_factory(tmp_path,first)
     (directory/'screen.py').write_bytes(b'operator edit')
     restored=tx.Transaction(tmp_path/'factory-baseline',first.services,first.request)
     restored.restore()
-    assert (directory/'screen.py').read_bytes()==b'operator edit'
+    assert not (directory/'screen.py').exists()  # WM+ created it
     assert (directory/'nginx').read_bytes()!=b'candidate nginx'
-    assert 'Kept '+str(directory/'screen.py') in capsys.readouterr().out
-    restored.restore()  # repeating is quiet and keeps the edit
+    [copy]=list(directory.glob('screen.py.bak-*'))
+    assert copy.read_bytes()==b'operator edit'
+    assert ('Removed WM+ from screen.py; your previous copy is at %s if you want to compare.' % copy) in capsys.readouterr().out
+    restored.restore()  # repeating keeps the one copy
+    assert len(list(directory.glob('screen.py.bak-*')))==1
+
+
+def test_served_web_file_copies_go_outside_the_served_directory():
+    assert str(tx.copy_directory('/opt/wondermaker_plus/www/js/app.js')) == '/opt/wondermaker_plus/backups/www/js'
+    assert tx.copy_directory('/opt/wondermaker_plus/wmp_screen.py') is None
+    assert tx.copy_directory('/etc/systemd/system/wmp-screen.service') is None
 
 
 def legacy_fixture(tmp_path):
