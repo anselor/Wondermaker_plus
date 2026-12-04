@@ -3,6 +3,17 @@
 R5 targets vendor System **1.1.13**. The list below covers user-visible changes
 compared with R4 (`fw-1.1.13/r4`).
 
+## Fix: installing from Windows (2026-12-05)
+
+- Installing from a Windows PC no longer fails with a printer path such as
+  `G:\home\t13dp\printer_data\config\printer.cfg` "not in the subpath".
+  Printer paths are always handled as Linux paths.
+- The installer no longer warns on Windows that `screen.so` was built from
+  different UI sources. The warning came from Windows path separators in the
+  source check; the published screen was built from the published sources.
+  The screen was rebuilt for the corrected check; its compiled code is
+  unchanged.
+
 ## Installing, updating and uninstalling
 
 - Install, update and uninstall use `tools/deploy.py` only. The
