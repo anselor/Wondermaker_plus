@@ -61,8 +61,13 @@ def install(value, name, before, after, owner, known, metadata=None):
     return changed
 
 
-def removal(value, owner, current):
-    """Preflight the full release before changing anything; return restore bytes."""
+def removal(value, owner, current, differing=None):
+    """Preflight the full release before changing anything; return restore bytes.
+
+    A helper that is not what WM+ installed is still restored to its original
+    (owner rule, 2026-12-05); its name goes to differing so the caller keeps a
+    copy of it first.
+    """
     result, changes = copy.deepcopy(value), {}
     for name, row in result['files'].items():
         if owner not in row['owners']:
@@ -71,8 +76,8 @@ def removal(value, owner, current):
         if row['owners']:
             continue
         before = current(name)
-        if digest(before) not in (row['installed'], row['previous'], row['original_hash']):
-            raise ValueError('Owned helper changed before removal: ' + name)
+        if digest(before) not in (row['installed'], row['previous'], row['original_hash']) and differing is not None:
+            differing.append(name)
         original = None if row['original'] is None else bytes.fromhex(row['original'])
         if before != original:
             changes[name] = original

@@ -393,8 +393,10 @@ def test_full_removal_preflight_checks_last_shared_owner(tmp_path):
     sftp.path(extra).write_bytes(b'unknown edited helper')
     before = snapshot(tmp_path)
     ctx.removing_components = {'config','material'}
-    with pytest.raises(ValueError, match='changed before removal'):
-        material.release_helpers(ctx,'config',dry_run=True)
+    # An edited helper no longer blocks removal: the last owner restores it
+    # (after keeping a copy), and the dry run plans that restoration.
+    _, changes = material.release_helpers(ctx,'config',dry_run=True)
+    assert name in changes
     assert snapshot(tmp_path) == before
     ctx.removing_components = {'config'}
     _, changes = material.release_helpers(ctx,'config',dry_run=True)
@@ -444,3 +446,17 @@ def test_helper_copy_failure_publishes_nothing(tmp_path, monkeypatch):
     with pytest.raises(OSError, match='read-only'):
         material.install(ctx)
     assert snapshot(tmp_path) == before and sftp.publications == published
+
+
+def test_uninstall_keeps_a_copy_of_an_edited_helper_then_restores(tmp_path, capsys):
+    ctx, sftp, extra, _ = setup(tmp_path, existing=False)
+    material.install(ctx)
+    target = sftp.path(extra).with_name('wmp_xy_homing.py')
+    target.write_bytes(b'# my edit\n')
+    capsys.readouterr()
+    material.release_helpers(ctx, 'material')
+    assert not target.exists()  # WM+ created it: its original is "absent"
+    [copy] = list(target.parent.glob('wmp_xy_homing.py.bak-*'))
+    assert copy.read_bytes() == b'# my edit\n'
+    assert ('Removed WM+ from wmp_xy_homing.py; your previous copy is at %s if you want to compare.'
+            % ('/' + str(copy.relative_to(tmp_path)))) in capsys.readouterr().out

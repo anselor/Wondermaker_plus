@@ -32,12 +32,13 @@ def test_known_legacy_wmp_is_not_promoted_to_factory():
     assert changes == {'helper.py': None}
 
 
-def test_unknown_edit_blocks_entire_removal_before_planning_mutations():
+def test_unknown_edit_is_restored_and_reported_for_a_kept_copy():
     state = store.load(None, {'a.py', 'b.py'})
     for name in ('a.py', 'b.py'):
         store.install(state, name, None, b'r4', 'config', {})
-    with pytest.raises(ValueError, match='changed before removal'):
-        store.removal(state, 'config', lambda name: b'edit' if name=='b.py' else b'r4')
+    differing = []
+    _, changes = store.removal(state, 'config', lambda name: b'edit' if name=='b.py' else b'r4', differing)
+    assert differing == ['b.py'] and changes == {'a.py': None, 'b.py': None}
     assert all(row['owners']==['config'] for row in state['files'].values())
 
 

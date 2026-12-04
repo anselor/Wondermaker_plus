@@ -80,3 +80,7 @@ def keep_copy_sftp(sftp, path, data, now=None):
 
 def message(name, copy):
     return 'Replaced %s; your previous copy is at %s if you want to compare.' % (name, copy)
+
+
+def removal_message(name, copy):
+    return 'Removed WM+ from %s; your previous copy is at %s if you want to compare.' % (name, copy)

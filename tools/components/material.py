@@ -327,7 +327,8 @@ def release_helpers(ctx, owner, dry_run=False):
     inventory_path = posixpath.join(directory, file_ownership.FILENAME)
     raw, _, _, inventory = _load_inventory(sftp, inventory_path)
     current = lambda name: _read(sftp, posixpath.join(directory, name))
-    updated, changes = file_ownership.removal(inventory, owner, current)
+    differing = []
+    updated, changes = file_ownership.removal(inventory, owner, current, differing)
     if dry_run:
         # Check the final consumer's restore before any component is removed.
         # Checking each owner independently misses conflicts on shared files.
@@ -339,6 +340,10 @@ def release_helpers(ctx, owner, dry_run=False):
         return
     # Validate all resources again immediately before each mutation.
     expected = {name: current(name) for name in changes}
+    # A helper that is not what WM+ installed is kept beside it before any
+    # restoration; a copy that cannot be saved stops the removal here.
+    kept = [(name, kept_copy.keep_copy_sftp(sftp, posixpath.join(directory, name), expected[name]))
+            for name in differing if name in changes and expected[name] is not None]
     for name, content in changes.items():
         path = posixpath.join(directory, name)
         if current(name) != expected[name]:
@@ -370,6 +375,8 @@ def release_helpers(ctx, owner, dry_run=False):
         sftp.posix_rename(temporary, inventory_path)
         if _read(sftp,inventory_path)!=file_ownership.encode(updated):
             raise ctx.DeployError('Helper ownership publication readback mismatch')
+    for name, copy in kept:
+        print(kept_copy.removal_message(name, copy))
 
 
 def preflight_uninstall(ctx):
