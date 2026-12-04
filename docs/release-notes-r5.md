@@ -14,6 +14,29 @@ compared with R4 (`fw-1.1.13/r4`).
   The screen was rebuilt for the corrected check; its compiled code is
   unchanged.
 
+## Fix: changed WM+ files (2026-12-05)
+
+- Install always writes WM+'s own files: `wmp-screen-runtime.cfg`, the WM+
+  Klipper helpers (`wm_material.py`, `wmp_*.py`), the screen preload files and
+  the touchscreen files. Settings in WM+'s generated `wmp-screen-runtime.cfg`
+  are no longer carried over, and its "Preserved user or unproven managed
+  setting" notes are gone.
+- When the printer's copy of one of these files is not what WM+ installed,
+  install and uninstall save it next to the file as
+  `<name>.bak-<UTC date and time>` before replacing, restoring or removing it,
+  and print one line with the path, for example "Replaced
+  wmp-screen-runtime.cfg; your previous copy is at <path> if you want to
+  compare." Copies of touchscreen web files go to
+  `/opt/wondermaker_plus/backups/www/`. A copy that cannot be saved stops the
+  install or uninstall before anything is changed. Files that match are
+  replaced with no copy and no message.
+- These copies are yours: cleanup and uninstall never delete them, and
+  uninstall lists the ones it finds.
+- Unchanged: `wm_material.cfg` (your tuning) is written only when it is
+  missing; edits in your own files (`printer.cfg` and the vendor `.cfg` files)
+  are kept; a file at a WM+ path that WM+ did not write is still refused;
+  edited Moonraker and input shaper files are still refused by name.
+
 ## Installing, updating and uninstalling
 
 - Install, update and uninstall use `tools/deploy.py` only. The
@@ -27,8 +50,9 @@ compared with R4 (`fw-1.1.13/r4`).
 - An install or uninstall that was interrupted (for example, by a lost
   connection) is finished or undone at the start of the next install or
   uninstall. There is no separate recovery command to run.
-- An install that fails part-way rolls every component back. A file you changed
-  after WM+ installed it is kept as it is, and the installer names it.
+- An install that fails part-way rolls every component back. A WM+ file you
+  changed after WM+ installed it is saved as a copy next to it first, and the
+  installer names the copy.
 - Each component keeps one stock baseline on the printer. Per-install backups,
   journals and files left by earlier WM+ builds are deleted after a successful
   run.
