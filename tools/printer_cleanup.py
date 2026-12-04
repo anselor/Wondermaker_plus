@@ -346,6 +346,28 @@ def after_uninstall(component, home, *, transactions=TRANSACTIONS, uploads=BRIDG
     return removed
 
 
+# Copies an install kept beside a WM+ file it replaced (tools/kept_copy.py).
+# They are the user's: never removed, only listed after an uninstall.
+KEPT_COPY = re.compile(r'.+\.bak-[0-9]{8}T[0-9]{6}Z(-[0-9]+)?$')
+KEPT_COPY_DIRECTORIES = {
+    'config': ('printer_data/config', 'klipper/klippy/extras'),
+    'material': ('klipper/klippy/extras',),
+    'preload': ('wmp', 'wmp/lib', '.', '/etc/systemd/system/makerbase-client.service.d',
+                '/etc/systemd/system/klipper.service.d'),
+    'touchscreen': ('/opt/wondermaker_plus', '/opt/wondermaker_plus/www', '/etc/systemd/system'),
+}
+
+
+def kept_copies(component, home):
+    found = []
+    for relative in KEPT_COPY_DIRECTORIES.get(component, ()):
+        directory = Path(relative) if relative.startswith('/') else Path(home) / relative
+        if directory.is_dir() and not directory.is_symlink():
+            found.extend(str(path) for path in sorted(directory.iterdir())
+                         if path.is_file() and KEPT_COPY.fullmatch(path.name))
+    return found
+
+
 def run(ctx, component, action):
     """Installer side: run after_install/after_uninstall for one component on the printer."""
     import preflight
@@ -353,9 +375,12 @@ def run(ctx, component, action):
         raise ValueError('Unknown cleanup action')
     if not ctx.user:
         ctx.ssh()
-    code = Path(__file__).read_text(encoding='utf-8') + '\nprint(json.dumps(after_%s(%r, %r)))\n' % (
-        action, component, '/home/' + ctx.user)
-    removed = json.loads(preflight.remote(ctx, code, sudo=True, quiet=True))
+    code = Path(__file__).read_text(encoding='utf-8') + (
+        '\nprint(json.dumps([after_%s(%r, %r), kept_copies(%r, %r) if %r == "uninstall" else []]))\n'
+        % (action, component, '/home/' + ctx.user, component, '/home/' + ctx.user, action))
+    removed, kept = json.loads(preflight.remote(ctx, code, sudo=True, quiet=True))
     for path in removed:
         print('Removed ' + path)
+    if kept:
+        print('Kept your earlier copies of replaced WM+ files: ' + ', '.join(kept))
     return removed

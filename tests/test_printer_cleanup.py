@@ -341,3 +341,25 @@ def test_retired_helper_with_a_different_original_stays(tmp_path):
     helper = retired_helper(home, row=row)
     assert cleanup.after_install('material', home) == []
     assert helper.exists()
+
+
+def test_kept_copies_survive_cleanup_and_are_listed_after_uninstall(tmp_path):
+    """Copies an install kept beside replaced WM+ files are the user's."""
+    import printer_cleanup as cleanup
+    home = tmp_path / 'home'
+    config = home / 'printer_data/config'
+    extras = home / 'klipper/klippy/extras'
+    for directory in (config, extras):
+        directory.mkdir(parents=True)
+    copies = [config / 'wmp-screen-runtime.cfg.bak-20261205T010203Z',
+              extras / 'wmp_xy_homing.py.bak-20261205T010203Z',
+              extras / 'wmp_xy_homing.py.bak-20261205T010203Z-1']
+    for path in copies:
+        path.write_text('user copy')
+    for component in ('config', 'material'):
+        cleanup.after_install(component, home, transactions=tmp_path / 'tx', uploads=str(tmp_path / 'up-*'))
+        cleanup.after_uninstall(component, home, transactions=tmp_path / 'tx', uploads=str(tmp_path / 'up-*'))
+    assert all(path.read_text() == 'user copy' for path in copies)
+    assert cleanup.kept_copies('config', home) == sorted(map(str, copies[:1])) + sorted(map(str, copies[1:]))
+    assert cleanup.kept_copies('material', home) == sorted(map(str, copies[1:]))
+    assert not cleanup.KEPT_COPY.fullmatch('wmp_xy_homing.py.wmp-backup-123')
