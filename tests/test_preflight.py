@@ -1,7 +1,7 @@
 """Preflight validates prerequisites without touching installed components."""
 import json
 import io
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -173,6 +173,33 @@ def test_planned_screen_config_checks_macros_through_planned_includes():
     preflight.verify_planned_screen_config(directory, texts)
 
     texts['managed/macros.cfg'] = macros.replace(
+        '[gcode_macro _WMP_RECOVERY_BEGIN]', '[gcode_macro _WMP_RECOVERY_BEGIN_OTHER]')
+    with pytest.raises(ValueError, match='required active macro missing: .*_WMP_RECOVERY_BEGIN'):
+        preflight.verify_planned_screen_config(directory, texts)
+
+
+class WindowsCwdPath(type(Path())):
+    """Local path whose absolute() adds the current drive to rooted paths, as on Windows."""
+    def absolute(self):
+        if str(self).startswith('/home/t13dp/'):
+            return PureWindowsPath('G:' + str(self).replace('/', '\\'))
+        return super().absolute()
+
+
+def test_planned_screen_config_uses_posix_printer_paths_from_windows(monkeypatch):
+    import ntpath
+    import preload_bundle
+    monkeypatch.setattr(preload_bundle, 'Path', WindowsCwdPath)
+    monkeypatch.setattr(preflight, 'os', NS(path=ntpath))
+    directory = '/home/t13dp/printer_data/config'
+    texts = {path.name: path.read_text()
+             for path in (preflight.ROOT / 'config/live').glob('*.cfg')}
+    texts['managed/macros.cfg'] = texts.pop('macros.cfg')
+    texts['printer.cfg'] = texts['printer.cfg'].replace(
+        '[include macros.cfg]', f'[include {directory}/managed/*.cfg]')
+    preflight.verify_planned_screen_config(directory, texts)
+
+    texts['managed/macros.cfg'] = texts['managed/macros.cfg'].replace(
         '[gcode_macro _WMP_RECOVERY_BEGIN]', '[gcode_macro _WMP_RECOVERY_BEGIN_OTHER]')
     with pytest.raises(ValueError, match='required active macro missing: .*_WMP_RECOVERY_BEGIN'):
         preflight.verify_planned_screen_config(directory, texts)

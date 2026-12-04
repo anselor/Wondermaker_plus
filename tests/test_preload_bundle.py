@@ -492,3 +492,20 @@ def test_recovery_begin_macro_contract_ignores_blank_lines_but_checks_commands()
         section, option, with_comment_gap)
     assert bundle.config_contract_value(section, option, previous) != bundle.config_contract_value(
         section, option, changed)
+
+
+def test_printer_config_paths_stay_posix_with_a_windows_drive(monkeypatch):
+    import preload_bundle
+    from test_preflight import WindowsCwdPath
+    monkeypatch.setattr(preload_bundle,'Path',WindowsCwdPath)
+    files={'/home/t13dp/printer_data/config/printer.cfg':'[include managed/*.cfg]\n[printer]\nkinematics: corexy\n',
+           '/home/t13dp/printer_data/config/managed/a.cfg':'[gcode_macro A]\ngcode: G28\n'}
+    seen=[]
+    def read(path):
+        assert type(path) is preload_bundle.PurePosixPath
+        seen.append(str(path));return files[str(path)]
+    parser=preload_bundle.read_active_config('/home/t13dp/printer_data/config/printer.cfg',read_file=read,
+        expand_include=lambda pattern:[name for name in files if name.startswith(pattern[:-5])])
+    assert seen==list(files)
+    assert parser.has_section('printer') and parser.has_section('gcode_macro A')
+

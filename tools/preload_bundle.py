@@ -3,7 +3,7 @@ import base64
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import struct
 import subprocess
@@ -160,7 +160,8 @@ def read_active_config(filename, include_paths=None, read_file=None, expand_incl
     visiting=set()
     allowed=None if include_paths is None else {str(Path(p).absolute()) for p in include_paths}
     def visit(path):
-        path=Path(path).absolute()
+        # A read_file callback reads printer paths: POSIX, never prefixed with the local drive.
+        path=Path(path).absolute() if read_file is None else PurePosixPath(path)
         if path in visiting:raise ValueError('recursive configuration include: '+str(path))
         visiting.add(path)
         buffer=[]

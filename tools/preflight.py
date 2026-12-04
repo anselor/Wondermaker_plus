@@ -5,7 +5,8 @@ import configparser
 import json
 import os
 import shlex
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import posixpath
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,7 +107,8 @@ def verify_planned_screen_config(directory, texts):
     expected = preload_bundle.read_active_config(
         ROOT / 'config/live/printer.cfg',
         include_paths=[ROOT / name for name in preload_bundle.CONFIG_BASELINES])
-    directory = Path(directory)
+    # Printer-side paths are POSIX on every host; only the temporary tree is local.
+    directory = PurePosixPath(directory)
     planned = dict(texts)
     planned.setdefault('wm_material.cfg',
                        (ROOT / 'klipper_extras/wm_material.cfg').read_text(encoding='utf-8'))
@@ -120,13 +122,13 @@ def verify_planned_screen_config(directory, texts):
             destination.write_text(content, encoding='utf-8')
 
         def expand(pattern):
-            relative = Path(os.path.normpath(pattern)).relative_to(directory)
-            return [str(directory / Path(name).relative_to(tree))
-                    for name in glob.glob(str(tree / relative))]
+            relative = PurePosixPath(posixpath.normpath(pattern)).relative_to(directory)
+            return [str(directory.joinpath(*Path(name).relative_to(tree).parts))
+                    for name in glob.glob(str(tree.joinpath(*relative.parts)))]
 
         actual = preload_bundle.read_active_config(
             directory / 'printer.cfg',
-            read_file=lambda path: (tree / path.relative_to(directory)).read_text(encoding='utf-8'),
+            read_file=lambda path: tree.joinpath(*path.relative_to(directory).parts).read_text(encoding='utf-8'),
             expand_include=expand)
     preload_bundle.verify_config_contract(expected, actual)
 
