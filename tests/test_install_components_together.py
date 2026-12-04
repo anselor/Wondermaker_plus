@@ -162,16 +162,17 @@ MoonrakerService=FakeService
                                  ('application.py','moonraker_http_error_compat.py')]:
             assert (components/relative).read_bytes()==(ROOT/'tests/fixtures'/fixture).read_bytes()
     if conflict:
-        # The rollback completes; the operator's edit is kept and named.
+        # The rollback completes; the operator's edit is copied beside the
+        # file first (owner rule 2026-12-05), then everything is restored.
         assert order==['material','touchscreen','config','material']
-        screen=str((prefix/'wmp_screen.py').relative_to(printer))
+        [kept_file]=list(prefix.glob('wmp_screen.py.bak-*'))
+        assert kept_file.read_bytes()==b'operator edit after installation'
         after=snapshot()
-        assert after.pop(screen)!=before.pop(screen,None)
-        assert (prefix/'wmp_screen.py').read_bytes()==b'operator edit after installation'
+        after.pop(str(kept_file.relative_to(printer)))
         assert after==before
         assert not ctx.rollback_backend.pending
         out=capsys.readouterr().out
-        assert 'Kept '+str(prefix/'wmp_screen.py')+': it was changed after installation' in out
+        assert ('Removed WM+ from wmp_screen.py; your previous copy is at %s if you want to compare.' % kept_file) in out
         return
     # Config owns a second helper receipt, restored after its include files.
     assert order==['material','touchscreen','config','material']
