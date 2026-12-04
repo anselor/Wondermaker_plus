@@ -26,9 +26,10 @@ def test_sealed_screen_preflight_detects_ownership_drift_without_writes(tmp_path
     digest = pb.digest(candidate)
     pb.check_screen_ownership(lib, drop, None, digest)
 
+    # An edited library is replaced at publication (with a kept copy), so the
+    # preflight neither refuses nor writes.
     screen.write_bytes(b'unknown local build')
-    with pytest.raises(ValueError, match='Preload resource changed outside installer'):
-        pb.check_screen_ownership(lib, drop, None, digest)
+    pb.check_screen_ownership(lib, drop, None, digest)
     assert inventory.read_bytes() == original_inventory
     assert screen.read_bytes() == b'unknown local build'
 

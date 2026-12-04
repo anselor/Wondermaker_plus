@@ -233,7 +233,7 @@ def test_publication_written_then_lost_reply_repairs_current_owned_files(tmp_pat
     original=preload.run;lost=[]
     def missing_reply(client,command,**kwargs):
         result=original(client,command,**kwargs)
-        if 'print(json.dumps(publish_stage(' in command and not lost:
+        if 'libs = publish_stage(' in command and not lost:
             assert old.read_bytes()!=b'old';lost.append(True)
             return '', 'connection lost after publication', 255
         return result
@@ -361,24 +361,45 @@ def test_missing_recovery_journal_prevents_backend_rollback_and_service_restart(
     assert list(home.glob('preload-stage-*'))
 
 
-def test_ownership_refusal_before_publication_leaves_backend_rollback_available(tmp_path, monkeypatch):
+def test_edited_preload_files_are_replaced_and_their_copies_named(tmp_path, monkeypatch, capsys):
+    """Owner rule (2026-12-05): a WM+ preload file that is not what WM+
+    installed is kept next to it as <name>.bak-<UTC>, then replaced."""
     _, home, drop, _, commands, restarts, ctx = local_installer(tmp_path, monkeypatch, legacy_only=True)
     preload.install(ctx)
     library = home / 'lib/libwmp_openace-compat.so'
+    installed_library, installed_dropin = library.read_bytes(), drop.read_bytes()
     library.write_bytes(b'local binary with unknown ownership')
+    drop.write_bytes(installed_dropin + b'# my edit\n')
+    capsys.readouterr()
+    preload.install(ctx)
+    assert library.read_bytes() == installed_library and drop.read_bytes() == installed_dropin
+    [library_copy] = list(library.parent.glob(library.name + '.bak-*'))
+    [dropin_copy] = list(drop.parent.glob(drop.name + '.bak-*'))
+    assert library_copy.read_bytes() == b'local binary with unknown ownership'
+    assert dropin_copy.read_bytes() == installed_dropin + b'# my edit\n'
+    out = capsys.readouterr().out
+    for name, copy in ((library.name, library_copy), (drop.name, dropin_copy)):
+        assert 'Replaced %s; your previous copy is at %s if you want to compare.' % (name, copy) in out
+    capsys.readouterr()
+    preload.install(ctx)  # unchanged reinstall: quiet, no new copies
+    assert len(list(library.parent.glob('*.bak-*'))) == 1 and len(list(drop.parent.glob('*.bak-*'))) == 1
+    assert 'Replaced' not in capsys.readouterr().out
+
+
+def test_preload_copy_failure_publishes_nothing(tmp_path, monkeypatch):
+    import preload_bundle as pb
+    _, home, drop, _, commands, restarts, ctx = local_installer(tmp_path, monkeypatch, legacy_only=True)
+    preload.install(ctx)
+    library = home / 'lib/libwmp_openace-compat.so'
+    library.write_bytes(b'local edit')
     previous_dropin = drop.read_bytes()
-    ctx.rollback_backend = NS(blocked=False)
-    commands.clear()
     restarts.clear()
-
-    with pytest.raises(deploy.DeployError, match='^Preload resource changed outside installer:'):
+    monkeypatch.setattr(preload, '_helper', (lambda original: lambda ctx, c, body, sudo=False: original(
+        ctx, c, body.replace('    kept = []', '    kept = []\n    def refuse(*a):\n        raise OSError("read-only")\n    globals()["keep_copy"] = refuse'), sudo))(preload._helper))
+    with pytest.raises(deploy.DeployError, match='read-only'):
         preload.install(ctx)
-
-    assert not ctx.rollback_backend.blocked
-    assert library.read_bytes() == b'local binary with unknown ownership'
-    assert drop.read_bytes() == previous_dropin
-    assert not restarts
-    assert not any('restore_publication(' in command.splitlines()[-1] for command in commands)
+    assert library.read_bytes() == b'local edit' and drop.read_bytes() == previous_dropin
+    assert not list(library.parent.glob('*.bak-*')) and not restarts
 
 
 def test_process_loss_recovery_restores_preload_from_stage_then_restarts(tmp_path,monkeypatch):

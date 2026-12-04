@@ -8,6 +8,11 @@ import re
 import struct
 import subprocess
 
+try:
+    from kept_copy import keep_copy
+except ImportError:  # on the printer kept_copy's source is sent ahead of this module
+    pass
+
 BUNDLE = 'client-preload/openace-compat/screen1113'
 CURRENT_BUNDLE = 'client-preload/unified-screen1113'
 
@@ -505,23 +510,21 @@ def _preload_inventory(libdir, dropin, defaults_paths=None):
     return record
 
 
-def _check_preload_digest(target, row, current, candidate):
-    if current not in (row['installed'], row['previous'], row['original_hash'], candidate):
-        raise ValueError('Preload resource changed outside installer: ' + str(target))
+def _preload_differs(row, current, candidate):
+    """True when the printer's copy is not what WM+ installed (owner rule
+    2026-12-05: keep that copy next to it, then replace it)."""
+    return current not in (row['installed'], row['previous'], row['original_hash'], candidate)
 
 
 def check_screen_ownership(libdir, dropin, defaults_paths, candidate):
     """Check the known sealed library before any other component publishes."""
     target = Path(libdir).absolute() / 'libwmp_openace-compat.so'
-    record = _preload_inventory(libdir, dropin, defaults_paths)
+    _preload_inventory(libdir, dropin, defaults_paths)
     if target.is_symlink() or target.exists() and not target.is_file():
         raise ValueError('Refuse linked preload resource: ' + str(target))
-    row = record['files'].get(str(target))
-    if row is not None:
-        _check_preload_digest(target, row, digest(target) if target.exists() else None, candidate)
 
 
-def _record_preload_targets(stage, targets, libdir, dropin, defaults_paths):
+def _record_preload_targets(stage, targets, libdir, dropin, defaults_paths, differing=None):
     record = _preload_inventory(libdir,dropin,defaults_paths)
     # Adopt retired names in the reserved payload namespace too; the current
     # source list alone cannot describe what an older release installed.
@@ -559,8 +562,8 @@ def _record_preload_targets(stage, targets, libdir, dropin, defaults_paths):
                  'original_hash':None if original is None else hashlib.sha256(original).hexdigest(),
                  'metadata':metadata,'installed':after,'previous':old}
             record['files'][name]=row
-        else:
-            _check_preload_digest(target, row, old, after)
+        elif _preload_differs(row, old, after) and differing is not None:
+            differing.append(target)
         if row['installed']!=after or old!=after:
             row['previous']=old
         row['installed']=after
@@ -614,7 +617,7 @@ def restore_preload_factory(libdir, dropin, defaults_paths=None, dry_run=False):
 
 
 def publish_stage(stage,libdir,dropin,recovery_env=None,start_backend=False,defaults_paths=None,require_guard=False,
-                  *,client,expected_client=None,env_file=CLIENT_ENV_FILE):
+                  *,client,expected_client=None,env_file=CLIENT_ENV_FILE,kept=None):
     import shutil
     stage=Path(stage);libdir=Path(libdir);dropin=Path(dropin)
     journal=stage/'publication.json'
@@ -688,7 +691,13 @@ def publish_stage(stage,libdir,dropin,recovery_env=None,start_backend=False,defa
                % (gate, gate_config, env_file))
     prospective=stage/'prospective-dropin';prospective.write_text(unit+service)
     targets.append((dropin,prospective));rows=[]
-    targets.insert(0,_record_preload_targets(stage,targets,libdir,dropin,defaults_paths))
+    differing=[]
+    targets.insert(0,_record_preload_targets(stage,targets,libdir,dropin,defaults_paths,differing))
+    # Keep every differing copy before the first write; a failure stops here.
+    for target in differing:
+        copy=keep_copy(target,target.read_bytes())
+        if kept is not None:
+            kept.append([target.name,copy])
     for index,(target,source) in enumerate(targets):
         if target.is_symlink() or target.exists() and not target.is_file():raise ValueError('refusing non-regular preload destination: '+str(target))
         backup=None

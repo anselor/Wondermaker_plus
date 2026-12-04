@@ -269,7 +269,9 @@ def _checked(ctx,c,command,**kwargs):
 
 
 def _helper(ctx,c,body,sudo=False):
-    code=Path(preload_bundle.__file__).read_text(encoding='utf-8')+'\n'+body
+    import kept_copy
+    code=(Path(kept_copy.__file__).read_text(encoding='utf-8')+'\n'
+          +Path(preload_bundle.__file__).read_text(encoding='utf-8')+'\n'+body)
     return _checked(ctx,c,'printf %s '+shq(code)+' | python3 -',sudo=sudo)
 
 
@@ -372,8 +374,10 @@ def install(ctx):
         # publication.json. A lost SSH reply still requires recovery from it.
         result = json.loads(_helper(ctx, c, """publication = Path(%r) / 'publication.json'
 try:
-    print(json.dumps(publish_stage(%r,%r,%r,%r,start_backend=%r,defaults_paths=%r,require_guard=True,
-                                   client=%r,expected_client=%r)))
+    kept = []
+    libs = publish_stage(%r,%r,%r,%r,start_backend=%r,defaults_paths=%r,require_guard=True,
+                         client=%r,expected_client=%r,kept=kept)
+    print(json.dumps({'libs': libs, 'kept': kept}))
 except Exception as error:
     if publication.exists() or publication.is_symlink():
         raise
@@ -383,6 +387,9 @@ except Exception as error:
         if isinstance(result, dict) and 'refused_before_publication' in result:
             publication_attempted = False
             raise ctx.DeployError(result['refused_before_publication'])
+        import kept_copy
+        for name, copy in result.get('kept', []):
+            print(kept_copy.message(name, copy))
         restart_attempted=True
         _restart(ctx,c,repair_markers=True)
         if screen_selected and location==preload_bundle.CURRENT_BUNDLE and getattr(ctx, 'preload_backend_ready', True):
