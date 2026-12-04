@@ -39,9 +39,12 @@ def load(raw, allowed):
 
 
 def install(value, name, before, after, owner, known, metadata=None):
+    """Record the new installed bytes. True when the printer's copy is not
+    what WM+ installed there: the caller keeps that copy before replacing it."""
     if owner not in OWNERS:
         raise ValueError('Unknown helper owner')
     row = value['files'].get(name)
+    changed = False
     if row is None:
         legacy = before is not None and digest(before) in known.get(name, [])
         original = None if legacy else before
@@ -50,11 +53,12 @@ def install(value, name, before, after, owner, known, metadata=None):
                'previous': digest(before), 'owners': [], 'provenance': 'legacy-wmp' if legacy else 'absent' if before is None else 'preexisting'}
         value['files'][name] = row
     elif digest(before) not in (row['installed'], row['previous'], row['original_hash'], digest(after)):
-        raise ValueError('Owned helper changed outside installer: ' + name)
+        changed = True
     if row['installed'] != digest(after) or digest(before) != digest(after):
         row['previous'] = digest(before)
     row['installed'] = digest(after)
     row['owners'] = sorted(set(row['owners']) | {owner})
+    return changed
 
 
 def removal(value, owner, current):

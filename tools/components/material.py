@@ -10,6 +10,7 @@ import uuid
 import json
 import stat
 import file_ownership
+import kept_copy
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, "klipper_extras")
@@ -215,6 +216,8 @@ def install(ctx, include_recovery=False, install_config=True, owner='material'):
     changes = []
     published = []
     temporary = []
+    differing = []
+    kept = []
     try:
         inventory_path = posixpath.join(posixpath.dirname(extra), file_ownership.FILENAME)
         inventory_before, catalog, _, inventory = _load_inventory(sftp, inventory_path)
@@ -236,8 +239,8 @@ def install(ctx, include_recovery=False, install_config=True, owner='material'):
                 metadata={'mode':info.st_mode & 0o777,'uid':info.st_uid,'gid':info.st_gid}
             with open(os.path.join(SRC, name), "rb") as stream:
                 content = stream.read()
-            if name.endswith('.py'):
-                file_ownership.install(inventory, name, previous, content, owner, catalog, metadata)
+            if name.endswith('.py') and file_ownership.install(inventory, name, previous, content, owner, catalog, metadata):
+                differing.append((name, destination, previous))
             if previous == content:
                 continue
             staged = destination + ".wmp-upload-" + token
@@ -266,6 +269,10 @@ def install(ctx, include_recovery=False, install_config=True, owner='material'):
             info=sftp.stat(inventory_path) if inventory_before is not None and hasattr(sftp,'stat') else None
             metadata={'mode':info.st_mode & 0o777,'uid':info.st_uid,'gid':info.st_gid} if info else None
             changes.insert(0, (inventory_path, staged, backup, inventory_before, inventory_content, metadata))
+        # A helper that is not what WM+ installed is kept next to it first;
+        # a copy that cannot be saved stops here, before any publication.
+        for name, destination, previous in differing:
+            kept.append((name, kept_copy.keep_copy_sftp(sftp, destination, previous)))
         for change in changes:
             destination, staged, _, previous, content = change[:5]
             if _read(sftp, destination) != previous:
@@ -292,6 +299,8 @@ def install(ctx, include_recovery=False, install_config=True, owner='material'):
                 if error.errno != errno.ENOENT:
                     raise
     print("Installed material helpers; preserved existing configuration and filament data")
+    for name, copy in kept:
+        print(kept_copy.message(name, copy))
     return published
 
 

@@ -408,3 +408,39 @@ def test_repeated_helper_release_does_not_republish_inventory(tmp_path):
     publications = sftp.publications
     material.release_helpers(ctx,'material')
     assert sftp.publications == publications
+
+
+def test_edited_helper_is_replaced_and_its_copy_named(tmp_path, capsys):
+    """Owner rule (2026-12-05): a WM+ extra that is not what WM+ installed is
+    kept next to it as <name>.bak-<UTC>, then replaced."""
+    ctx, sftp, extra, _ = setup(tmp_path, existing=False)
+    material.install(ctx)
+    target = sftp.path(extra).with_name('wmp_xy_homing.py')
+    target.write_bytes(target.read_bytes() + b'\n# my edit\n')
+    edited = target.read_bytes()
+    capsys.readouterr()
+    material.install(ctx)
+    assert target.read_bytes() == (Path(material.SRC) / 'wmp_xy_homing.py').read_bytes()
+    [copy] = list(target.parent.glob('wmp_xy_homing.py.bak-*'))
+    assert copy.read_bytes() == edited
+    out = capsys.readouterr().out
+    assert ('Replaced wmp_xy_homing.py; your previous copy is at %s if you want to compare.'
+            % ('/' + str(copy.relative_to(tmp_path)))) in out
+    capsys.readouterr()
+    material.install(ctx)  # unchanged reinstall: quiet, no new copy
+    assert len(list(target.parent.glob('*.bak-*'))) == 1
+    assert 'Replaced' not in capsys.readouterr().out
+
+
+def test_helper_copy_failure_publishes_nothing(tmp_path, monkeypatch):
+    ctx, sftp, extra, _ = setup(tmp_path, existing=False)
+    material.install(ctx)
+    target = sftp.path(extra).with_name('wmp_xy_homing.py')
+    target.write_bytes(b'# my edit\n')
+    before, published = snapshot(tmp_path), sftp.publications
+    def refuse(*args, **kwargs):
+        raise OSError('read-only')
+    monkeypatch.setattr(material.kept_copy, 'keep_copy_sftp', refuse)
+    with pytest.raises(OSError, match='read-only'):
+        material.install(ctx)
+    assert snapshot(tmp_path) == before and sftp.publications == published
