@@ -509,3 +509,17 @@ def test_printer_config_paths_stay_posix_with_a_windows_drive(monkeypatch):
     assert seen==list(files)
     assert parser.has_section('printer') and parser.has_section('gcode_macro A')
 
+
+def test_build_id_hashes_posix_relative_paths(tmp_path,monkeypatch):
+    from pathlib import PurePosixPath,PureWindowsPath
+    spec=importlib.util.spec_from_file_location('wmp_build_id',ROOT/'client-preload/unified-ui/native/build_id.py')
+    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    assert module.path_key(PureWindowsPath('client-preload\\unified-ui\\a.hpp'))==module.path_key(PurePosixPath('client-preload/unified-ui/a.hpp'))==b'client-preload/unified-ui/a.hpp'
+    source=tmp_path/'client-preload/unified-ui/native';source.mkdir(parents=True)
+    (tmp_path/'client-preload/openace-compat').mkdir()
+    (tmp_path/'client-preload/openace-compat/wmp_openace_compat.c').write_text('int a;\n')
+    (source/'view.hpp').write_text('#pragma once\n')
+    posix=module.build_id(tmp_path)
+    original=module.path_key
+    monkeypatch.setattr(module,'path_key',lambda relative:original(PureWindowsPath(*relative.parts)))
+    assert module.build_id(tmp_path)==posix

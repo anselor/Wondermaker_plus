@@ -550,7 +550,7 @@ except Exception as error:
     baselines = {name: (root / name).read_text(encoding='utf-8') for name in bundle.CONFIG_BASELINES}
     if action in ('remove-plan', 'material-remove-plan'):
         baselines[config_factory.CATALOG] = (root/config_factory.CATALOG).read_text(encoding='utf-8')
-        baselines.update({str(path.relative_to(root)): path.read_text(encoding='utf-8')
+        baselines.update({path.relative_to(root).as_posix(): path.read_text(encoding='utf-8')
                           for path in (root/'config/stock').glob('*') if path.suffix in ('.cfg','.conf')})
     return script + '''with tempfile.TemporaryDirectory(prefix='wmp-config-plan-') as temporary:
     root = pathlib.Path(temporary)
