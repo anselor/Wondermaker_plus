@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 
 import touchscreen_transaction as transaction
 import touchscreen_settings as settings
+from kept_copy import keep_copy
 
 
 class Ports:
@@ -227,8 +228,9 @@ def factory_candidate(previous, receipt, generation):
         if row['path'] in rows:
             old = rows[row['path']]
             expected = old['before'] if previous['state']=='restored' else old['after']
-            if row['before'] != expected:
-                raise ValueError('Touchscreen resource changed between updates: ' + row['path'])
+            # A copy that differs from what WM+ installed was kept beside it
+            # before this update (differing_files); the original stays the
+            # factory original.
             rows[row['path']]['after'] = copy.deepcopy(row['after'])
         else:
             rows[row['path']] = copy.deepcopy(row)
@@ -249,6 +251,22 @@ def factory_candidate(previous, receipt, generation):
     if previous['camera'].get('fixer_policy') != 'preserve' and camera.get('fixer_policy')=='preserve':
         camera['fixer_policy'] = previous['camera']['fixer_policy']
     return candidate
+
+
+def differing_files(previous, receipt):
+    """Paths whose printer copy is not what WM+ installed there last."""
+    if previous is None:
+        return []
+    rows = {row['path']: row for row in previous['files']}
+    result = []
+    for row in receipt['files']:
+        old = rows.get(row['path'])
+        if old is None:
+            continue
+        expected = old['before'] if previous['state'] == 'restored' else old['after']
+        if row['before'] is not None and row['before'] != expected:
+            result.append(row)
+    return result
 
 
 def _factory_read(path):
@@ -356,6 +374,10 @@ def execute(action, source, journal):
             tx.receipt['factory_before'] = _factory_read(directory/'factory-baseline')
             # Validate update continuity before writing any live resource.
             factory_candidate(tx.receipt['factory_before'], tx.receipt, journal.name)
+            # Owner rule (2026-12-05): keep every differing copy beside its file
+            # before the first write; a copy that cannot be saved stops here.
+            kept = [[Path(row['path']).name, keep_copy(row['path'], bytes.fromhex(row['before']['data']))]
+                    for row in differing_files(tx.receipt['factory_before'], tx.receipt)]
             tx.save()
             transaction.atomic(directory/'factory-pending', json.dumps({'journal':journal.name}).encode())
             try:
@@ -390,4 +412,7 @@ def execute(action, source, journal):
             tx.restore()
         else:
             raise ValueError('Unknown touchscreen transaction action')
-        return {'state': tx.receipt['state'], 'journal': str(journal)}
+        result = {'state': tx.receipt['state'], 'journal': str(journal)}
+        if action == 'install':
+            result['kept'] = kept
+        return result

@@ -86,3 +86,55 @@ def legacy_fixture(tmp_path):
     return directory,ports,root,site,original
 
 
+
+
+def test_edited_touchscreen_file_is_kept_then_replaced(tmp_path):
+    """Owner rule (2026-12-05): an update over a WM+ touchscreen file that is
+    not what WM+ installed keeps a copy beside it and replaces it; the factory
+    original stays the one recorded at the first install."""
+    import kept_copy
+    first, api, services, directory, original, _, _ = fixture(tmp_path, True)
+    first.receipt['factory_before'] = None
+    first.save(); first.install(); runtime.commit_factory(tmp_path, first)
+    baseline = json.loads((tmp_path/'factory-baseline').read_text())
+    (directory/'screen.py').write_bytes(b'operator edit')
+    second = tx.Transaction(tmp_path/'second.json', services, api)
+    second.prepare([(directory/'screen.py', b'screen version two', 0o755),
+                    (directory/'nginx', b'candidate nginx', 0o644)])
+    second.receipt['factory_before'] = copy.deepcopy(baseline)
+    runtime.factory_candidate(baseline, second.receipt, 'second.json')  # no refusal
+    differing = runtime.differing_files(baseline, second.receipt)
+    assert [row['path'] for row in differing] == [str((directory/'screen.py').absolute())]
+    kept = [kept_copy.keep_copy(row['path'], bytes.fromhex(row['before']['data'])) for row in differing]
+    second.save(); second.install(); runtime.commit_factory(tmp_path, second)
+    assert (directory/'screen.py').read_bytes() == b'screen version two'
+    assert [open(path, 'rb').read() for path in kept] == [b'operator edit']
+    # Explicit removal still restores the first install's originals.
+    tx.Transaction(tmp_path/'factory-baseline', services, api).restore()
+    assert {p.name: tx.snapshot(p) for p in directory.iterdir() if '.bak-' not in p.name} == original
+
+
+def test_unchanged_touchscreen_update_keeps_nothing(tmp_path):
+    first, api, services, directory, _, _, _ = fixture(tmp_path, True)
+    first.receipt['factory_before'] = None
+    first.save(); first.install(); runtime.commit_factory(tmp_path, first)
+    baseline = json.loads((tmp_path/'factory-baseline').read_text())
+    second = tx.Transaction(tmp_path/'second.json', services, api)
+    second.prepare([(directory/'screen.py', b'screen version two', 0o755)])
+    assert runtime.differing_files(baseline, second.receipt) == []
+
+
+def test_touchscreen_install_prints_each_kept_copy(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from components import touchscreen
+    import preflight
+    monkeypatch.setattr(touchscreen, 'upload', lambda client: '/tmp/stage')
+    journal = []
+    def code(action, source, path):
+        journal.append(path); return action
+    monkeypatch.setattr(touchscreen, 'transaction_code', code)
+    copy_path = '/opt/wondermaker_plus/wmp_screen.py.bak-20261205T010203Z'
+    monkeypatch.setattr(preflight, 'remote', lambda ctx, code, **kw: touchscreen.RESULT_MARKER + json.dumps(
+        {'state': 'applied', 'journal': journal[-1], 'kept': [['wmp_screen.py', copy_path]]}))
+    touchscreen.install(SimpleNamespace(ssh=lambda: None, DeployError=RuntimeError))
+    assert ('Replaced wmp_screen.py; your previous copy is at %s if you want to compare.' % copy_path) in capsys.readouterr().out

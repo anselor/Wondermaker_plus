@@ -149,7 +149,7 @@ def transaction_result(output):
 
 def transaction_code(action, source, journal):
     modules = {name: (Path(ROOT)/'tools'/(name+'.py')).read_text(encoding='utf-8')
-               for name in ('touchscreen_settings', 'touchscreen_transaction', 'touchscreen_runtime')}
+               for name in ('kept_copy', 'touchscreen_settings', 'touchscreen_transaction', 'touchscreen_runtime')}
     return """import json, sys, types
 for name, source in %r.items():
     module = types.ModuleType(name)
@@ -172,6 +172,9 @@ def install(ctx):
         raise ctx.DeployError('Touchscreen installation failed or its outcome is unknown; journal path (if created) '+journal+': '+str(error)) from error
     if result.get('state') != 'applied' or result.get('journal') != journal:
         raise ctx.DeployError('Touchscreen activation unconfirmed; inspect '+journal)
+    import kept_copy
+    for name, copy in result.get('kept') or []:
+        print(kept_copy.message(name, copy))
     return receipt
 
 
