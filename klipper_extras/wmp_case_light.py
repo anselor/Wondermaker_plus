@@ -3,6 +3,10 @@
 The stock light is active-high GPIO76. The companion screen preload routes
 explicit light choices through SET_PIN. SAVE_VARIABLE persists the preference;
 automatic GPIO writes never change it.
+
+Other features can request an attention signal. While requested, the light is
+toggled away from its resting state in ATTENTION_PATTERN and returns to the
+normal policy on release. The signal has its own saved on/off setting.
 """
 import configparser
 import logging
@@ -12,7 +16,10 @@ LIGHT_VALUE_PATH = '/sys/class/gpio/gpio76/value'
 BACKLIGHT_PATH = '/sys/class/backlight/backlight/brightness'
 SCREEN_CONFIG_PATH = '/home/t13dp/printer_data/config/tmt1.ini'
 PREFERENCE_VARIABLE = 'wmp_case_light_enabled'
+ATTENTION_VARIABLE = 'wmp_case_light_attention'
 POLL_SECONDS = 0.5
+# (opposite of the resting state, seconds): two half-second toggles, then rest.
+ATTENTION_PATTERN = ((True, 0.5), (False, 0.5), (True, 0.5), (False, 1.0))
 
 
 class CaseLight:
@@ -24,6 +31,11 @@ class CaseLight:
         self.finished_at = None
         self.last_error = None
         self.timer = self.reactor.register_timer(self._tick)
+        self.attention_enabled = True
+        self.attention_usable = True
+        self.attention_owners = set()
+        self.attention_step = None  # Index into ATTENTION_PATTERN while signalling.
+        self.attention_timer = self.reactor.register_timer(self._attention_tick)
         self.printer.register_event_handler('klippy:ready', self._ready)
         self.printer.lookup_object('webhooks').register_endpoint(
             'wmp_case_light/set', self._web_set_preference)
@@ -37,6 +49,8 @@ class CaseLight:
         gcode.register_command('_WMP_CASE_LIGHT_TOGGLE', self.cmd_toggle)
         gcode.register_command('_WMP_CASE_LIGHT_PRINT_START', self.cmd_print_start)
         gcode.register_command('_WMP_CASE_LIGHT_PRINT_END', self.cmd_print_end)
+        gcode.register_command('SET_CASE_LIGHT_ATTENTION', self.cmd_attention,
+                               desc='Enable or disable the case-light attention signal')
 
     @staticmethod
     def _read_bit(path):
@@ -69,6 +83,72 @@ class CaseLight:
         saver.cmd_SAVE_VARIABLE(command)
         self.enabled = bool(enabled)
 
+    def _load_attention(self):
+        self.attention_usable = False
+        variables = self.printer.lookup_object('save_variables').get_status(
+            self.reactor.monotonic())['variables']
+        value = variables.get(ATTENTION_VARIABLE, True)
+        if type(value) is not bool:
+            raise ValueError('Saved case-light attention setting must be True or False')
+        self.attention_enabled = value
+        self.attention_usable = True
+
+    def _attention_opposite(self):
+        return self.attention_step is not None and ATTENTION_PATTERN[self.attention_step][0]
+
+    def _attention_sync(self, eventtime):
+        """Start or stop the pattern to match the owners and the saved setting.
+
+        The pattern never starts before the light preference is known: on a
+        first installation that preference is adopted from the GPIO level.
+        """
+        # An open door acknowledges the request, including one already open
+        # when it arrives. Closing the door must not restart an old signal.
+        if self._door_open(eventtime):
+            self.attention_owners.clear()
+        wanted = (bool(self.attention_owners) and self.attention_usable
+                  and self.attention_enabled and self.enabled is not None)
+        if wanted and self.attention_step is None:
+            self.attention_step = 0
+            self.reactor.update_timer(self.attention_timer,
+                                      eventtime + ATTENTION_PATTERN[0][1])
+            self._apply(eventtime)
+        elif not wanted and self.attention_step is not None:
+            self.attention_step = None
+            self.reactor.update_timer(self.attention_timer, self.reactor.NEVER)
+            self._apply(eventtime)
+
+    def _attention_update(self):
+        # A setting that cannot be read stops the pattern; it never keeps one running.
+        self._automatic(self._load_attention, clear=False)
+        self._automatic(lambda: self._attention_sync(self.reactor.monotonic()), clear=False)
+
+    def _attention_tick(self, eventtime):
+        if self.attention_step is None:
+            return self.reactor.NEVER
+        self.attention_step = (self.attention_step + 1) % len(ATTENTION_PATTERN)
+        self._automatic(lambda: self._apply(eventtime), clear=False)
+        return eventtime + ATTENTION_PATTERN[self.attention_step][1]
+
+    def request_attention(self, owner):
+        self.attention_owners.add(owner)
+        self._attention_update()
+
+    def release_attention(self, owner):
+        self.attention_owners.discard(owner)
+        self._attention_update()
+
+    def cmd_attention(self, gcmd):
+        enabled = bool(gcmd.get_int('ENABLE', minval=0, maxval=1))
+        try:
+            saver = self.printer.lookup_object('save_variables')
+            command = self.gcode.create_gcode_command('SAVE_VARIABLE', 'SAVE_VARIABLE', {
+                'VARIABLE': ATTENTION_VARIABLE, 'VALUE': repr(enabled)})
+            saver.cmd_SAVE_VARIABLE(command)
+        except (OSError, ValueError, self.printer.command_error) as error:
+            raise gcmd.error('Case-light attention setting unavailable: %s' % error)
+        self._attention_update()
+
     def _screen_on(self):
         with open(BACKLIGHT_PATH) as stream:
             value = int(stream.read().strip())
@@ -98,6 +178,11 @@ class CaseLight:
         self.print_active = active
 
     def _desired(self, eventtime, waking=False):
+        recovery = self.printer.lookup_object('wmp_recovery', None)
+        calibration = getattr(recovery, 'calibration', None)
+        if calibration is not None and (calibration.active
+                                       or calibration.probe_editor.busy()):
+            return 1
         if not self.enabled:
             return 0
         if self.print_active or waking or self._screen_on():
@@ -105,8 +190,17 @@ class CaseLight:
         return int(self.finished_at is not None
                    and eventtime < self.finished_at + self._screen_delay())
 
+    def _door_open(self, eventtime):
+        for name in ('Door_button1', 'Door_button2'):
+            button = self.printer.lookup_object('gcode_button ' + name, None)
+            if button is not None and button.get_status(eventtime).get('state') == 'RELEASED':
+                return True
+        return False
+
     def _apply(self, eventtime, waking=False):
         value = self._desired(eventtime, waking=waking)
+        if self._attention_opposite():
+            value = 1 - value
         # Do not export, reset, or recreate GPIOs owned by the stock screen.
         with open(LIGHT_VALUE_PATH, 'r+') as stream:
             current = stream.read().strip()
@@ -116,10 +210,13 @@ class CaseLight:
                 stream.seek(0)
                 stream.write(str(value))
 
-    def _automatic(self, callback):
+    def _automatic(self, callback, clear=True):
+        # Attention paths pass clear=False: their success says nothing about
+        # the policy tick, so it must not reset that tick's error reporting.
         try:
             callback()
-            self.last_error = None
+            if clear:
+                self.last_error = None
         except (OSError, ValueError, configparser.Error, self.printer.command_error) as error:
             message = str(error)
             if message != self.last_error:
@@ -128,11 +225,15 @@ class CaseLight:
 
     def _ready(self):
         self.reactor.update_timer(self.timer, self.reactor.NOW)
+        # A malformed attention setting must not stop the normal light policy,
+        # so it is read here and on each request, never in the policy tick.
+        self._automatic(self._load_attention, clear=False)
 
     def _tick(self, eventtime):
         def update():
             self._load_preference()
             self._update_print(eventtime)
+            self._attention_sync(eventtime)
             self._apply(eventtime)
         self._automatic(update)
         return eventtime + POLL_SECONDS
@@ -144,7 +245,9 @@ class CaseLight:
             value = None
         return {'value': value, 'available': value is not None,
                 'enabled': self.enabled, 'print_active': self.print_active,
-                'policy_version': 2, 'last_error': self.last_error}
+                'policy_version': 2, 'last_error': self.last_error,
+                'attention_enabled': self.attention_enabled and self.attention_usable,
+                'attention_active': self.attention_step is not None}
 
     def _set_preference(self, gcmd, toggle=False):
         value = None if toggle else gcmd.get_float('VALUE', minval=0., maxval=1.)

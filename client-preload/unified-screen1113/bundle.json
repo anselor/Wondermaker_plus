@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "scope": "reviewed-delivery",
+  "profile": {
+    "firmware": "1.1.13",
+    "sha256": "b60c96c5caf980a127a3d284e5ac98e799dfd79691cb1a52aafd06fd818c4715",
+    "size": 61340216
+  },
+  "artifact": {
+    "file": "screen.so",
+    "sha256": "f403742c270764b65c7925e2bb66963602ea7e3e18a4c9d77cfec2e11aea27fe",
+    "size": 3488448,
+    "machine": "AArch64",
+    "nodelete": true,
+    "needed": [
+      "libc.so.6",
+      "libdl.so.2",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "libpthread.so.0",
+      "libstdc++.so.6"
+    ]
+  },
+  "legacy_c_sha256": "6f5dc98cc32612212c6419694296c7dc63329f79c3d6ea226a211b6c2ff13799",
+  "source_manifest_sha256": "96cc6ff4a6c9b4305fa2b23c4d6d0b88f31dc22e258d2cd2762fb5dc0a64f723",
+  "source_archive_sha256": "ec7306ef1e32c16d131ed1cd0a5af7b41b73a60173ca400f089670d4d875cb8c"
+}

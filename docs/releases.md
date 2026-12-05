@@ -19,6 +19,157 @@ component support and distinguish local tests from printer validation.
 Do not assume the moving `main` branch supports your installed firmware.
 Choose the corresponding tag and keep local connection details in ignored `.env`.
 
+## R4 bed clearance update
+
+On standalone System 1.1.13, a missed bottom Z switch can offer **Raise bed for
+clearance**. A **ZRU-C016 Platform lowering error** still shuts down Klipper.
+Choose **Restart** to review a guarded lift after Klipper is ready.
+
+The lift confirmation warns that Z is unhomed, asks you to verify clearance,
+and tells you to keep hands clear, watch the bed, and be ready to tap **Stop**.
+The first lift after a stall is limited to 25 mm. A separate confirmation
+continues toward 150 mm. Clear the obstruction after motion stops, then choose
+**Home Z** before resuming normal movement. During the lift, use the large red
+**STOP** button below the progress text. The bed stops at the next guarded
+segment boundary. If the probe already reads as triggered before a segment,
+inspect the nozzle and plate, then choose **Retry Lift** when clear.
+
+Backend and touchscreen replay and ARM package checks passed offline.
+Physical stall response, probe stopping and overshoot, and rehoming are
+pending standalone printer verification.
+
+## R4 refinement update — 24 November 2026
+
+This follow-up targets vendor System **1.1.13** on the moving
+`fw-1.1.13/r4` branch, after `ab18e32`. It does not create or move a release tag.
+R4 stays untagged while user feedback is collected. After this update, R4 takes
+critical bug fixes only; other fixes and enhancements move to R5.
+
+- **Finish and Cancel positioning:** lower toward physical **Z125 mm**, with a
+  **50 mm minimum drop**, capped at the bottom endstop. Both values are
+  user-configurable. After confirmed clearance, park a confirmed attached head
+  beside the left scrubber. Finish retains its wipe; Cancel adds no extrusion,
+  wipe, pickup or homing. Cancelling before SD execution adds no cleanup motion.
+  Explicit overrides survive upgrades; custom legacy fixed drops remain fixed.
+- **Filament appearance:** add Standard, Translucent, Gradient and Co-extrusion
+  classifications without changing material recipes, temperatures or load state.
+  Translucent swatches use a smoothly clipped checkerboard. Gradient and
+  Co-extrusion retain the primary solid colour in R4; multiple colours and
+  gradient/radial rendering remain R5 work.
+- **Progress:** group small actions under major phases, showing homing,
+  positioning, temperatures and probe counts as additional detail. Normal
+  filament service, complete print preparation and recovery use at most six
+  major rows. Scrub preparation shows homing and keeps Prepare active until
+  pickup begins. Stop controls and existing safe cancellation boundaries remain.
+- **Filament-used accounting:** sample the outgoing extruder and rebase the
+  incoming E coordinate at tool activation. This fixes the retained stock
+  counter jumping backward across physical heads; unsupported dispatchers are
+  left unchanged. It does not change motor scheduling, pressure advance or input
+  shaping.
+- **Native UI and lighting:** attach the Home filament panel before its first
+  paint and skip the stock filament-only refresh work. Put WonderMaker+ first
+  in About, showing the installed tag or branch/commit. Force the chamber light
+  on during calibration without changing its saved preference; an open door
+  acknowledges attention blinking.
+- **Compatibility:** preserve the reviewed recovery contract for the revised
+  finish helpers, alongside configuration/tuning preservation on upgrade.
+
+For persistent and temporary bed-position overrides, see the
+[configuration guide](../config/README.md#startup-print-end-and-cooling).
+
+### Validation and known limits
+
+The exact reviewed native artifact was installed and verified with Klipper
+Ready and the GUI/status bridge synchronized. User tuning and filament
+identities were preserved. Attended checks covered bed clearance/parking,
+filament progress and native Stop before retraction, scrub preparation and
+cancellation before offset measurement, and a two-head Vehicles first layer.
+At the black-to-red change, E changed from **336.48 mm to 0** while total usage
+stayed **336.48 mm**; subsequent red extrusion increased the total correctly.
+The test was stopped, with heaters off and the head parked at physical Z125.
+
+The candidate's final regression and package checks are recorded in the
+[refinement release validation](validation/r4-refinement-release-2026-11-24.md).
+These checks do not claim that every material, naturally occurring gauge
+fault, first-run setup or legacy-permission installation was tested physically.
+
+**Still under investigation:** intermittent extrusion/Z timing symptoms,
+print stuttering/CPU attribution and the isolated USB-hub disconnect. This
+update does not claim to resolve those causes. The 60 MB Vehicles file spent
+about **92 seconds** in visible file preparation before preheat; showing
+progress does not eliminate that processing cost. PETG unload, uncommon
+calibration/re-check outcomes and the guarded pre-home clearance retain their
+separate acceptance scope.
+
+Existing R4 users can update using the idle-printer commands in the next
+section. The earlier branch-update validation below describes its original
+snapshot; this follow-up adds scrub detail and normal-cancel parking.
+
+## R4 branch update — 24 November 2026
+
+This update targets vendor System **1.1.13** on the moving
+`fw-1.1.13/r4` branch. It does not move an existing release tag.
+
+- **Cooperative Stop:** request-bound cancellation for homing, tool and filament
+  service, identification, calibration, Resume and power-loss recovery. Stop is
+  observed at owned safe boundaries. An admitted lock/unlock and dock back-off
+  finishes before cancellation; existing Z holding is preserved.
+- **Calibration results:** save completed calibration types before starting the
+  next type, discard incomplete results on cancellation, and report confirmed
+  Stop locations and expected save/restart progress honestly.
+- **Print startup:** show file processing and byte progress before heating or
+  homing, allow Stop during pending file processing, and prevent stale scan work
+  from dispatching a retired start. Reduce repeated scan parsing and retain
+  filament telemetry when optional detail queries fail.
+- **Filament controls:** replace unsupported stock special-colour swatches with
+  ten ordered colour families, each with six large solid-colour choices. Centre
+  radio indicators and use the same material/profile nozzle target for standalone
+  Load and Unload. Mixed-material load transition policy remains separate;
+  openACE-owned service stays delegated to that backend.
+- **Consistency and upgrades:** align progress titles with header actions and
+  repair the narrowly identified legacy recovery-marker read permission problem.
+
+The candidate has been installed on the local printer with configuration and
+saved tuning preserved. Representative attended cancellation and completed-type
+save checks are recorded in [the consolidated validation](validation/early-stop-consolidated-plan-2026-11-23.md).
+The Vehicles touchscreen start displayed file-processing progress and its native
+Stop cancelled before SD execution, heating or homing. The final colour picker
+was checked on-device and approved by the user.
+
+All 6,914 regression cases are covered by passing executions across the main
+run and the corrected collection/module check. Exact results are recorded in
+[the release validation](validation/r4-backlog-release-2026-11-24.md).
+Host tests and representative live tests are distinguished there; a complete
+first-run setup, naturally occurring gauge disagreement, and every material's
+physical unload behavior are not claimed as hardware-tested.
+
+**Still under investigation:** intermittent extrusion/Z timing symptoms and
+print stuttering/CPU attribution. This update does not claim their cause has
+been found or fixed. Gauge repeatability and the conditional pre-home dock
+clearance retain their separately scoped verification items. Normal-cancel
+parking off the bed remains separate work.
+
+For an existing clean R4 checkout, update while the printer is idle:
+
+```bash
+git fetch origin
+git switch fw-1.1.13/r4
+git pull --ff-only origin fw-1.1.13/r4
+uv run --with paramiko --with jinja2 python tools/deploy.py install all
+```
+
+### Follow-up: deferred filament-service homing
+
+Fixes Load/Unload or tool service rejecting its own X/Y homing after the
+admitting command has returned. This was exposed by filament loading with
+unhomed axes after a completed print. Homing keeps the executing service's
+validated actor/session/generation ownership instead of acquiring a competing
+standalone Home attempt. Stale, unrelated and cancelled service contexts retain
+their checks. The original homing commands and native screen binary are unchanged.
+
+[Regression and installation evidence](validation/service-owned-homing-2026-11-24.md)
+records the deferred callback tests and affected material/motion checks.
+
 ## fw-1.1.12-r1 — touchscreen rendering fix
 
 This release fixes a blank interactive touchscreen when JPEG snapshots and touch
@@ -102,7 +253,7 @@ From an existing checkout with a clean working tree:
 git fetch origin --tags
 git switch --detach fw-1.1.13-r1
 uv run --with paramiko python tools/deploy.py install all --preflight-only
-uv run --with paramiko python tools/deploy.py install all
+uv run --with paramiko --with jinja2 python tools/deploy.py install all
 uv run --with paramiko python tools/deploy.py status
 ```
 

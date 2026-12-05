@@ -3,11 +3,18 @@
 `config/live/` contains the WM+ configuration you can install.
 `config/stock/` contains the vendor baseline used to compare it. The current
 baseline is **System 1.1.13** and requires that firmware's calibration modules.
-It has passed local checks; printer testing for 1.1.13 is still pending.
 
 Your printer's calibration and hardware identifiers stay on your printer.
 The repository contains sanitized reference files, not another machine's
 calibration to copy.
+
+## XY homing
+
+Y homing first establishes front clearance, then homes X. The carriage moves
+10 mm away from the X-home corner before establishing a new slow Y reference and checking it with two more contacts.
+Each contact follows a 5 mm backoff. A sensor that does not clear or inconsistent
+contact positions stop homing; another explicit home can retry. Requesting Y
+homing therefore also homes X. This sequence does not select or change a head.
 
 ## Install and compare
 
@@ -19,8 +26,34 @@ uv run --with paramiko --with jinja2 python tools/deploy.py install config prelo
 uv run --with paramiko --with jinja2 python tools/deploy.py install config preload
 ```
 
-Full installation copies the required `klipper_extras/wmp_recovery.py` and
-`klipper_extras/wmp_case_light.py` helpers into Klipper's extras directory, backs
+For the **unified screen delivery package**, installation preserves the original
+configuration files and adds `wmp-screen-runtime.cfg` as a managed behavior layer.
+Preflight reviews the actual include tree; publication checks that its files and
+wildcard matches have not changed. It installs all required backend helpers
+before enabling their configuration, including when only `config` is selected.
+Configuration writes retain backups and a journal. A confirmed configuration
+rollback also restores the helper versions; an unknown publication outcome keeps
+the matching new helpers and stops without restarting. Inspect the reported
+backups before restarting after an interrupted installation.
+
+New configuration journals retain both `.before` and `.after` bytes. Internal
+recovery tooling can explicitly request
+`reconcile_screen_config.remote_script(..., action='recover', backup=...)`
+without reconstructing a plan from the current checkout. This route accepts only
+interrupted journals, validates their retained evidence and refuses concurrent
+configuration edits. It restores only the two configuration files; it does not
+restore helpers, restart services or approve printer operation. Coordinate those
+steps with the installation journal. Older backups without candidate bytes still
+require the original reviewed installation plan. This is not factory-reset or
+topology-change recovery.
+
+The unified package requires SSH and does not accept `--config-only` or `--files`.
+Its release qualification is tracked in
+[the standalone checklist](../docs/ui/standalone-completion.md); a
+packaging-control-only export is not a released screen installer.
+
+For the **historical configuration installer**, full installation copies the required `klipper_extras/wmp_identification.py`,
+`klipper_extras/wmp_recovery.py`, and `klipper_extras/wmp_case_light.py` helpers into Klipper's extras directory, backs
 up and uploads changed configuration, and restarts Klipper. The recovery helper
 establishes Z at the bottom before unreferenced tool pickup; the light helper
 exposes the stock case light to G-code.
@@ -87,10 +120,15 @@ are safe. Normal Klipper startup validation and motion/heating tests still apply
 | Filament settings in `tmt1.ini` | Runtime file is excluded |
 | Backups and recovery state | Runtime files and existing WM+ backups are excluded |
 
-The repository owns the body of `printer.cfg`, above `SAVE_CONFIG`.
+The historical installer treats the body of `printer.cfg`, above `SAVE_CONFIG`, as repository-owned.
 Comparison ignores the printer-owned block. Upload joins the new body with the
 printer's existing block. Set input-shaper values using
 [the resonance tools](../utils/README.md), not a reference copy of `printer.cfg`.
+
+The unified package does not replace that body. It adds one marked include before
+`SAVE_CONFIG`; custom hardware settings, tuning, and custom macros remain in their
+original files. Managed behavior overrides only its named commands and sensor
+callbacks. Existing filament metadata and loaded-state files are preserved.
 
 Earlier Git history contains one machine's calibration and identifiers. If creating
 a sanitized public history, start from the current tree rather than assuming that
@@ -156,17 +194,46 @@ Firmware 1.1.13's collision monitor remains enabled around tool-alignment probin
 
 ### Filament loading and unloading
 
+Standalone filament settings include an **Appearance** selector: Standard,
+Translucent, Gradient and Co-extrusion. Existing profiles default to Standard.
+Translucent uses a subtle checkerboard swatch. In R4, Gradient and Co-extrusion
+save the classification but still display the primary solid colour; additional
+colours and blended/radial rendering are deferred. Appearance is cosmetic: it
+does not change material, temperatures, physical load state or recipe admission.
+The primary `color: #RRGGBB` stays compatible with Orca. Optional profile key
+`appearance` accepts `standard`, `translucent`, `gradient` or `co-extrusion`.
+
 Use **Load** on the screen to feed inserted filament. The insertion sensor reports
 that filament is present rather than starting a second automatic load/purge cycle.
 
-Load and unload moves require homed X, Y, and Z. During a running print, pause
-first. The service move raises clearance by up to 5 mm within Z travel, exits
-along X, and travels along the left side to X-13 Y80. Paused runout changes remain
-supported.
+Managed load/unload homes only X/Y when needed and mounts the selected head
+before moving to the purge position. It does not home or move Z. During a running
+print, pause first; paused service retains the captured print/recovery context.
 
-Unloading shapes the filament tip to reduce blobs and strings, then turns off the
-heater, runs the part fan, waits five seconds, and wipes. Material determines the
-sequence and temperature:
+For external filament, console callers can use `LOAD_FILAMENT HEAD=2` or
+`UNLOAD_FILAMENT HEAD=2` (Head 3 on the screen). `HEAD` is zero-based and physical;
+it never follows the print's logical tool mapping. `T` and omitted head arguments
+are rejected. Configure filament identity in Filaments before loading. Optional
+`ID=your-request-id` makes a repeated request detectable within the backend
+session. These aliases call `WMP_FILAMENT_SERVICE ACTION=load|unload HEAD=0..3`,
+which uses the same planning, receipt, progress, Stop and completion handling as
+the screen. It returns before long operations finish: observe
+`wm_material.filament_operation` for completion. Do not put these asynchronous
+commands in print G-code; guided in-print swaps are a separate feature.
+
+With openACE, an external head uses its owning adapter. Loading an ACE-attached
+head requires selecting its slot in Filaments; a head-only command never guesses
+which slot to use. Unload uses the current owner's verified destination.
+`EXTRUDE_FILAMENT`, `RETRACT_FILAMENT`, `filament_insert` and
+`filament_insert_gcode` no longer run independent heating/motion sequences. They
+report the managed alternative. For a prepared standalone head, use
+`WMP_EXTRUDER_STEP HEAD=2 MM=10` (negative MM retracts) for manual movement.
+Install the matching `config` and `material` components together.
+
+Managed unloading shapes the tip, turns the heater off and prompts removal.
+Managed loading feeds, purges and wipes. The following table describes the
+internal `_TIP_SHAPE_RETRACT` compatibility recipe, not the managed transition
+temperature policy:
 
 | Class | Materials | Temperature (°C) | Sequence source |
 |---|---|---|---|
@@ -177,8 +244,13 @@ sequence and temperature:
 
 PLA/ABS sequences alternate fast pulls, slower pulls, and reinsertion. Soft
 filament uses a shorter sequence. PETG uses a push, fast pull, three cooling
-moves, reinsertion, and extraction. Net retraction is 57 mm, or 67 mm for PETG.
-The PETG push skipped some extruder steps on the test machine; its extra extraction
+moves, reinsertion, and extraction. Net retraction is 110 mm for PLA, 27 mm for
+PETG, and 57 mm for ABS and soft filament. PLA's final extraction is 100 mm to clear
+the extruder gears; the existing openACE rollback assist spans this pull when
+openACE is present and handling the unload.
+PETG withdraws 67 mm after its initial 40 mm forward ram; the cooling and stamping
+cycles each return to their starting E position. Earlier comments incorrectly
+called that 67 mm net retraction. The PETG push skipped some extruder steps on the test machine; its extra extraction
 length accounted for that observation.
 
 Install `material` to read the screen's slot materials:
@@ -187,7 +259,7 @@ Install `material` to read the screen's slot materials:
 uv run --with paramiko --with jinja2 python tools/deploy.py install material
 ```
 
-`WM_MATERIAL_STATUS` reports them. Without that helper, unload guesses from the
+`WM_MATERIAL_STATUS` reports them. Without that helper, the internal recipe guesses from the
 hotend target: 225–235°C selects `soft`, at least 255°C selects `abs`, and other
 targets select `pla`. PETG and ABS can both arrive at 250°C, so temperature alone
 cannot distinguish them. Use the helper or an explicit `MATERIAL=PETG`.
@@ -200,7 +272,25 @@ and temperature selection; use it only with the head prepared at temperature.
 PETG movement controls are `cooling_moves`, `cooling_len`, `cooling_speed_list`,
 and `stamp_len` in `_TIP_SHAPE_MOVES`.
 
+During openACE unload, WM+ enables rollback assist just before the fast withdrawal
+so the ACE takes up filament rather than pushing it against the head cover.
+It turns assist off after the last pull, before cooling: an ACE 2 was observed
+to error about one second after pulling stopped while assist remained active.
+The hooks do nothing outside an openACE unload.
+
+An optional `REPORT_ID` preserves openACE's invocation-bound tip-shaping phase
+reports. Reports describe commanded extruder distances completed before an
+`M400` barrier, not measured ACE travel or proof that filament cleared the head.
+Without `REPORT_ID`, the recipe emits no phase reports. The report helper updates
+only the macro's in-memory status; it adds no movement or recovery action.
+
 ### Case light preference, screen sleep, and printing
+
+Calibration temporarily forces the chamber light on, including manual probe
+adjustment, even when the saved preference is off. It does not change that
+preference; the normal light policy resumes when calibration ends or is cancelled.
+An already-open door suppresses attention blinking. Opening a door also
+acknowledges an active signal; closing it does not restart that old notification.
 
 The saved preference uses Klipper's `SAVE_VARIABLE` mechanism, under
 `wmp_case_light_enabled` in the existing managed variables file. There are no
@@ -281,15 +371,63 @@ Stock 1.1.13 binary inspection identifies GPIO2_B4 at
 every 50 updates, changes `led_on`, and refreshes the icon, so the icon should
 follow physical illumination on its next poll.
 
-On 2026-11-08, printer checks verified screen/G-code preference changes,
-persistence across Klipper restart, screen-off/wake behavior, active and paused
-print state, timer replacement by a new print, and actual shutoff after 300.2
-seconds with the GUI set to five minutes. A screen Off click saved within 0.904
-seconds during a 30-second G-code dwell. The original 30-minute sleep setting was
-then restored through the GUI. Light-only SD jobs also verified `PRINT_END` reaches
-EOF and cancellation clears native pause state. Axes stayed unhomed, positions
-unchanged, and heater targets zero. The stock unhomed guard refused pause parking;
-physical parking, clearance, wipe, and filament-runout acceptance remain pending.
+#### Attention signal
+
+`wmp_case_light` provides an attention signal for features that wait on the
+user. While requested, the light
+is toggled away from its resting state in a repeating pattern: opposite for
+0.5 s, resting for 0.5 s, opposite for 0.5 s, resting for 1 s. The resting
+state is the state the rules above give at that moment, so a lit case blinks
+off and a dark case blinks on. The saved light preference is not changed, and
+the light returns to those rules when the request is released or Klipper
+restarts.
+
+The signal has its own saved setting, enabled by default, stored as
+`wmp_case_light_attention` in the same managed variables file:
+
+```gcode
+SET_CASE_LIGHT_ATTENTION ENABLE=0
+SET_CASE_LIGHT_ATTENTION ENABLE=1
+```
+
+When disabled, requests are ignored. The setting is not shown on the
+touchscreen. `printer.wmp_case_light` reports `attention_enabled` and
+`attention_active`.
+
+### Guided nozzle scrub
+
+The [guided nozzle scrub](../docs/nozzle-scrub.md) mounts and heats each head
+and moves it to a fixed position for cleaning with a wire brush before offset
+calibration. Its position and temperature are optional settings of the
+`[wmp_recovery]` section in `printer.cfg`, read by
+`klipper_extras/wmp_nozzle_scrub.py`; `offset_centre_spread`, in the same
+section, is read by `klipper_extras/wmp_nozzle_touch.py`:
+
+| Option | Default | Limits | Meaning |
+|---|---|---|---|
+| `scrub_x` | 150 | none | X of the scrub position, mm |
+| `scrub_y` | 2 | none | Y of the scrub position, mm |
+| `scrub_z` | 100 | 20 to 250 | Z of the scrub position, mm |
+| `scrub_temp` | 160 | 0 to 170 | Nozzle target during the scrub, °C |
+| `offset_centre_spread` | 0.030 | 0 or more; 0 disables | Largest accepted span of a head's measured gauge centres during offset measurement, mm: the best five of the six `Calibrated XY` centres on the worse axis (with three to five centres, the best all but one); a larger span flags the head |
+
+```ini
+[wmp_recovery]
+scrub_z: 120
+```
+
+`scrub_x` and `scrub_y` are not range-checked when the configuration is read;
+a position outside the axis limits is refused by Klipper when the move is
+made, which stops the scrub. The move uses absolute coordinates with G-code
+offsets set to zero. The scrub requests the [attention signal](#attention-signal)
+while it waits for the user. The installed `printer.cfg` baseline sets none of
+these options. Klipper must be restarted after a change.
+
+The scrub's backend modules (`wmp_nozzle_scrub.py`, `wmp_nozzle_touch.py`,
+`wmp_calibration_progress.py` and `wmp_calibration_outcome.py`) are part of
+the backend helper set that unified-package installation of `config` and
+`material` installs. The historical configuration installer does not install
+them.
 
 ### Startup, print end, and cooling
 
@@ -297,12 +435,42 @@ The startup purge runs on the plate's left edge at X0, Y100–150. The previous
 front-edge position could strike the front panel. The earlier Y2 workaround is
 superseded by this left-edge route.
 
-At print end or cancellation, `PRINT_END.variable_bed_drop` defaults to lowering
-the bed by up to 50 mm, limited by the bottom endstop. Both paths use the shared
-`_WMP_PRINT_END_CLEARANCE_AND_WIPE` helper, which accounts for G-code offsets and
-skips the Z move when no downward travel remains. It wipes only while X, Y, and Z
-remain homed, then leaves the head over the left brush. `PRINT_END` leaves its SD reader to
-reach EOF; cancellation resets the file and explicitly clears native pause flags.
+After Finish or Cancel, the bed moves to the configured physical Z target,
+with at least the configured downward clearance, capped at the bottom endstop.
+It never raises the bed as part of print cleanup. The defaults are target
+**Z125 mm** and minimum drop **50 mm**: Z2 finishes at Z125, Z100 at Z150,
+and Z275 at Z300.
+
+Add these variables to your own included configuration file, or edit your
+existing user overrides. Do not edit the generated `wmp-screen-runtime.cfg`:
+
+```ini
+[gcode_macro PRINT_END]
+variable_bed_drop_target_z: 125.0
+variable_bed_drop_minimum: 50.0
+```
+
+Updates preserve explicit user values. For an immediate, nonpersistent change
+from the console (no restart):
+
+```gcode
+SET_GCODE_VARIABLE MACRO=PRINT_END VARIABLE=bed_drop_target_z VALUE=125
+SET_GCODE_VARIABLE MACRO=PRINT_END VARIABLE=bed_drop_minimum VALUE=50
+```
+
+Both settings must be finite, nonnegative millimetres. Setting both to zero
+turns automatic lowering/parking off. Old package defaults migrate to the new
+pair; a custom legacy fixed drop retains that behavior with target zero.
+
+Both paths clear the old mesh before calculating physical clearance. After
+lowering has drained, a homed, confirmed attached head parks beside the left
+scrubber using the shared hot travel rate. Finish retains its wipe; managed
+Cancel performs no wipe, extrusion, pickup or homing. Unreferenced axes,
+unconfirmed attachment, active coupling/fault flags or no available downward
+clearance skip parking. Z-only clearance remains available when X/Y are unhomed.
+`PRINT_END` leaves its SD reader to reach EOF; cancellation resets the file and
+clears native pause flags. Cancelling before an actual SD print dispatches
+performs no cleanup movement.
 
 Final cooldowns in `NOZZLE_PREPARE` and `POP` wait only until temperature falls
 below their upper limits (102.5°C and 104.5°C). An undershoot does not require
@@ -310,8 +478,18 @@ reheating. Other heating, probing, and wipe-temperature waits retain their bands
 
 The auxiliary-fan cooling detour was removed after measurements found no benefit
 over the part fan alone. See [the experiment](../docs/cooling-assist.md).
-The proposed `START_PRINT CHAMBER` heating changes remain deferred: current startup
-does not use that parameter. Separate `M141`/`M191` chamber commands remain available.
+For standalone WM+, `START_PRINT CHAMBER=<temperature>` uses the slicer's chamber
+target. A zero or omitted target skips chamber preparation. With a positive target,
+startup waits before meshing until the chamber is within 1°C and the bed within
+2°C of their requested temperatures, with both doors closed, for 60 continuous
+seconds. A temperature deviation or opened door restarts that hold. If door sensing
+is unavailable, the progress screen asks you to check the doors manually.
+
+Set `START_PRINT.variable_chamber_stability_seconds` to change the default hold,
+or pass `CHAMBER_HOLD=<seconds>` for one print. `CHAMBER_HOLD=0` skips the timed
+hold but still waits for temperature and closed-door conditions. The touchscreen
+shows numbered preparation steps; closing that view does not cancel the print.
+Separate `M141`/`M191` chamber commands remain available.
 
 ### Motion limits and bottom-Z recovery
 
@@ -376,6 +554,26 @@ in live with markers:
 # <<< wondermaker+ end: <change-id>
 ```
 
+Vendor-macro patch inventory (re-check each on every firmware re-baseline):
+
+| Change id | File and macros | Purpose |
+|---|---|---|
+| `stop-points` | `macros.cfg`: `START_PRINT` | `_WMP_STOP_POINT PHASE=<phase>` calls at eight phase boundaries and `_WMP_STOP_WAITS ENABLE=<0 or 1>` around the probe-nozzle preheat, bed wait and purge-position nozzle wait, so a pending print Cancel stops there instead of after the macro finishes |
+
+The `stop-points` lines patch only the vendor `START_PRINT` body. Heat-wait
+interruption is not a macro patch: the `TEMPERATURE_WAIT` wrapper in
+`klipper_extras/wmp_stop_points.py` acts inside the `_WMP_STOP_WAITS` region. Bed mesh
+interruption is not a macro patch either: the same module wraps `_move_next` on the
+vendor `ProbePointsHelper` owned by `bed_mesh` (`extras/probe.py`). After a
+re-baseline, confirm `bed_mesh.bmc.probe_mgr.probe_helper` still exists and
+`ProbePointsHelper.start_probe` still raises the head before `_move_next`. Also, confirm the marked blocks still sit at the same phase boundaries in
+the new vendor `START_PRINT`, confirm vendor `M190` and `M109` still wait through
+`TEMPERATURE_WAIT`, confirm no macro overrides `TEMPERATURE_WAIT` (the managed
+loop re-implements it inside the open region), and re-run
+`uv run --with jinja2 python tools/validate_klipper_config.py`. A changed vendor
+`START_PRINT` also changes the digest pinned in
+`klipper_extras/wmp_recovery_file_envelope.py`; requalify it.
+
 Compare changes with `diff -r config/stock config/live`. Klipper rewrites
 `SAVE_CONFIG`, so saved calibration cannot use these comment markers.
 
@@ -418,3 +616,37 @@ print-end clearance/wipe improvement described above.
 The community WonderSync filament-sync module remains separate and experimental;
 it was not imported. Historical proposals and decisions are in
 [the design record](../docs/design-ideas.md).
+
+### Failed docking and release
+
+WM+ stops a tool change when docking or release fails (`fail_flag = -3`).
+It preserves the failed head and refuses automatic retry homing and subsequent
+Home/Take/Park commands until the physical situation has been checked and
+reconciled. The dock settling dwell is drained before reading its switch;
+release is checked while stationary before carriage retreat. This prevents
+a failed release from turning into an X/Y homing attempt with a constrained
+carriage. It does not replace mechanical inspection or dock calibration.
+
+### Standalone tool-change failure retries
+
+In the local standalone candidate, any nonzero tool-change fault stops the outer
+change/park retry before it clears the fault or rehomes. Direct LOCK and its
+nested checks also refuse an existing fault. A new coupling failure records -2
+and stops before another stroke; failed pickup stops before the stock UNLOCK
+recovery action. Successful travel and feedrates remain unchanged. These guards
+apply with wm_material loaded and neither openACE nor AFC present; they do not
+replace either other owner's recovery policy. The existing -3 trapped-dock guard
+continues to apply to all owners. Standalone LOCK/UNLOCK also use the WM+ actuator helper, which propagates homing
+failures before a post-stroke and verifies fault persistence. The installer requires
+that helper command. Mechanical and installed qualification remain tracked in the
+UI completion checklist.
+
+### Normal homing with a mounted head
+
+Ordinary full G28 uses the sensor-confirmed mounted head as its Z reference,
+avoiding a tool change just to home. With an empty carriage it uses the existing
+probe reference (normally Head 1). START_PRINT sends an explicit physical
+P parameter to G28 so its configured first-print-tool selection takes priority.
+The saved probe_tool tracks the chosen datum for later relative tool offsets;
+ambiguous attachment stops homing before motion. Print recovery retains its
+separate bottom-Z and restored-mesh path.
