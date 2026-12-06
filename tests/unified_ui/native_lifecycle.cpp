@@ -114,6 +114,23 @@ struct RuntimeReceiptTest {
  }
 
  static void update_identity(Runtime&r){r.update_stock_edit();}
+ // The shared source editor's Save (save_ace_identity) with the fields the
+ // editor sends, through the production identity edit and settings backend.
+ static void editor_save(Runtime&r,Json data,const std::string&id,const Json&fields){
+  r.filament_settings_.observe(data);
+  assert(r.stock_identity_.begin_source(data,id,"brand"));
+  const auto receipt=r.stock_identity_.choose_fields(data,fields,r.filament_settings_);
+  assert(receipt.state=="pending");
+  r.ace_mode_active_=true;r.stock_ace_edit_=true;r.stock_edit_receipt_=receipt.id;
+  r.stock_edit_operation_={{"id",receipt.id},{"state",receipt.state},{"owner",data["owner"]},{"session",data["session"]},
+   {"action","save_identity"},{"arguments",{{"draft",r.stock_identity_.draft()}}},{"load_after_save",false}};
+  r.stock_filament_.ace_controls().identity_pending(true);
+ }
+ static std::string editor_reason(Runtime&r){return r.stock_filament_.ace_controls().identity_reason();}
+ static void settings_readback(Runtime&r,Json data,wmp_openace::HttpPort&wire){
+  r.filament_settings_.deliver(wire);r.filament_settings_.observe(data);
+  r.status_.edit()=data;r.status_.advance();r.status_.received(r.ui_.now_ms());
+ }
  static bool rename(Runtime&r,const std::string&name){return r.stock_filament_.ace_controls().rename_draft(name);}
  static Json unit_draft(Runtime&r){return r.stock_filament_.ace_controls().unit_draft();}
  static Json preview(const Runtime&r){return r.app_.preview_state();}

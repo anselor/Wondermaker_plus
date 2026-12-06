@@ -879,6 +879,40 @@ static void home_tests(Json&data,Http&http,Port&port,fake::Node*&retained){
   assert(!RuntimeReceiptTest::procedure_active(r)&&RuntimeReceiptTest::tool_receipt(r).empty());
  }
 
+ // A Brand save from the shared editor on a standard filament: the editor
+ // sends additional_colors=[], Klipper stores the profile without it. The
+ // confirmed save must release the editor so another head can be edited.
+ {
+  Http wire;wire.on_post=[]{};wmp_openace::UiChannel channel;Runtime r(wire,port,channel);
+  Json data={{"fresh",true},{"owner","standalone"},{"session","brand-session"},{"revision","rev"},
+   {"identity_revision",std::string(64,'a')},{"job",{{"state","idle"}}},
+   {"capabilities",{{"save_identity",true}}},
+   {"heads",Json::array({{{"id","h0"},{"loaded",{{"state","empty"}}}},{{"id","h1"},{"loaded",{{"state","empty"}}}}})},
+   {"sources",Json::array({{{"id","external:h0"},{"kind","external"},{"head","h0"},{"available",true},
+     {"identity",{{"brand","Generic"},{"material","PLA"},{"color","#ffffff"}}}},
+    {{"id","external:h1"},{"kind","external"},{"head","h1"},{"available",true},
+     {"identity",{{"brand","Generic"},{"material","PETG"},{"color","#000000"}}}}})}};
+  RuntimeReceiptTest::adoption_status(r,data,Json::object(),port.now);
+  RuntimeReceiptTest::editor_save(r,data,"external:h0",
+   {{"brand","Sunlu"},{"material","PLA"},{"color","#ffffff"},{"additional_colors",Json::array()}});
+  assert(RuntimeReceiptTest::pending(r,false));
+  assert(RuntimeReceiptTest::editor_reason(r)=="Filament identity save is pending.");
+  auto saved=data;saved["identity_revision"]=std::string(64,'b');
+  saved["sources"][0]["identity"]={{"brand","Sunlu"},{"material","PLA"},{"color","#ffffff"}};
+  RuntimeReceiptTest::settings_readback(r,saved,wire);
+  RuntimeReceiptTest::settings_readback(r,saved,wire);
+  RuntimeReceiptTest::update_identity(r);
+  assert(!RuntimeReceiptTest::pending(r,false));
+  assert(RuntimeReceiptTest::edit_operation(r)["state"]=="complete");
+  assert(RuntimeReceiptTest::editor_reason(r)!="Filament identity save is pending.");
+  // Head 2 opens for editing and saves.
+  RuntimeReceiptTest::adoption_status(r,saved,Json::object(),port.now);
+  assert(r.begin_stock_edit(1,"brand"));
+  RuntimeReceiptTest::editor_save(r,saved,"external:h1",
+   {{"brand","Sunlu"},{"material","PETG"},{"color","#000000"},{"additional_colors",Json::array()}});
+  assert(RuntimeReceiptTest::pending(r,false));
+ }
+
  // A prior-session settings save must neither block maintenance forever nor
  // resume a deferred Load, even when no old receipt survives in fresh status.
  for(const auto*owner:{"standalone","openace"})for(const auto*action:{"save_identity","save_unit"}){

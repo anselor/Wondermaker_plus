@@ -330,8 +330,10 @@ inline void Runtime::update_stock_edit(const Json&snapshot){
    return;
   }
   if(state=="complete"){
-   Json matched;
-   for(const auto&source:data.value("sources",Json::array()))if(source.value("id","")==draft.value("id","")&&identity_contains(filament_edit_identity(source),draft.value("identity",Json::object()))&&source.value("head","")==draft.value("head","")&&source.value("unit","")==draft.value("unit","")&&source.value("slot",-1)==draft.value("slot",-1))matched=source;
+   // Compare with the identity as written: Standard and Translucent drop
+   // additional_colors, so the published profile has no such key.
+   Json matched;auto written=draft.value("identity",Json::object());filament_write_identity(written);
+   for(const auto&source:data.value("sources",Json::array()))if(source.value("id","")==draft.value("id","")&&identity_contains(filament_edit_identity(source),written)&&source.value("head","")==draft.value("head","")&&source.value("unit","")==draft.value("unit","")&&source.value("slot",-1)==draft.value("slot",-1))matched=source;
    // A Load's form step continues once the save is accepted, even when the
    // published identity is normalised differently from the draft; a plain
    // edit waits for its readback.
