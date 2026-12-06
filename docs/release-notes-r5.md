@@ -3,6 +3,12 @@
 R5 targets vendor System **1.1.13**. The list below covers user-visible changes
 compared with R4 (`fw-1.1.13/r4`).
 
+## Fix: filament editor stuck after saving (2026-12-06)
+
+- After saving a Standard or Translucent hand-fed filament (brand, colour,
+  material or temperature), the filament editor stayed waiting and every
+  head's editor refused edits until a restart. Saves now finish normally.
+
 ## Fix: installing from Windows (2026-12-05)
 
 - Installing from a Windows PC no longer fails with a printer path such as
