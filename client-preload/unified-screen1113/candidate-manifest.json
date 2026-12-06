@@ -2,10 +2,10 @@
   "scope": "unified-native-development-candidate",
   "activated": false,
   "toolchain_image": "sha256:86fdcabbf2da48f1023d39362d3edc92495da739c716716b83b973aee91d54a8",
-  "ui_build_id": "26281c0374583609",
+  "ui_build_id": "3f7a7bf0ae0b3045",
   "artifact": {
     "path": "libwmp_unified_screen_candidate.so",
-    "sha256": "e4dfab03c1a67886d509ad27449a4eb9406f65d458726c51d655636fdaca6183"
+    "sha256": "00ef655987c49ad205ab7b21a769396a3f0d4b92c2b7ff3f5d776c1770932a3b"
   },
   "runtime_dependencies": {
     "klipper_extras/wmp_component.py": "2157ddcccb944ca6e89222b896715671d51f8ee3ad4e04ad3f294eb82ca1cd94",
@@ -176,7 +176,7 @@
     "client-preload/unified-ui/native/running_now_view.hpp": "e8abc71c121e739f9f9200cfe86a7394dfb72f2d704f90eb95197fd7b5df3ff9",
     "client-preload/unified-ui/native/runtime.hpp": "d4722532d21b8c08ef51765ef82189575eb008f7405c022fe7b038e6c5444578",
     "client-preload/unified-ui/native/runtime_calibration.hpp": "6821e76d34c64d3ad15fa2b1abb3bb02afb3b98a1d21b29c863a53c6271d0ea8",
-    "client-preload/unified-ui/native/runtime_filament.hpp": "ff7b5e9a4841a919f4f380b617a934e00cb4b2f57fb190f0fded4e6357d039e9",
+    "client-preload/unified-ui/native/runtime_filament.hpp": "d56bce672bb6c33b4a49df0c7befbb0863b53b6ef8dad41225b643291138fa93",
     "client-preload/unified-ui/native/runtime_gui_step.hpp": "5a6806ca261e4619c30e3d13a0349533a5be29be4a916801b86f1c5cccfdc60a",
     "client-preload/unified-ui/native/runtime_home.hpp": "037a0359d555c02e6cb096f9bf54ef5d99f768db0248415808dee59eecf8c85d",
     "client-preload/unified-ui/native/runtime_inputs.py": "889506e081021369c95b758c3b5e617e242297af515f187b4e08438f5a7dab6c",
