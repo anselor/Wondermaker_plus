@@ -229,3 +229,75 @@ def test_saved_mesh_reports_load_without_probe_progress(preparation):
     assert {'phase': 'mesh_load', 'label': 'Load saved bed mesh'} in status['steps']
     assert not any(step['phase'] == 'mesh' for step in status['steps'])
     assert 'mesh_progress' not in status
+
+
+def test_saved_mesh_label_names_its_bed_temperature(preparation):
+    feature = preparation.feature
+    feature.cmd_BEGIN(Command(MESH='load', MESH_TEMP='60'))
+    assert {'phase': 'mesh_load', 'label': 'Load bed mesh measured at 60 C'} in feature.get_status(0)['steps']
+
+
+def openace_recovery(command='START_PRINT', completed=False, state='resuming', generation=3):
+    """printer.openace.recovery exactly as openACE int-10 publishes it
+    (openACE 033533d openace/binding/resume.py ResumeTransaction.status())."""
+    return {"generation": generation, "job_identity": [1733212345, 7],
+            "required_tool": 1, "last_good_tool": 1,
+            "state": state,
+            "terminal_state": "STOPPED_POSITION_UNCONFIRMED",
+            "blocking_flags": [],
+            "vendor_pause_attempted": True,
+            "faults": [],
+            "replay": None if command is None else {
+                "command": command, "raw": command + " BED=60 EXTRUDER=220",
+                "completed": completed, "refresh_completed": False}}
+
+
+def _openace_replay(v, **recovery):
+    """openACE status with a recovery replaying the print's start macro."""
+    status = {'recovery': openace_recovery(**recovery)}
+    v.objects['openace'] = NS(get_status=lambda now: status)
+    return status
+
+
+def test_startup_replay_keeps_preparation_active_while_paused(preparation):
+    v = preparation
+    status_ref = _openace_replay(v)
+    v.feature.cmd_BEGIN(Command())
+    status = v.feature.get_status(0)
+    assert status['active'] and 'resume_replay' not in status
+    v.stats['state'] = 'paused'
+    status = v.feature.get_status(0)
+    assert status['active'] and status['resume_replay'] is True
+    assert 'resume_replay' not in v.feature.state and not v.calls
+    # The replay completed, openACE stopped running it, or a later attempt began.
+    status_ref['recovery']['replay']['completed'] = True
+    assert v.feature.get_status(0) == {**v.feature.state, 'active': False}
+    status_ref['recovery']['replay']['completed'] = False
+    status_ref['recovery']['state'] = 'paused'
+    assert not v.feature.get_status(0)['active']
+    status_ref['recovery']['state'] = 'resuming'
+    assert v.feature.get_status(0)['resume_replay']
+    status_ref['recovery'] = openace_recovery(generation=4)
+    status = v.feature.get_status(0)
+    assert not status['active'] and 'resume_replay' not in status
+    status_ref['recovery'] = None
+    assert not v.feature.get_status(0)['active']
+
+
+@pytest.mark.parametrize('owner', ['none', 'other_macro', 'not_running', 'no_replay', 'no_recovery', 'status_error'])
+def test_paused_preparation_without_startup_replay_is_inactive(preparation, owner):
+    v = preparation
+    if owner == 'other_macro':
+        _openace_replay(v, command='RESUME')
+    elif owner == 'not_running':
+        _openace_replay(v, state='paused')
+    elif owner == 'no_replay':
+        _openace_replay(v, command=None)
+    elif owner == 'no_recovery':
+        v.objects['openace'] = NS(get_status=lambda now: {'recovery': None})
+    elif owner == 'status_error':
+        v.objects['openace'] = NS(get_status=lambda now: (_ for _ in ()).throw(RuntimeError('status failed')))
+    v.feature.cmd_BEGIN(Command())
+    v.stats['state'] = 'paused'
+    status = v.feature.get_status(0)
+    assert not status['active'] and 'resume_replay' not in status

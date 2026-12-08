@@ -63,18 +63,27 @@ inline std::string openace_motion_detail(const Json&operation){
  return {};
 }
 
-inline Json openace_operation_progress_view(const Json&operation) {
+// step_messages: openACE reports the step_message feature (projected as
+// openace_step_message). Without it a running message is the instruction.
+inline Json openace_operation_progress_view(const Json&operation,bool step_messages) {
  static const std::map<std::string,std::string> captions={
   {"position","Prepare head"},{"heat","Heat nozzle"},{"unload","Retract filament"},
   {"feed","Feed filament"},{"capture","Capture filament"},{"purge","Purge nozzle"}};
+ // openACE with step messages pushes the filament to the nozzle before it
+ // purges, both in its purge phase.
  static const std::map<std::string,std::string> states={
   {"pending","pending"},{"active","running"},{"done","complete"},{"failed","failed"}};
  auto instruction=operation.value("message",std::string());
+ const bool running=operation.value("result",Json()).is_null();
+ // step_message: a running message is openACE's current step in labels.
+ // It is the step line, with no wording of the screen's own beside it.
+ const bool step=step_messages&&running&&!instruction.empty();
  const int attempt=operation.value("attempt",0), of=operation.value("of",0);
- if(instruction.empty()&&operation.value("result",Json()).is_null()&&attempt>1&&of>=attempt)
+ if(instruction.empty()&&running&&attempt>1&&of>=attempt)
   instruction="Feed attempt "+std::to_string(attempt)+" of "+std::to_string(of);
- Json view={{"instruction",instruction},{"steps",Json::array()}};
- const auto detail=openace_motion_detail(operation);
+ Json view={{"instruction",step?std::string():instruction},{"steps",Json::array()}};
+ if(step)view["step_message"]=true;
+ const auto detail=step?operation.value("message",std::string()):openace_motion_detail(operation);
  if(!detail.empty())view["heading"]=detail;
  for(const auto&phase:operation.value("phases",Json::array())){
   const auto key=phase.value("key","");
@@ -84,7 +93,7 @@ inline Json openace_operation_progress_view(const Json&operation) {
   }
   const auto label=captions.find(key),state=states.find(phase.value("state",""));
   if(label!=captions.end()&&state!=states.end())
-   view["steps"].push_back({{"key",label->first},{"label",label->second},{"state",state->second}});
+   view["steps"].push_back({{"key",label->first},{"label",step_messages&&key=="purge"?std::string("Push and purge"):label->second},{"state",state->second}});
  }
  return view;
 }
@@ -97,6 +106,6 @@ inline Json openace_filament_progress_view(const Json&data,const std::string&req
  const auto&operation=publication->at("operation");
  if(!operation.is_object()||operation.value("id","")!=request||operation.value("head","")!=head||
     operation.value("kind","")!=(unloading?"unload":"select"))return Json();
- return openace_operation_progress_view(operation);
+ return openace_operation_progress_view(operation,data.value("openace_step_message",false));
 }
 }}

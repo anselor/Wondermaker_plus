@@ -5,6 +5,15 @@ from test_calibration_save_result import machine  # noqa: F401  Fixture.
 from test_nozzle_scrub_commands import Command, bound, setup, wrapped
 
 
+@pytest.fixture(autouse=True)
+def _g28_always_dispatches(monkeypatch):
+    """These tests use G28 as a generic dispatched stage; the stock worker's
+    skip of an already-homed G28 has its own tests."""
+    from wmp_calibration import CalibrationCommands
+    monkeypatch.setattr(CalibrationCommands, '_already_homed', lambda self: False)
+
+
+
 def test_phase_records_progress_inside_calibration():
     printer, gcode, runner = setup()
     runner.active = True

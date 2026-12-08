@@ -25,7 +25,7 @@ inline bool Runtime::begin_guide_calibration(void*start_button){
  selection.copy_selection();
  // The same Prepare choice replays this guide START click. Its ordinary
  // admission path binds the chosen brush flow to the shared worker request.
- if(!scrub_.decided()&&offer_nozzle_scrub(start_button))return true;
+ if(!scrub_.decided()&&offer_nozzle_scrub(start_button,true))return true;
  if(!begin_stock_calibration()){request_maintenance_refusal();return false;}
  calibration_flow_=StockCalibrationFlow{};guide_calibration_status_.created(nullptr);
  guide_calibration_=true;selection.start();
@@ -83,8 +83,10 @@ inline void Runtime::run_stock_calibration_worker(const std::function<void()>&wo
  try{work();}catch(...){finish();throw;}finish();
 }
 inline std::string Runtime::stock_calibration_command_for_worker(std::uintptr_t caller,const std::string&command){
- auto wrapped=stock_calibration_command(caller,command);
  const auto*b=calibration_invocation();
+ // A Maintenance run measures the mesh at the bed temperature chosen on its page.
+ const bool bed=caller==bed_level_send&&command=="G29"&&b&&b->owner==this&&b->bed_temperature>0;
+ auto wrapped=stock_calibration_command(caller,bed?StockBedTemperature::command(b->bed_temperature):command);
  const bool maintenance=caller>=0x4b7558&&caller<=0x4b869c;
  const bool bound=b&&b->owner==this&&!b->request.empty();
  if(maintenance&&bound&&b->sequenced&&wrapped.find("_WMP_CALIBRATION_COMMAND HEX=")==0)
@@ -127,6 +129,9 @@ inline void Runtime::leave_stock_calibration(){
  // DONE closes to this flow's own selection page. It never marks setup
  // complete; Skip continues to the existing explicit filament Finish flow.
  if(stock_)stock_(guide?"guide_calibration_page":"auto_check_prepare_page");
+ // stock_ calls the vendor page_to directly, so unified_page_to's
+ // auto_check_prepare_page additions are made here.
+ if(!guide){install_bed_level_entry();install_bed_temperature();}
 }
 inline std::string Runtime::calibration_cancel_hold(const Json&data,bool allow_incomplete_retry){
  if(!data.value("maintenance_cancel_requested",false)
@@ -143,12 +148,21 @@ inline void Runtime::install_bed_level_entry(){
  bed_level_panel_.dispatch=[this](const std::string&action){
   if(action=="OPEN"){
    auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
-   if(bed_level_panel_.create(layer))update_bed_level(*stock_snapshot());
+   if(bed_level_panel_.create(surface::tab_pane(layer)))update_bed_level(*stock_snapshot());
   }else if(action=="CLOSE"){if(!bed_level_running_)bed_level_panel_.dismiss();}
   else if(action=="STOP"){request_calibration_cancel();update_bed_level(*stock_snapshot());}
   else if(action=="MEASURE")start_bed_level();
  };
  bed_level_panel_.install_entry(stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr));
+}
+inline void Runtime::install_bed_temperature(){bed_temperature_.attach(*stock_snapshot());}
+inline void Runtime::refresh_bed_temperature(){bed_temperature_.refresh(*stock_snapshot());}
+// After a Maintenance START admission, before the vendor queues its worker.
+// The gate is read again here: without a published bed limit G29 stays bare.
+inline void Runtime::bind_bed_temperature(){
+ const int value=bed_temperature_.start_value(*stock_snapshot());
+ std::lock_guard<std::mutex>lock(mutex_);
+ calibration_binding_.bed_temperature=value;
 }
 inline void Runtime::start_bed_level(){
  const auto data_view=stock_snapshot();const auto&data=*data_view;

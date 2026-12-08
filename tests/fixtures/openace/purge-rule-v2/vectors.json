@@ -1,0 +1,841 @@
+{
+  "schema": "openace.purge-rule.v3",
+  "source": "Port of OrcaSlicer src/libslic3r/FlushVolCalc.cpp FlushVolCalculator::calc_flush_vol / calc_flush_vol_rgb (formula path) and src/slic3r/Utils/ColorSpaceConvert.cpp RGB2HSV, OrcaSlicer commit 45a1499",
+  "rule": {
+    "hsv": "RGB2HSV on r,g,b/255: h in degrees (0 when max-min < 0.001; fmod keeps the sign), s = (max-min)/max (0 when max < 0.001), v = max",
+    "hs_distance": "distance between (cos h * s * v, sin h * s * v) of old and new, capped at 1.2",
+    "luminance": "0.3 R + 0.59 G + 0.11 B on r,g,b/255",
+    "lumi_flush": "new >= old: (L_new - L_old)^0.7 * 560; else (L_old - L_new) * 80 and hs_distance = min(hs_distance, 0.67 V_new + 0.33 V_old)",
+    "hs_flush": "230 * hs_distance",
+    "combine": "sqrt(hs^2 + lumi^2 - 2 hs lumi cos 120 deg), floor 60, round to 4 decimal places then truncate to int, + min_flush_vol, truncate to int, clamp to max_flush_vol",
+    "min_flush_vol_mm3": 0,
+    "max_flush_vol_mm3": 20000,
+    "arithmetic": "IEEE double, with the raw value rounded to 4 decimals before truncation so that exact cases (white luminance 0.3+0.59+0.11 = 0.9999999999999999 in double, 1 in float32) give Orca's float32 result (black to white 560, not 559). Orca computes in float32; elsewhere the two can differ by 1 mm3 only within float32 error of an integer, and no vector is within 0.005 of one",
+    "not_ported": "Orca first looks up measured tables (resources/flush/flush_data_*.txt) for colours near its palette, and multiplies by 1.3 for some dark-to-light cases only with a non-zero nozzle_flush_dataset; neither is ported. Alpha 0 = white has no input here: the wire format has no alpha.",
+    "identical": "same known base material and the same set of known colours: no formula, minimum prime only (as Orca's zero matrix diagonal)",
+    "unknown_colour": "old unknown -> 000000, new unknown -> FFFFFF (worst luminance case); absent, unparseable, or any bad additional colour = unknown",
+    "multi_colour": "the formula over every (old colour, new colour) pair; the largest counts; additional_colors absent or [] = one colour",
+    "colour_format": "bare RRGGBB, either case; '#' is not part of the wire format",
+    "material_mm3": {
+      "same": 0,
+      "different_or_unknown": 150,
+      "note": "openACE addition, not in Orca"
+    },
+    "material_compare": "base type: upper case, split on whitespace and '+', the first word ('PLA Matte', 'PLA+', 'PLA Silk' -> PLA; 'PLA-CF', 'PLA-S' stay distinct); empty or 'Unknown' is unknown (PURGE-04)",
+    "minimum_prime_mm3": 15,
+    "mm3_per_mm": 2.405,
+    "purge_mm_round": {
+      "places": 2,
+      "mode": "half_even"
+    },
+    "old_null": "nothing known about the old filament (also WM+'s mixed / unknown residue)"
+  },
+  "vectors": [
+    {
+      "name": "identical filament: minimum prime only",
+      "old": {
+        "material": "PLA",
+        "color": "1A1A1A"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "1A1A1A"
+      },
+      "expect": {
+        "case": "identical",
+        "colour_mm3": 0,
+        "material_mm3": 0,
+        "purge_mm3": 15,
+        "purge_mm": 6.24
+      }
+    },
+    {
+      "name": "identical, material case and spaces ignored, lower-case hex",
+      "old": {
+        "material": " pla ",
+        "color": "1a1a1a"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "1A1A1A"
+      },
+      "expect": {
+        "case": "identical",
+        "colour_mm3": 0,
+        "material_mm3": 0,
+        "purge_mm3": 15,
+        "purge_mm": 6.24
+      }
+    },
+    {
+      "name": "same colour, different material: formula floor 60 + 150",
+      "old": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "new": {
+        "material": "PETG",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FFFFFF",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 0.0,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 150,
+        "purge_mm3": 210,
+        "purge_mm": 87.32
+      }
+    },
+    {
+      "name": "nearly same colour: formula floor 60",
+      "old": {
+        "material": "PLA",
+        "color": "808080"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "818080"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "808080",
+        "new_colour_used": "818080",
+        "formula": {
+          "hs_flush": 0.902,
+          "lumi_flush": 4.9842,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 0,
+        "purge_mm3": 60,
+        "purge_mm": 24.95
+      }
+    },
+    {
+      "name": "black to white",
+      "old": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "white to black",
+      "old": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FFFFFF",
+        "new_colour_used": "000000",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 80.0,
+          "raw": 80.0
+        },
+        "colour_mm3": 80,
+        "material_mm3": 0,
+        "purge_mm3": 80,
+        "purge_mm": 33.26
+      }
+    },
+    {
+      "name": "red to blue",
+      "old": {
+        "material": "PLA",
+        "color": "FF0000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "0000FF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FF0000",
+        "new_colour_used": "0000FF",
+        "formula": {
+          "hs_flush": 230.0,
+          "lumi_flush": 15.2,
+          "raw": 237.9644
+        },
+        "colour_mm3": 237,
+        "material_mm3": 0,
+        "purge_mm3": 237,
+        "purge_mm": 98.54
+      }
+    },
+    {
+      "name": "blue to yellow (hue distance capped at 1.2)",
+      "old": {
+        "material": "PLA",
+        "color": "0000FF"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "FFFF00"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "0000FF",
+        "new_colour_used": "FFFF00",
+        "formula": {
+          "hs_flush": 276.0,
+          "lumi_flush": 470.6025,
+          "raw": 653.857
+        },
+        "colour_mm3": 653,
+        "material_mm3": 0,
+        "purge_mm3": 653,
+        "purge_mm": 271.52
+      }
+    },
+    {
+      "name": "yellow to blue (darker: hs capped by 0.67 V_new + 0.33 V_old)",
+      "old": {
+        "material": "PLA",
+        "color": "FFFF00"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "0000FF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FFFF00",
+        "new_colour_used": "0000FF",
+        "formula": {
+          "hs_flush": 230.0,
+          "lumi_flush": 62.4,
+          "raw": 266.7316
+        },
+        "colour_mm3": 266,
+        "material_mm3": 0,
+        "purge_mm3": 266,
+        "purge_mm": 110.6
+      }
+    },
+    {
+      "name": "red to green",
+      "old": {
+        "material": "PLA",
+        "color": "FF0000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "00FF00"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FF0000",
+        "new_colour_used": "00FF00",
+        "formula": {
+          "hs_flush": 276.0,
+          "lumi_flush": 235.4326,
+          "raw": 443.3778
+        },
+        "colour_mm3": 443,
+        "material_mm3": 0,
+        "purge_mm3": 443,
+        "purge_mm": 184.2
+      }
+    },
+    {
+      "name": "grey to white",
+      "old": {
+        "material": "PLA",
+        "color": "808080"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "808080",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 343.7736,
+          "raw": 343.7736
+        },
+        "colour_mm3": 343,
+        "material_mm3": 0,
+        "purge_mm3": 343,
+        "purge_mm": 142.62
+      }
+    },
+    {
+      "name": "orange to light grey",
+      "old": {
+        "material": "PETG",
+        "color": "FF8000"
+      },
+      "new": {
+        "material": "PETG",
+        "color": "C0C0C0"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FF8000",
+        "new_colour_used": "C0C0C0",
+        "formula": {
+          "hs_flush": 230.0,
+          "lumi_flush": 153.0734,
+          "raw": 333.9736
+        },
+        "colour_mm3": 333,
+        "material_mm3": 0,
+        "purge_mm3": 333,
+        "purge_mm": 138.46
+      }
+    },
+    {
+      "name": "black to white, material change",
+      "old": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PETG",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 150,
+        "purge_mm3": 710,
+        "purge_mm": 295.22
+      }
+    },
+    {
+      "name": "old colour unknown: treated as black",
+      "old": {
+        "material": "PLA",
+        "color": null
+      },
+      "new": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "old colour unparseable ('#' is not wire format): treated as black",
+      "old": {
+        "material": "PLA",
+        "color": "#FFFFFF"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "new colour unknown: treated as white",
+      "old": {
+        "material": "PLA",
+        "color": "0000FF"
+      },
+      "new": {
+        "material": "PLA",
+        "color": null
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "0000FF",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 230.0,
+          "lumi_flush": 516.1323,
+          "raw": 661.8179
+        },
+        "colour_mm3": 661,
+        "material_mm3": 0,
+        "purge_mm3": 661,
+        "purge_mm": 274.84
+      }
+    },
+    {
+      "name": "new colour unparseable: treated as white",
+      "old": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "GGGGGG"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "old material unknown",
+      "old": {
+        "material": null,
+        "color": "FFFFFF"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FFFFFF",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 0.0,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 150,
+        "purge_mm3": 210,
+        "purge_mm": 87.32
+      }
+    },
+    {
+      "name": "new material unknown",
+      "old": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "new": {
+        "material": null,
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "FFFFFF",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 0.0,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 150,
+        "purge_mm3": 210,
+        "purge_mm": 87.32
+      }
+    },
+    {
+      "name": "nothing known about old (mixed / unknown residue)",
+      "old": null,
+      "new": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 150,
+        "purge_mm3": 710,
+        "purge_mm": 295.22
+      }
+    },
+    {
+      "name": "nothing known about old, new red",
+      "old": null,
+      "new": {
+        "material": "PLA",
+        "color": "FF0000"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FF0000",
+        "formula": {
+          "hs_flush": 230.0,
+          "lumi_flush": 241.0865,
+          "raw": 408.0105
+        },
+        "colour_mm3": 408,
+        "material_mm3": 150,
+        "purge_mm3": 558,
+        "purge_mm": 232.02
+      }
+    },
+    {
+      "name": "additional_colors [] counts as one colour: identical",
+      "old": {
+        "material": "PLA",
+        "color": "1A1A1A",
+        "additional_colors": []
+      },
+      "new": {
+        "material": "PLA",
+        "color": "1A1A1A"
+      },
+      "expect": {
+        "case": "identical",
+        "colour_mm3": 0,
+        "material_mm3": 0,
+        "purge_mm3": 15,
+        "purge_mm": 6.24
+      }
+    },
+    {
+      "name": "unparseable additional colour makes the colour unknown",
+      "old": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "000000",
+        "additional_colors": [
+          "12345"
+        ]
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "multi-colour new: worst pair counts",
+      "old": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "000000",
+        "additional_colors": [
+          "FFFFFF"
+        ]
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "multi-colour old: worst pair counts",
+      "old": {
+        "material": "PLA",
+        "color": "FFFFFF",
+        "additional_colors": [
+          "000000"
+        ]
+      },
+      "new": {
+        "material": "PLA",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "multi-colour, same set in another order: identical",
+      "old": {
+        "material": "PLA",
+        "color": "FF0000",
+        "additional_colors": [
+          "0000FF"
+        ]
+      },
+      "new": {
+        "material": "PLA",
+        "color": "0000FF",
+        "additional_colors": [
+          "FF0000"
+        ]
+      },
+      "expect": {
+        "case": "identical",
+        "colour_mm3": 0,
+        "material_mm3": 0,
+        "purge_mm3": 15,
+        "purge_mm": 6.24
+      }
+    },
+    {
+      "name": "multi-colour both dark",
+      "old": {
+        "material": "PLA",
+        "color": "000000",
+        "additional_colors": [
+          "101010"
+        ]
+      },
+      "new": {
+        "material": "PLA",
+        "color": "000000",
+        "additional_colors": [
+          "202020"
+        ]
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "202020",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 130.983,
+          "raw": 130.983
+        },
+        "colour_mm3": 130,
+        "material_mm3": 0,
+        "purge_mm3": 130,
+        "purge_mm": 54.05
+      }
+    },
+    {
+      "name": "base type: PLA Matte to PLA, same colour: identical",
+      "old": {
+        "material": "PLA Matte",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "expect": {
+        "case": "identical",
+        "colour_mm3": 0,
+        "material_mm3": 0,
+        "purge_mm3": 15,
+        "purge_mm": 6.24
+      }
+    },
+    {
+      "name": "base type: PLA+ to PLA Silk, black to white: no material term",
+      "old": {
+        "material": "PLA+",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA Silk",
+        "color": "FFFFFF"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "FFFFFF",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 560.0,
+          "raw": 560.0
+        },
+        "colour_mm3": 560,
+        "material_mm3": 0,
+        "purge_mm3": 560,
+        "purge_mm": 232.85
+      }
+    },
+    {
+      "name": "base type: PLA to PETG still a material change",
+      "old": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PETG",
+        "color": "000000"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "000000",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 0.0,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 150,
+        "purge_mm3": 210,
+        "purge_mm": 87.32
+      }
+    },
+    {
+      "name": "base type: PLA-S is not PLA",
+      "old": {
+        "material": "PLA-S",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "000000",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 0.0,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 150,
+        "purge_mm3": 210,
+        "purge_mm": 87.32
+      }
+    },
+    {
+      "name": "base type: PLA-CF is not PLA",
+      "old": {
+        "material": "PLA-CF",
+        "color": "000000"
+      },
+      "new": {
+        "material": "PLA",
+        "color": "000000"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "000000",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 0.0,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 150,
+        "purge_mm3": 210,
+        "purge_mm": 87.32
+      }
+    },
+    {
+      "name": "base type: Unknown is no material",
+      "old": {
+        "material": "Unknown",
+        "color": "000000"
+      },
+      "new": {
+        "material": "Unknown",
+        "color": "000000"
+      },
+      "expect": {
+        "case": "formula",
+        "old_colour_used": "000000",
+        "new_colour_used": "000000",
+        "formula": {
+          "hs_flush": 0.0,
+          "lumi_flush": 0.0,
+          "raw": 60.0
+        },
+        "colour_mm3": 60,
+        "material_mm3": 150,
+        "purge_mm3": 210,
+        "purge_mm": 87.32
+      }
+    }
+  ]
+}

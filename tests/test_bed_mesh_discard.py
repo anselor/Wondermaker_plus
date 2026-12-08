@@ -257,3 +257,23 @@ def test_wmp_recovery_registers_the_command_and_publishes_availability(tmp_path)
 def test_screen_helper_publishes_the_field():
     import wmp_screen_features
     assert 'bed_mesh_discard_available' in wmp_screen_features.MAINTENANCE
+
+
+def test_discard_drops_the_maintenance_mesh_saved_for_its_bed_temperature(env):
+    """Bed Leveling saves the new mesh as default and as bed_<C>; Discard drops both."""
+    e = env()
+    calibrate(e)
+    e.mesh.pmgr.save_profile('bed_60')
+    assert 'bed_mesh bed_60' in e.config.status_save_pending
+    assert run(e) == 'Discarded the new bed mesh; the saved mesh is active again.'
+    assert 'bed_mesh bed_60' not in e.config.status_save_pending
+    assert 'bed_60' not in e.mesh.pmgr.get_profiles()
+    assert e.config.status_save_pending == {'extruder': {'pid_kp': '25'}}
+
+
+def test_discard_of_a_named_profile_leaves_other_profiles(env):
+    e = env()
+    calibrate(e)
+    e.mesh.pmgr.save_profile('bed_60')
+    run(e, PROFILE='bed_60')
+    assert 'bed_mesh default' in e.config.status_save_pending

@@ -370,6 +370,22 @@ def test_retry_snapshot_rejects_replaced_ace_with_unchanged_assignments(tmp_path
     assert svc.ace.physical_assignment_snapshot('ace0', registration) is None
 
 
+def test_retry_snapshot_ignores_an_int11_unidentified_row(tmp_path):
+    svc = service(tmp_path)
+    registration = {'field': 'usb_serial', 'value': 'original'}
+    status = dict(schema=1, session='42', config_revision=5, editor_revision=8,
+                  units=[dict(id='ace0', slots=[{'index': 0, 'head': 'h0'}])])
+    # openACE unit-is-its-UID (int-11) editor row: `unidentified`, no `replacement`.
+    editor = dict(session='42', revision=8,
+                  units={'ace0': dict(usb_serial='original', unidentified=True)})
+    svc.ace.printer.objects.update(
+        openace_ui=SimpleNamespace(get_status=lambda now: status),
+        openace_editor=SimpleNamespace(get_status=lambda now: editor))
+    assert svc.ace.physical_assignment_snapshot('ace0', registration) == (42, 5, {'ace0:0': 'h0'})
+    editor['units']['ace0']['usb_serial'] = 'other'
+    assert svc.ace.physical_assignment_snapshot('ace0', registration) is None
+
+
 def test_adoption_commits_one_reviewed_unit_and_replays_receipt(tmp_path):
     host = PublicHost()
     calls = []
@@ -395,3 +411,40 @@ def test_adoption_commits_one_reviewed_unit_and_replays_receipt(tmp_path):
     assert service(tmp_path, host).submit('helper', 'adopt-r1', reviewed) == result
     assert svc.submit('helper', 'adopt-r2', reviewed)['state'] == 'refused'
     assert calls == [(12, reviewed['adopt'])]
+
+
+# openACE int-11 ("a unit is its UID", openACE fd83cfd): editor unit rows lose
+# `replacement` and gain `unidentified`; candidates gain `uid`; adoption is
+# refused during a print ("busy") and for a known UID.
+def test_int11_editor_rows_without_replacement_still_bind_slot_assignments(tmp_path):
+    svc = service(tmp_path)
+    registration = {'field': 'usb_serial', 'value': 'original'}
+    status = dict(schema=1, session='42', config_revision=5, editor_revision=8,
+                  units=[dict(id='ace0', slots=[{'index': 0, 'head': 'h0'}])])
+    editor = dict(session='42', revision=8,
+                  units={'ace0': dict(usb_serial='original', usb_path=None, device='8f3b395a47b091083536364b',
+                                      unidentified=False, observed_device=None, slots=[])},
+                  candidates=[dict(usb_serial='new', uid='1234abcd', claimed_by=None, label='C', slots=4)])
+    svc.ace.printer.objects.update(
+        openace_ui=SimpleNamespace(get_status=lambda now: status),
+        openace_editor=SimpleNamespace(get_status=lambda now: editor))
+    assert svc.ace.physical_assignment_snapshot('ace0', registration) == (42, 5, {'ace0:0': 'h0'})
+    # A UID-less unit with records is still the registered unit; openACE offers Remove.
+    editor['units']['ace0']['unidentified'] = True
+    assert svc.ace.physical_assignment_snapshot('ace0', registration) == (42, 5, {'ace0:0': 'h0'})
+
+
+@pytest.mark.parametrize('reason, code', [
+    ('a print is in progress; adopt the unit when it has finished', 'busy'),
+    ('that is ACE A; nothing added', 'refused')])
+def test_int11_adoption_refusals_pass_through_plainly(tmp_path, reason, code):
+    host = PublicHost()
+    def adopt_unit(revision, settings):
+        return dict(ok=False, state='refused', reason=reason, code=code,
+                    config_revision=revision, unit=None, detail=reason)
+    host.tool_maps.adopt_unit = adopt_unit
+    svc = service(tmp_path, host)
+    reviewed = dict(backend_session=svc.ace.tool_map_snapshot()['session'], config_revision=12,
+                    adopt=dict(usb_serial='new', name='', slots=[dict(slot=i, head=None) for i in range(4)]))
+    result = svc.submit('helper', 'adopt-busy', reviewed)
+    assert result['state'] == 'refused' and reason in result.get('reason', '') + result.get('error', '')

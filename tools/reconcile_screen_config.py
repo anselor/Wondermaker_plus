@@ -33,6 +33,8 @@ def owned_options(section):
         return ('runout_gcode', 'insert_gcode', 'pause_on_runout')
     if section.startswith(('gcode_macro ', 'delayed_gcode ')) or section == 'homing_override':
         return ('gcode', 'rename_existing', 'axes')
+    if section == 'idle_timeout':
+        return ('gcode',)
     return ()
 
 
@@ -190,6 +192,9 @@ def plan(root, directory):
     import io
     stream = io.StringIO()
     output.write(stream)
+    if output.has_section('idle_timeout'):
+        stream = io.StringIO(stream.getvalue().replace(
+            '[idle_timeout]\n', '# WM+ owns this gcode: it turns the motors off when idle, since print end leaves them locked.\n[idle_timeout]\n', 1))
     material_include = '[include wm_material*.cfg]\n\n' if not base.has_section('wm_material') else ''
     rest = (OWNERSHIP + json.dumps(ownership, sort_keys=True, separators=(',', ':')) + '\n'
             + '# Generated behavior only; machine settings remain in their original files.\n'

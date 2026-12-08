@@ -5,13 +5,15 @@ namespace wmp_ui { namespace native {
 // A normal Stop already has its own terminal result. Only suppress a duplicate
 // stock warning when a fresh, matching receipt proves cleanup completed. Neither
 // Stop intent alone nor text resembling a cancellation is enough authority.
+// "held" is the park result when openACE owns the tools (calibration, Home
+// or bed level); the result page already reports the cancel.
 inline bool confirmed_calibration_cancel_notice(const Json&data,
  const std::string&session,const std::string&request,
  const std::string&text)noexcept {
  try {
   if(session.size()!=32||request.size()!=32||text.empty()
      ||!data.value("fresh",false)||data.value("printer_state","")!="ready"
-     ||!mode_of(data).standalone()||data.value("calibration_active",true)
+     ||!mode_of(data).controlled()||data.value("calibration_active",true)
      ||data.value("calibration_session","")!=session
      ||!data.value("maintenance_cancel_requested",false)
      ||data.value("maintenance_cancel_session","")!=session
@@ -30,7 +32,7 @@ inline bool confirmed_calibration_cancel_notice(const Json&data,
   const auto offsets=cleanup.value("offsets",""),park=cleanup.value("park","");
   return cleanup.value("state","")=="complete"&&cleanup.value("error","").empty()
     &&(offsets=="restored"||offsets=="not_needed")
-    &&(park=="parked"||park=="already_docked"||park=="not_moved"||(operation=="home"&&park=="held"));
+    &&(park=="parked"||park=="already_docked"||park=="not_moved"||park=="held");
  }catch(...){return false;}
 }
 }}

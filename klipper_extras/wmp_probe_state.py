@@ -185,7 +185,7 @@ class ProbeEditorReceipt:
             raise
 
     @classmethod
-    def prepare(cls, session, gcode, current_session, admit, prepare, failed=None):
+    def prepare(cls, session, gcode, current_session, admit, prepare, failed=None, start_editing=None):
         """Capture the raw helper registration before Klipper wraps ACCEPT.
 
         Called by the editor owner under command serialization. Restore the
@@ -240,6 +240,8 @@ class ProbeEditorReceipt:
             handler = gcode.ready_gcode_handlers['ACCEPT']
             receipt.current = lambda: (current_session(), receipt.helper
                 if gcode.ready_gcode_handlers.get('ACCEPT') in (None, handler) else None)
+            if start_editing is not None:
+                start_editing(receipt)
             return receipt
         except Exception:
             for receipt in captured:
@@ -269,6 +271,49 @@ class ProbeEditorReceipt:
         self._binding()
         if self.state != state:
             raise ValueError('Probe editor is ' + self.state)
+
+    def measured_contact(self):
+        """Read the reference captured by the stock probe calibration."""
+        if getattr(self.finalizer, '__name__', '') != 'probe_calibrate_finalize':
+            return None
+        owner = getattr(self.finalizer, '__self__', None)
+        contact = getattr(owner, 'probe_calibrate_z', None)
+        if (isinstance(contact, bool) or not isinstance(contact, (int, float))
+                or not math.isfinite(contact)):
+            raise ValueError('Measured probe contact is unavailable. Re-probe before adjusting Z.')
+        return contact
+
+    def saved_gap_adjustment(self):
+        self._require('editing')
+        contact = self.measured_contact()
+        owner = getattr(self.finalizer, '__self__', None)
+        read_offsets = getattr(getattr(owner, 'probe', None), 'get_offsets', None)
+        if contact is None or not callable(read_offsets):
+            return None
+        offset = read_offsets()[2]
+        current = self.helper.get_kinematics_pos()[2]
+        if not math.isfinite(offset) or not math.isfinite(current) or offset >= 0:
+            return None
+        # The current position is the stock clearance above freshly measured
+        # contact. Start only within that established interval.
+        destination = contact - offset
+        if not contact < destination < current:
+            return None
+        # Round toward the clearance position so quantization cannot lower
+        # the nozzle farther than the loaded paper-gap setting.
+        adjust = math.ceil((destination - current) * 1000.) / 1000.
+        return adjust if adjust < 0 else None
+
+    def check_jog(self, step):
+        self._require('editing')
+        contact = self.measured_contact()
+        if contact is None:
+            return
+        current = self.helper.get_kinematics_pos()[2]
+        if not math.isfinite(current):
+            raise ValueError('Current probe position is unavailable. Re-probe before adjusting Z.')
+        if current + float(step) < contact - 1.e-9:
+            raise ValueError('This move would go past measured contact. Use a smaller step or re-probe.')
 
     def save(self, session, token, admit, persist):
         # session and token are not compared; the open editor is saved.

@@ -1,0 +1,600 @@
+{
+ "_doc": "printer.wm_material.preload (protocol 1) scenarios for the screen; standalone_* use filament_operation progress, openace_* use openace_progress.operation load_direct (origin preload). load.skipped lists listed heads no longer held; heads[].fed true means filament reached the nozzle (Release refused).",
+ "one_gripped": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h1",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "idle",
+    "queue": [],
+    "current": "",
+    "done": [],
+    "error": ""
+   },
+   "revision": 1
+  }
+ },
+ "three_gripped": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h1",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h3",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "idle",
+    "queue": [],
+    "current": "",
+    "done": [],
+    "error": ""
+   },
+   "revision": 1
+  }
+ },
+ "all_states": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h1",
+     "state": "released",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h2",
+     "state": "waiting",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h3",
+     "state": "failed",
+     "error": "Head 4 is not held any more.",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "running",
+    "queue": [
+     "h2",
+     "h0"
+    ],
+    "current": "h2",
+    "done": [],
+    "error": ""
+   },
+   "revision": 5
+  }
+ },
+ "disabled": {
+  "preload": {
+   "enabled": false,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h1",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "idle",
+    "queue": [],
+    "current": "",
+    "done": [],
+    "error": ""
+   },
+   "revision": 1
+  }
+ },
+ "protocol_2": {
+  "preload": {
+   "enabled": true,
+   "protocol": 2,
+   "heads": [
+    {
+     "head": "h1",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "idle",
+    "queue": [],
+    "current": "",
+    "done": [],
+    "error": ""
+   },
+   "revision": 1
+  }
+ },
+ "standalone_running": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "loading",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h1",
+     "state": "waiting",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h3",
+     "state": "waiting",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "running",
+    "queue": [
+     "h0",
+     "h1",
+     "h3"
+    ],
+    "current": "h0",
+    "done": [],
+    "error": ""
+   },
+   "revision": 7
+  },
+  "filament_operation": {
+   "id": "preload-op-1",
+   "head": "h0",
+   "action": "load",
+   "state": "running",
+   "phase": "heating",
+   "steps": [
+    {
+     "phase": "preparing",
+     "label": "Position head"
+    },
+    {
+     "phase": "heating",
+     "label": "Heat nozzle"
+    },
+    {
+     "phase": "feeding",
+     "label": "Load filament"
+    },
+    {
+     "phase": "purging",
+     "label": "Purge nozzle"
+    }
+   ]
+  }
+ },
+ "standalone_second": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "loaded",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h1",
+     "state": "loading",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h3",
+     "state": "waiting",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "running",
+    "queue": [
+     "h0",
+     "h1",
+     "h3"
+    ],
+    "current": "h1",
+    "done": [
+     "h0"
+    ],
+    "error": ""
+   },
+   "revision": 8
+  },
+  "filament_operation": {
+   "id": "preload-op-2",
+   "head": "h1",
+   "action": "load",
+   "state": "running",
+   "phase": "purging",
+   "steps": [
+    {
+     "phase": "preparing",
+     "label": "Position head"
+    },
+    {
+     "phase": "heating",
+     "label": "Heat nozzle"
+    },
+    {
+     "phase": "feeding",
+     "label": "Load filament"
+    },
+    {
+     "phase": "purging",
+     "label": "Purge nozzle"
+    }
+   ]
+  }
+ },
+ "standalone_complete": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "loaded",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h1",
+     "state": "loaded",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h3",
+     "state": "loaded",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "complete",
+    "queue": [
+     "h0",
+     "h1",
+     "h3"
+    ],
+    "current": "",
+    "done": [
+     "h0",
+     "h1",
+     "h3"
+    ],
+    "error": ""
+   },
+   "revision": 9
+  }
+ },
+ "standalone_failed": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "loaded",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h1",
+     "state": "failed",
+     "error": "Filament did not reach the nozzle of Head 2.",
+     "since": 100.0
+    },
+    {
+     "head": "h3",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "failed",
+    "queue": [
+     "h0",
+     "h1",
+     "h3"
+    ],
+    "current": "",
+    "done": [
+     "h0"
+    ],
+    "error": ""
+   },
+   "revision": 9
+  }
+ },
+ "standalone_stopped": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h1",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h3",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "stopped",
+    "queue": [
+     "h0",
+     "h1",
+     "h3"
+    ],
+    "current": "",
+    "done": [],
+    "error": "Stopped."
+   },
+   "revision": 9
+  }
+ },
+ "openace_running": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h1",
+     "state": "loading",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h2",
+     "state": "waiting",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "running",
+    "queue": [
+     "h1",
+     "h2"
+    ],
+    "current": "h1",
+    "done": [],
+    "error": ""
+   },
+   "revision": 3
+  },
+  "openace_progress": {
+   "schema": 1,
+   "operation": {
+    "id": "ace-preload-1",
+    "kind": "load_direct",
+    "origin": "preload",
+    "head": "h1",
+    "source": "external:h1",
+    "phases": [
+     {
+      "key": "position",
+      "state": "done"
+     },
+     {
+      "key": "heat",
+      "state": "active"
+     },
+     {
+      "key": "push",
+      "state": "pending"
+     },
+     {
+      "key": "purge",
+      "state": "pending"
+     }
+    ],
+    "result": null,
+    "message": ""
+   }
+  }
+ },
+ "openace_push": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h1",
+     "state": "loading",
+     "error": "",
+     "since": 100.0
+    },
+    {
+     "head": "h2",
+     "state": "waiting",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "running",
+    "queue": [
+     "h1",
+     "h2"
+    ],
+    "current": "h1",
+    "done": [],
+    "error": ""
+   },
+   "revision": 4
+  },
+  "openace_progress": {
+   "schema": 1,
+   "operation": {
+    "id": "ace-preload-1",
+    "kind": "load_direct",
+    "origin": "preload",
+    "head": "h1",
+    "source": "external:h1",
+    "phases": [
+     {
+      "key": "position",
+      "state": "done"
+     },
+     {
+      "key": "heat",
+      "state": "done"
+     },
+     {
+      "key": "push",
+      "state": "active"
+     },
+     {
+      "key": "purge",
+      "state": "pending"
+     }
+    ],
+    "result": null,
+    "message": ""
+   }
+  }
+ },
+ "openace_failed": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h1",
+     "state": "failed",
+     "error": "Filament did not reach Head 2.",
+     "since": 100.0
+    },
+    {
+     "head": "h2",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0
+    }
+   ],
+   "load": {
+    "state": "failed",
+    "queue": [
+     "h1",
+     "h2"
+    ],
+    "current": "",
+    "done": [],
+    "error": ""
+   },
+   "revision": 6
+  }
+ },
+ "standalone_skipped": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h0",
+     "state": "loaded",
+     "error": "",
+     "since": 100.0,
+     "fed": true
+    }
+   ],
+   "load": {
+    "state": "complete",
+    "queue": [
+     "h0"
+    ],
+    "current": "",
+    "done": [
+     "h0"
+    ],
+    "error": "",
+    "skipped": {
+     "h2": "Head 3 is not held any more."
+    }
+   },
+   "revision": 12
+  }
+ },
+ "fed_gripped": {
+  "preload": {
+   "enabled": true,
+   "protocol": 1,
+   "heads": [
+    {
+     "head": "h1",
+     "state": "gripped",
+     "error": "",
+     "since": 100.0,
+     "fed": true
+    }
+   ],
+   "load": {
+    "state": "idle",
+    "queue": [],
+    "current": "",
+    "done": [],
+    "error": ""
+   },
+   "revision": 13
+  }
+ }
+}

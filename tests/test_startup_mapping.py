@@ -44,21 +44,19 @@ def test_mapping_survives_startup_and_interruption(initial, first_tool, failure)
 
 
 @pytest.mark.parametrize('first_tool', [False, True])
-def test_saved_mesh_start_without_default_measures_full_mesh_and_continues(first_tool):
+def test_saved_mesh_start_without_default_prints_without_a_mesh(first_tool):
+    """Owner decision 2026-12-05: OFF never probes; with no saved mesh the
+    print runs without compensation and is not saved for continuing."""
     model = RecoveryModel()
     model.sv['probe_with_initial_tool'] = first_tool
     model.p['bed_mesh']['profiles'].pop('default')
     model.disk_profiles.pop('default')
     model.run('G31')
     model.start(INITIAL_TOOL=3, ADAPTIVE=1)
-    probes = [args for command, args in model.events if command == 'BED_MESH_CALIBRATE']
-    assert len(probes) == 1 and probes[0].get('PROFILE') == 'wmp_print'
-    assert 'ADAPTIVE' not in probes[0]
-    assert model.p['bed_mesh']['profile_name'] == 'wmp_print'
+    assert not any(command == 'BED_MESH_CALIBRATE' for command, args in model.events)
+    assert not any(command == 'BED_MESH_PROFILE_BASE' for command, args in model.events)
     assert model.p['gcode_macro START_PRINT']['print_body_ready'] is True
-    assert model.sv['probe_tool'] == (3 if first_tool else 0)
-    assert not any(command == 'BED_MESH_PROFILE_BASE' and args.get('LOAD') == 'default'
-                   for command, args in model.events)
+    assert model.sv['probe_tool'] == 0
 
 
 def test_saved_default_still_loads_without_unrequested_reprobe():

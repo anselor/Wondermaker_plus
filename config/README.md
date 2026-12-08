@@ -380,6 +380,56 @@ When disabled, requests are ignored. The setting is not shown on the
 touchscreen. `printer.wmp_case_light` reports `attention_enabled` and
 `attention_active`.
 
+#### Attention alerts
+
+`wm_material` (wmp_attention.py) uses the attention signal whenever WM+ waits
+on the user:
+
+| Wait | Alert starts |
+|---|---|
+| Hand-fed Load | the nozzle is hot and filament is expected at the head sensor |
+| Hand-fed Unload on an openACE external head | the filament is to be pulled out |
+| Pause | M600, a runout on the paused head, or a head change fault |
+| openACE | `openace_ui.attention` is set |
+| Calibration | an attempt has waited for review for 10 s |
+| Bed clearance | a platform stall or a blocked bed clearance waits for the user |
+| Nozzle scrub | the scrub prompt (`_WMP_SCRUB_ATTENTION VALUE=1`) |
+
+While a wait alerts, the case light blinks, the waiting head's RGB LED
+(`T<N>_RGB`) flashes amber, and the head shakes once (below). When the alert
+ends the LED shows the vendor colour for that head's filament sensor: blue
+with filament, red without. While `printer.openace.operation` or
+`openace_ui.busy` is set, openACE drives the head LEDs, so no head LED flashes
+and a running flash stops at once, leaving the LED to openACE.
+
+Any user action ends the alert: a door opening or closing, filament pushed
+into any head, a screen tap (the screen posts `wmp/attention/ack`), or the wait
+ending. `_WMP_ATTENTION_ACK` does the same from the console. A wait still
+active 5 minutes after an ack alerts again; each ack restarts the 5 minutes.
+The ack only stops these signals; openACE's own attention record is unchanged.
+`printer.wmp_attention` and the `wmp_screen` field `attention` report
+`active`, `owners` (waits alerting), `waits` and `shake`.
+
+The head shake moves the mounted head ±0.3 mm along X (Y when X has less than
+1 mm margin to its limits) about 20 times, about 0.5 s, at no more than the
+configured `max_accel`, and ends where it started. It runs at the start of an
+alert and on each re-alert, with `M400` before and after, and is logged. It
+does not run unless X and Y are homed, a head is mounted and locked, and no
+print is running or paused, no head change, homing, calibration or openACE
+operation runs, and no Load or Unload is moving. Turn it off or on with:
+
+```gcode
+SET_ATTENTION_SHAKE ENABLE=0
+SET_ATTENTION_SHAKE ENABLE=1
+```
+
+The setting is saved as `wmp_attention_shake` and is on by default.
+
+A hand-fed Load that times out waiting for filament (3 minutes) turns the
+heater off and reports `reason: "insert_timeout"` and
+`retry: {head, action: "load", source}` in `filament_operation`; Retry sends
+the same `WMP_FILAMENT_SEQUENCE` again, which reheats.
+
 ### Guided nozzle scrub
 
 The [guided nozzle scrub](../docs/nozzle-scrub.md) mounts and heats each head

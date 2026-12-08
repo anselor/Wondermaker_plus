@@ -338,6 +338,19 @@ class BottomZ:
             self.platform_stall_pending = False
             self.clearance = {}
 
+    def bed_temperature_max(self):
+        """Highest Bed Leveling temperature G29 BED= accepts (max_temp - 5)."""
+        cached = getattr(self, '_bed_temperature_max', None)
+        if cached is None:
+            try:
+                config = self.printer.lookup_object('configfile', None)
+                settings = config.get_status(None)['settings'] if config is not None else {}
+                cached = float(settings['heater_bed']['max_temp']) - 5
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return 115.  # No heater_bed (yet): not cached, read again next time.
+            self._bed_temperature_max = cached
+        return cached
+
     def get_status(self, eventtime):
         try:
             xy_probe_height = self.calibration.xy_probe_height()
@@ -358,6 +371,7 @@ class BottomZ:
                 'bed_clearance_protocol': 1,
                 'bed_raise_available': self._raise_offered(),
                 'bed_mesh_discard_available': self.mesh_discard.available(),
+                'bed_temperature_max': self.bed_temperature_max(),
                 'clearance_home': self.clearance_home_pending(),
                 'calibration_failed': self.calibration.failure,
                 'calibration_active': calibration_active,

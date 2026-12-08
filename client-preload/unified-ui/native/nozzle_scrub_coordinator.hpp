@@ -14,6 +14,14 @@ namespace wmp_ui { namespace native {
 // to Maintenance START, calibration admission, the vendor worker's offset
 // stage and the GUI tick.
 //
+// Surfaces: Prepare opens in the tab pane of the page whose START was
+// pressed (in the setup guide, which has no tabs, over the whole screen). From the offset stage
+// on the screen lives in the tab pane of the calibration page (host). The run
+// does not depend on the screen: when the person goes to another tab the
+// stock page manager empties the calibration page, the screen goes with it
+// and the run goes on; the screen is built again, in the current stage,
+// whenever the calibration page is open (RunningNow opens it).
+//
 // The coordinator shares Runtime's mutex. It guards the flow, the bound and
 // result requests, the re-check result, pending_, stopping_ and failure_wait_ms_, together with
 // Runtime's calibration reservation and binding (read here through reserved_
@@ -31,10 +39,7 @@ class NozzleScrubCoordinator {
  // cancel whose restore was sent, and the last restore state status reported
  // for the request.
  std::vector<unsigned> result_flagged_;bool result_saved_anyway_=false,result_cancelled_=false;std::string result_restore_;
- StockNozzleScrub screen_;void*start_button_=nullptr;bool decided_=false;int shown_=ScreenNone;std::atomic<int>action_{ActionNone};
- // Display inactive time (ms) at the previous GUI tick and that tick's time
- // (seconds, now_); -1 before the first tick.
- std::uint32_t inactive_=0;double inactive_at_=-1;
+ StockNozzleScrub screen_;void*start_button_=nullptr,*host_=nullptr;bool decided_=false;int shown_=ScreenNone;std::atomic<int>action_{ActionNone};
  // Longest wait at the park send for status to report a failure the vendor
  // worker already knows of. Status is polled well within this time.
  int failure_wait_ms_=5000;
@@ -80,7 +85,22 @@ class NozzleScrubCoordinator {
    wait(lock,250);
   }
  }
- void dismiss(int shown=ScreenNone){screen_.created(nullptr);shown_=shown;if(shown==ScreenNone)start_button_=nullptr;}
+ void dismiss(int shown=ScreenNone){screen_.created(nullptr);shown_=shown;host_=nullptr;if(shown==ScreenNone)start_button_=nullptr;}
+ // The stock page object holds: its ancestor that is a child of the active
+ // screen, or nullptr.
+ static void*stock_page(void*object){
+  auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
+  for(unsigned depth=0;stock_object_valid(object)&&depth<32;++depth){
+   auto*parent=stock_function<void*(*)(void*)>(lv_obj_get_parent)(object);
+   if(parent==screen)return object;
+   object=parent;
+  }
+  return nullptr;
+ }
+ // States from the offset stage on, while the scrub has a screen to show.
+ static bool running_state(ScrubState s){
+  return s!=ScrubState::Idle&&s!=ScrubState::Prepare&&s!=ScrubState::StockChecks&&s!=ScrubState::Failed;
+ }
  // CONFIRM on Prepare. Wire brush sets the vendor mode byte to rapid and binds
  // the scrub to the request the admission below creates. The remembered START
  // click is then sent again and takes the normal admission path.
@@ -98,6 +118,9 @@ class NozzleScrubCoordinator {
  }
 public:
  std::function<bool()> cancel_requested;
+ // The page the scrub is shown on from the offset stage on: the calibration
+ // page while it is open on screen, otherwise nullptr.
+ std::function<void*()> host;
  // snapshot and now are Runtime's status snapshot and clock (seconds).
  // reserved and run_request are Runtime's calibration reservation and the
  // request of its binding, both guarded by mutex.
@@ -120,8 +143,9 @@ public:
  bool decided()const{return decided_;}
  // GUI thread, Maintenance START on the verified client with calibration
  // allowed to start. True when the Prepare screen was opened instead of
- // starting: offset calibration is ticked in Accurate mode.
- bool offer(void*start_button){
+ // starting: offset calibration is ticked in Accurate mode. setup: START of
+ // the setup guide, whose frame has no tabs.
+ bool offer(void*start_button,bool setup=false){
   if(!stock_object_valid(start_button))return false;
   const auto vendor=nozzle_scrub_vendor();
   if(vendor.selected[3]!=1||*vendor.rapid!=0)return false;
@@ -136,9 +160,10 @@ public:
    request_.clear();pending_=false;
    flow_.observe(data,now_());view=nozzle_scrub_view(flow_.facts());}
  nozzle_scrub_probe_height(view,data);
-  action_.store(ActionNone);start_button_=nullptr;shown_=ScreenNone;
+  action_.store(ActionNone);start_button_=nullptr;shown_=ScreenNone;host_=nullptr;
   if(view.state==ScrubState::Prepare){
-   screen_.created(stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr));screen_.update(view);
+   // The setup guide's Prepare covers the whole screen, as the guide does.
+   screen_.created(setup?stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr):stock_page(start_button),setup);screen_.update(view);
    if(screen_.visible()){start_button_=start_button;shown_=ScreenShown;return true;}
   }
   // Head count outside 1..4 or no screen: stock behaviour, nothing changed.
@@ -151,6 +176,8 @@ public:
  void bind_admitted_locked(const std::string&request){
   request_=pending_?request:std::string();pending_=false;
   if(!request_.empty())flow_.bind(request_);
+  // A failure left unread ends with the next run.
+  else if(flow_.facts().state==ScrubState::Failed)flow_.close();
   result_request_.clear();result_heads_=0;
   result_flagged_.clear();result_saved_anyway_=result_cancelled_=false;result_restore_.clear();
  }
@@ -245,6 +272,18 @@ public:
   if(caller==offset_park&&*vendor.failed==1&&early_save_available_locked())*vendor.failed=0;
   return true;
  }
+ // GUI thread. The scrub's RunningNow state: "running" from the offset
+ // stage until its worker returns, "attention" while it waits on the person
+ // (Ready to clean, the brush step, a cooled head to reheat, the Re-check
+ // choice), "failed" while a stopped scrub waits for BACK, otherwise empty.
+ // shown: the scrub is on screen now.
+ std::string running_now(bool*shown=nullptr)const{
+  ScrubState state;{std::lock_guard<std::mutex>lock(mutex_);state=flow_.facts().state;}
+  if(shown)*shown=shown_==ScreenShown&&screen_.visible();
+  if(state==ScrubState::Failed)return "failed";
+  if(state==ScrubState::ReturnPrompt||state==ScrubState::Scrub||state==ScrubState::Cooled||state==ScrubState::Recheck)return "attention";
+  return running_state(state)?"running":"";
+ }
  // Ends a worker hold unconditionally. Called when the runtime goes away.
  void shutdown()noexcept{
   try{{std::lock_guard<std::mutex>lock(mutex_);stopping_=true;}wake_.notify_all();}catch(...){}
@@ -256,18 +295,8 @@ public:
   {std::lock_guard<std::mutex>lock(mutex_);if(shown_==ScreenNone&&flow_.facts().state==ScrubState::Idle)return;}
   const auto data=snapshot_();const double now=now_();
   const bool external=action==ActionCancel&&data.value("calibration_cancel_protocol",0)==2&&cancel_requested&&cancel_requested();
-  // Any touch on the screen resets the display's inactive time, which the
-  // client counts in its own (wall-clock) LVGL tick. A touch is a decrease of
-  // that value since the previous GUI tick; it is reported at the previous
-  // tick's time on this clock, the earliest it can have happened, so a touch
-  // just before the signal started never releases it. A wall-clock step back
-  // smaller than the inactive time also reads as a decrease.
-  const auto inactive=stock_function<std::uint32_t(*)(void*)>(lv_disp_get_inactive_time)(nullptr);
-  const bool touch=inactive_at_>=0&&inactive<inactive_;const double touched_at=inactive_at_;
-  inactive_=inactive;inactive_at_=now;
   ScrubView view;bool start=false,brush=false,hold=false,bound=false;
   {std::lock_guard<std::mutex>lock(mutex_);
-   if(touch)flow_.touched(touched_at);
    if((external||data.value("maintenance_cancel_requested",false))&&data.value("maintenance_cancel_request",run_request_)==run_request_)flow_.cancel_out_of_band(now);
    flow_.observe(data,now);
    // The restore outcome of the result request, before the save's restart loses it.
@@ -287,28 +316,32 @@ public:
   bool cancel=false,close=false;
   if(view.state==ScrubState::Idle)dismiss();
   else if(view.state==ScrubState::Prepare){
-   // Prepare is created on the active screen; once it is gone nothing was chosen.
+   // Prepare is created on the page of START; once it is gone (the page
+   // closed or another tab opened) nothing was chosen.
    if(screen_.visible())screen_.update(view);else cancel=true;
   }
   else if(view.state==ScrubState::StockChecks)close=!bound; // admission refused or the worker ended early
   else{
    if(action==ActionBack&&view.back_visible)dismiss(ScreenLeft);
-   // A worker held for a choice always has a screen: a screen left earlier
-   // (removed while the worker measured, or under the result overlay) is
-   // created again.
+   // A worker held for a choice always has a screen: a screen left under
+   // the result overlay is created again.
    if(shown_==ScreenLeft&&hold&&view.cancel_visible)shown_=ScreenNone;
-   if(shown_==ScreenNone){
-    screen_.created(stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr));shown_=ScreenShown;
+   void*page=host?host():nullptr;
+   // The calibration page closed (another tab) or the screen was removed
+   // from it: the run goes on without a screen.
+   if(shown_==ScreenShown&&(page!=host_||!screen_.visible()))dismiss();
+   if(shown_==ScreenNone&&page){
+    screen_.created(page);shown_=ScreenShown;host_=page;
     screen_.update(view);
+    if(!screen_.visible())dismiss();
    }else if(shown_==ScreenShown)screen_.update(view);
-   // The stock UI removed the screen while the worker waits on it: same as CANCEL.
-   if(shown_==ScreenShown&&!screen_.visible()){dismiss(ScreenLeft);cancel=hold;}
    // Probing has ended once the stock result overlay is up. The same holds
    // for a cancelled scrub ("Cancelling..."): the result page takes over
    // through the save and the restart.
    if((view.state==ScrubState::Calibrate||view.state==ScrubState::Finished)&&result_shown)dismiss(ScreenLeft);
-   // The worker returned. A failure stays on screen until BACK.
-   if(!bound&&!(view.state==ScrubState::Failed&&shown_==ScreenShown))close=true;
+   // The worker returned. A failure stays until BACK, also while its page
+   // is closed (RunningNow shows it failed).
+   if(!bound&&!(view.state==ScrubState::Failed&&shown_!=ScreenLeft))close=true;
   }
   const bool auto_external=cancel&&view.state!=ScrubState::Prepare&&data.value("calibration_cancel_protocol",0)==2&&cancel_requested&&cancel_requested();
   if(cancel||close){

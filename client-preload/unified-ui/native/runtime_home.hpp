@@ -17,7 +17,7 @@ inline bool Runtime::begin_home(unsigned action){
     ||data.value("homing_operation_protocol",0)!=1||data.value("calibration_cancel_protocol",0)!=2)return refuse("Cancellable homing is unavailable. Check the WM+ backend and connection.");
  if(!begin_stock_calibration()){request_maintenance_refusal();return false;}
  auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
- if(!home_status_.show(layer)){stock_calibration_enqueue_failed();return refuse("Homing progress could not open. Nothing was sent.");}
+ if(!home_status_.show(surface::tab_pane(layer))){stock_calibration_enqueue_failed();return refuse("Homing progress could not open. Nothing was sent.");}
  const char*axes[]={"X","Y","X/Y","Z","X/Y/Z"};
  const char*commands[]={"G28 X","G28 Y","G28 X Y","G28 Z","G28"};
  const std::string command=commands[action-10];home_axes_=axes[action-10];home_active_=true;home_terminal_=false;
@@ -67,7 +67,7 @@ inline void Runtime::update_home(const Json&data){
   if(adopt){
    if(!home_active_&&stock_calibration_reserved())return; // Preserve a non-Home worker.
    auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
-   if(!home_status_.show(layer))return;
+   if(!home_status_.show(surface::tab_pane(layer)))return;
    {std::lock_guard<std::mutex>lock(mutex_);
     calibration_binding_={this,session,request};calibration_binding_.sequenced=true;
     calibration_reserved_=true;calibration_queued_=calibration_running_=calibration_save_sent_=calibration_cancel_requested_=false;
@@ -102,6 +102,8 @@ inline void Runtime::update_home(const Json&data){
   clearance_ticket_=recovery.value("ticket","");
   clearance_confirm_=clearance_rehome_=clearance_confirm_home_=false;
   clearance_delivery_.store(0);
+  // The bed-lowering fault is an alert: from the homing pane to the full screen.
+  home_status_.show(surface::full_screen(stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr)));
   update_clearance(data);
   return;
  }
@@ -113,7 +115,7 @@ inline void Runtime::update_home(const Json&data){
  else if(restarted)message="Klipper restarted. The homing result could not be confirmed. Home again before moving.";
  else if(matches&&state=="complete")message="Homing complete.";
  else if(matches&&(state=="failed"||state=="refused")){
-  message=attempt.value("error","");
+  message=klipper_error_text(attempt.value("error",""));
   if(attempt.value("cancel_requested",false)){
    message+="\n";message+=cleanup.value("state","")=="complete"?"Stopped; position held. No automatic docking was attempted.":"Stop completion is unconfirmed. Inspect the printer before another move.";
   }
@@ -127,7 +129,7 @@ inline bool Runtime::update_platform_stall(const Json&data){
  if(data.value("printer_state","")=="shutdown"&&data.value("platform_stall_recovery_pending",false)
     &&clearance_token(session)){
   if(!platform_stall_panel_&&platform_stall_seen_session_!=session){
-   if(!home_status_.show(stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr)))return false;
+   if(!home_status_.show(surface::full_screen(stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr))))return false;
    platform_stall_panel_=true;platform_stall_seen_session_=session;
    home_active_=home_terminal_=true;clearance_ticket_.clear();platform_restart_delivery_.store(0);
   }
@@ -158,7 +160,7 @@ inline bool Runtime::update_platform_stall(const Json&data){
  const auto ticket=record.value("ticket","");
  if(record.value("origin","")=="platform_stall"&&record.value("state","")=="blocked"
     &&clearance_token(ticket)&&ticket!=clearance_seen_ticket_){
-  if(!home_status_.show(stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr)))return false;
+  if(!home_status_.show(surface::full_screen(stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr))))return false;
   {
    std::lock_guard<std::mutex>lock(mutex_);
    if(calibration_binding_.session!=session)
@@ -190,7 +192,7 @@ inline void Runtime::begin_manual_raise(){
  if(!data.value("fresh",false)||!data.value("bed_raise_available",false)){
   std::lock_guard<std::mutex>lock(mutex_);maintenance_refusal_="Raise bed is offered only after the bed fails to lower.";return;
  }
- if(!home_active_&&!home_status_.show(lv::fn<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr)))return;
+ if(!home_active_&&!home_status_.show(surface::full_screen(lv::fn<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr))))return;
  home_active_=home_terminal_=true;platform_stall_panel_=false;
  clearance_ticket_.clear();clearance_confirm_=clearance_rehome_=clearance_confirm_home_=false;clearance_delivery_.store(0);
  manual_raise_pending_=true;manual_raise_error_.clear();manual_raise_seen_=clearance_mark(data.value("bed_clearance",Json::object()));
@@ -392,7 +394,7 @@ inline void Runtime::update_dock_rehome(const Json&data,bool allow){
  }
  if(!message.empty()){
   if(!request.empty())dock_rehome_shown_=request;
-  dock_rehome_prompt_.clear();dock_rehome_notice_.show(layer,message);
+  dock_rehome_prompt_.clear();dock_rehome_notice_.show(surface::full_screen(layer),message);
   return;
  }
  if(request.empty()||dock_rehome_pending_.load()||request==dock_rehome_shown_||dock_rehome_notice_.active())return;
@@ -425,7 +427,7 @@ inline void Runtime::update_dock_rehome(const Json&data,bool allow){
   }
  };
  dock_rehome_notice_.dismissed=[this]{dock_rehome_prompt_.clear();};
- if(dock_rehome_notice_.show(layer,
+ if(dock_rehome_notice_.show(surface::full_screen(layer),
     "Confirm "+head_label(head)+" is clear of the dock and the X/Y travel path is clear. "
     "Stay with the printer while it rehomes. The print will remain paused.","REHOME X/Y")){
   dock_rehome_shown_=dock_rehome_prompt_=request;

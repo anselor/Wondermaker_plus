@@ -1,0 +1,352 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Alert the user when WM+ waits on them.
+
+The waits are read from live state every TICK_S:
+  filament:hN  hand-fed Load waiting for filament, Unload waiting for removal
+  pause        a print paused by M600, a runout or a head change fault
+  openace      openACE asks for attention (openace_ui.attention)
+  calibration  a calibration attempt waits for review (after SETTLE_S)
+  clearance    bed clearance or a platform stall waits for the user
+  scrub        the nozzle scrub prompt (set by the scrub, set_external)
+
+While a wait alerts, the case light flashes (wmp_case_light attention), the
+waiting head's RGB LED flashes, and the head shakes once at the start (see
+shake_refusal for when it may). Any user action ends the alert: a door edge,
+filament pushed into any head, a screen tap (wmp/attention/ack) or the wait
+ending. A wait still active REALERT_S after an ack alerts again. The ack only
+stops these signals; openACE's own attention stays openACE's.
+"""
+import logging
+
+TICK_S = .5
+REALERT_S = 300.
+SETTLE_S = {'calibration': 10.}
+SHAKE_DUE_S = 5.
+SHAKE_MM = .3
+SHAKE_MARGIN_MM = 1.
+SHAKE_STROKES = 20        # even: the shake ends where it started
+SHAKE_FEED = 6000
+SHAKE_VARIABLE = 'wmp_attention_shake'
+WAIT_PHASES = ('inserting', 'removing')
+FLASH = (1., .4, 0., 0.)
+# The vendor's head LED colours, also openACE's (LED_PRESENT / LED_ABSENT).
+PRESENT = (0., 0., 1., 0.)
+ABSENT = (1., 0., 0., 0.)
+LIGHT_OWNER = 'wmp_attention'
+
+
+def status_of(printer):
+    attention = printer.lookup_object('wmp_attention', None)
+    if attention is None:
+        return {'active': False, 'owners': [], 'waits': [], 'shake': False}
+    return attention.get_status(None)
+
+
+def head_index(head):
+    if isinstance(head, int) and 0 <= head <= 3:
+        return head
+    if isinstance(head, str) and len(head) == 2 and head[0] == 'h' and head[1] in '0123':
+        return int(head[1])
+    return None
+
+
+class Attention:
+    def __init__(self, material):
+        self.material = material
+        self.printer = material.printer
+        self.reactor = self.printer.get_reactor()
+        self.waits = {}
+        self._external = {}
+        self._external_serial = 0
+        self._candidates = {}
+        self._baseline = None
+        self._light_on = False
+        self._flash = False
+        self._leds = set()
+        self._shake_due = None
+        self._timer = None
+        self.printer.add_object('wmp_attention', self)
+        gcode = self.printer.lookup_object('gcode')
+        gcode.register_command('SET_ATTENTION_SHAKE', self.cmd_SET_ATTENTION_SHAKE,
+                               desc='Turn the head shake of attention alerts on (1) or off (0)')
+        gcode.register_command('_WMP_ATTENTION_ACK', lambda gcmd: self.ack(),
+                               desc='Stop the attention signals as after a user action')
+        self.printer.lookup_object('webhooks').register_endpoint('wmp/attention/ack', self._handle_ack)
+        self.printer.register_event_handler('klippy:ready', self.handle_ready)
+
+    def handle_ready(self):
+        self._baseline = self._inputs(self.reactor.monotonic())
+        if self._timer is None:
+            self._timer = self.reactor.register_timer(self._tick, self.reactor.monotonic() + TICK_S)
+
+    # --- status and commands -------------------------------------------------
+
+    def get_status(self, eventtime):
+        return {'active': any(w['alerting'] for w in self.waits.values()),
+                'owners': sorted(k for k, w in self.waits.items() if w['alerting']),
+                'waits': sorted(self.waits), 'shake': self._shake_enabled(eventtime)}
+
+    def _handle_ack(self, request):
+        self.ack()
+        request.send({'state': 'ok'})
+
+    def ack(self):
+        now = self.reactor.monotonic()
+        for wait in self.waits.values():
+            wait.update(alerting=False, acked_at=now)
+        self._shake_due = None
+        self._signal(now)
+
+    def set_external(self, key, value, head=None):
+        """A wait the screen drives (the scrub prompt)."""
+        if value:
+            if key not in self._external:
+                self._external_serial += 1
+            self._external[key] = (self._external_serial, head_index(head))
+        else:
+            self._external.pop(key, None)
+
+    def cmd_SET_ATTENTION_SHAKE(self, gcmd):
+        enable = gcmd.get_int('ENABLE', minval=0, maxval=1)
+        self.printer.lookup_object('gcode').run_script_from_command(
+            'SAVE_VARIABLE VARIABLE=%s VALUE=%d' % (SHAKE_VARIABLE, enable))
+        gcmd.respond_info('Attention head shake %s.' % ('on' if enable else 'off'))
+
+    # --- live state ----------------------------------------------------------
+
+    def _object_status(self, name, now):
+        obj = self.printer.lookup_object(name, None)
+        try:
+            return obj.get_status(now) if obj is not None else {}
+        except Exception:
+            logging.exception('Attention: %s status unavailable', name)
+            return {}
+
+    def _sensor(self, head, now):
+        return self._object_status('filament_switch_sensor filament%d' % head, now).get('filament_detected')
+
+    def _inputs(self, now):
+        doors = tuple(self._object_status('gcode_button Door_button%d' % i, now).get('state') for i in (1, 2))
+        return doors, tuple(self._sensor(i, now) for i in range(4))
+
+    def _user_acted(self, now):
+        current = self._inputs(now)
+        previous, self._baseline = self._baseline, current
+        if previous is None:
+            return False
+        doors = any(a is not None and b is not None and a != b for a, b in zip(previous[0], current[0]))
+        inserted = any(a is False and b is True for a, b in zip(previous[1], current[1]))
+        return doors or inserted
+
+    def _paused(self, now):
+        return (self._object_status('print_stats', now).get('state') == 'paused'
+                or self._object_status('pause_resume', now).get('is_paused') is True)
+
+    def _current_waits(self, now):
+        found = {}
+        operation = getattr(self.material, 'filament_operation', {}) or {}
+        if operation.get('state') == 'running' and operation.get('phase') in WAIT_PHASES:
+            head = head_index(operation.get('head'))
+            if head is not None:
+                found['filament:h%d' % head] = ('%s:%s' % (operation.get('id'), operation['phase']), head)
+        if self._paused(now):
+            fault = getattr(self.material, '_toolchange_pause', None)
+            origin = getattr(self.material, '_pause_origin', None)
+            if fault:
+                found['pause'] = ('fault:%s' % fault.get('id', id(fault)), head_index(fault.get('head')))
+            elif origin:
+                head = head_index(origin.get('head'))
+                if origin.get('filament_change') or (head is not None and self._sensor(head, now) is False):
+                    found['pause'] = ('origin:%s' % origin.get('id'), head)
+        attention = self._object_status('openace_ui', now).get('attention')
+        if attention is not None:
+            found['openace'] = (repr(attention.get('message') if isinstance(attention, dict) else attention), None)
+        recovery = self._object_status('wmp_recovery', now)
+        scrub = (recovery.get('nozzle_scrub') or {}).get('phase')
+        attempt = recovery.get('calibration_attempt') or {}
+        if (attempt.get('state') == 'pending' and not recovery.get('calibration_active')
+                and not recovery.get('homing') and scrub not in ('mounting', 'positioning', 'heating')
+                and 'scrub' not in self._external):
+            found['calibration'] = ('%s:%s' % (attempt.get('request'), attempt.get('next')), None)
+        clearance = recovery.get('bed_clearance') or {}
+        if recovery.get('platform_stall_recovery_pending') or clearance.get('state') == 'blocked':
+            found['clearance'] = (str(clearance.get('ticket', 'stall')), None)
+        for key, (serial, head) in self._external.items():
+            found[key] = (serial, head)
+        # Waits that need a settle (between calibration steps) start later.
+        for key in list(self._candidates):
+            if key not in found:
+                del self._candidates[key]
+        for key, settle in SETTLE_S.items():
+            if key in found:
+                since = self._candidates.setdefault(key, (found[key][0], now))
+                if since[0] != found[key][0]:
+                    since = self._candidates[key] = (found[key][0], now)
+                if now - since[1] < settle:
+                    del found[key]
+        return found
+
+    # --- tick ----------------------------------------------------------------
+
+    def _tick(self, now):
+        try:
+            self._step(now)
+        except Exception:
+            logging.exception('Attention tick failed')
+        return now + TICK_S
+
+    def _step(self, now):
+        if self._user_acted(now):
+            self.ack()
+        current = self._current_waits(now)
+        for key in list(self.waits):
+            if key not in current:
+                del self.waits[key]
+        for key, (token, head) in current.items():
+            wait = self.waits.get(key)
+            if wait is None or wait['token'] != token:
+                self.waits[key] = {'token': token, 'head': head, 'alerting': True, 'acked_at': None}
+                self._shake_due = now
+                logging.info('Attention: %s waits on the user', key)
+                continue
+            wait['head'] = head
+            if not wait['alerting'] and wait['acked_at'] is not None and now - wait['acked_at'] >= REALERT_S:
+                wait.update(alerting=True, acked_at=None)
+                self._shake_due = now
+                logging.info('Attention: %s still waits, alerting again', key)
+        self._flash = not self._flash
+        self._signal(now)
+        if self._shake_due is not None:
+            if now - self._shake_due > SHAKE_DUE_S:
+                self._shake_due = None
+            elif not self.printer.lookup_object('gcode').get_mutex().test():
+                self._shake_due = None
+                self.reactor.register_callback(self._shake_callback)
+
+    def _signal(self, now):
+        alerting = [w for w in self.waits.values() if w['alerting']]
+        light = self.printer.lookup_object('wmp_case_light', None)
+        if light is not None and bool(alerting) != self._light_on:
+            try:
+                (light.request_attention if alerting else light.release_attention)(LIGHT_OWNER)
+            except Exception:
+                logging.exception('Attention: case light signal failed')
+        self._light_on = bool(alerting)
+        heads = {w['head'] for w in alerting if w['head'] is not None}
+        if self._openace_owns_leds(now):
+            # openACE drives the head LEDs during its operations: hand them over.
+            self._leds.clear()
+            return
+        for head in sorted(heads | self._leds):
+            self._led(head, head in heads, now)
+
+    def _openace_owns_leds(self, now):
+        if self.printer.lookup_object('openace', None) is None:
+            return False
+        return (self._object_status('openace', now).get('operation') is not None
+                or self._object_status('openace_ui', now).get('busy') is not None)
+
+    def _led(self, head, on, now):
+        """Flash between amber and the vendor colour; end on the vendor colour."""
+        neopixel = self.printer.lookup_object('neopixel T%d_RGB' % head, None)
+        helper = getattr(neopixel, 'led_helper', None)
+        if helper is None:
+            return
+        resting = PRESENT if self._sensor(head, now) is True else ABSENT
+        color = FLASH if on and self._flash else resting
+        if on:
+            self._leds.add(head)
+        else:
+            self._leds.discard(head)
+        try:
+            helper.set_color(None, color)
+            helper.check_transmit(None)
+        except Exception:
+            logging.exception('Attention: head %d LED signal failed', head)
+
+    # --- shake ---------------------------------------------------------------
+
+    def _shake_enabled(self, now):
+        value = self._object_status('save_variables', now).get('variables', {}).get(SHAKE_VARIABLE, True)
+        return value not in (False, 0)
+
+    def _shake_plan(self, now, inline):
+        """(refusal, axis, accel, original accel)."""
+        if not self._shake_enabled(now):
+            return 'the head shake is turned off', None, 0, 0
+        if self._object_status('print_stats', now).get('state') in ('printing', 'paused') or self._paused(now):
+            return 'a print is running or paused', None, 0, 0
+        toolhead = self._object_status('toolhead', now)
+        homed = toolhead.get('homed_axes', '')
+        if 'x' not in homed or 'y' not in homed:
+            return 'X and Y are not homed', None, 0, 0
+        if self.material._attachment(now).get('state') != 'attached':
+            return 'no head is mounted and locked', None, 0, 0
+        if (getattr(self.material, 'toolhead_operation', {}) or {}).get('state') in ('pending', 'running'):
+            return 'a head change is running', None, 0, 0
+        operation = getattr(self.material, 'filament_operation', {}) or {}
+        if operation.get('state') in ('pending', 'running') and operation.get('phase') not in WAIT_PHASES:
+            return 'a Load or Unload is moving', None, 0, 0
+        recovery = self._object_status('wmp_recovery', now)
+        if (recovery.get('homing') or recovery.get('calibration_active')
+                or (recovery.get('nozzle_scrub') or {}).get('phase') in ('mounting', 'positioning')):
+            return 'homing or calibration is moving', None, 0, 0
+        if self._object_status('openace', now).get('operation') is not None:
+            return 'an openACE operation is running', None, 0, 0
+        if not inline and self.printer.lookup_object('gcode').get_mutex().test():
+            return 'another command is running', None, 0, 0
+        position = toolhead.get('position') or ()
+        low, high = toolhead.get('axis_minimum') or (), toolhead.get('axis_maximum') or ()
+        axis = None
+        for index, name in ((0, 'X'), (1, 'Y')):
+            try:
+                if (position[index] - SHAKE_MM - SHAKE_MARGIN_MM >= low[index]
+                        and position[index] + SHAKE_MM + SHAKE_MARGIN_MM <= high[index]):
+                    axis = name
+                    break
+            except (IndexError, TypeError):
+                pass
+        if axis is None:
+            return 'the head is too close to the axis limits', None, 0, 0
+        configured = (self._object_status('configfile', now).get('settings', {})
+                      .get('printer', {}).get('max_accel'))
+        original = toolhead.get('max_accel')
+        if not isinstance(original, (int, float)) or not isinstance(configured, (int, float)):
+            return 'the acceleration limit is unknown', None, 0, 0
+        return None, axis, min(float(original), float(configured)), float(original)
+
+    def shake_refusal(self, now, inline=False):
+        return self._shake_plan(now, inline)[0]
+
+    def _shake(self, now, inline):
+        refusal, axis, accel, original = self._shake_plan(now, inline)
+        if refusal is not None:
+            logging.info('Attention shake skipped: %s', refusal)
+            return
+        lines = ['M400', 'SAVE_GCODE_STATE NAME=_wmp_attention_shake', 'G91',
+                 'SET_VELOCITY_LIMIT ACCEL=%g' % accel, 'G1 %s%g F%d' % (axis, SHAKE_MM, SHAKE_FEED)]
+        for stroke in range(SHAKE_STROKES):
+            lines.append('G1 %s%s%g F%d' % (axis, '-' if stroke % 2 == 0 else '', 2 * SHAKE_MM, SHAKE_FEED))
+        lines.append('G1 %s-%g F%d' % (axis, SHAKE_MM, SHAKE_FEED))
+        restore = ['SET_VELOCITY_LIMIT ACCEL=%g' % original,
+                   'RESTORE_GCODE_STATE NAME=_wmp_attention_shake MOVE=0']
+        logging.info('Attention shake: %s axis, +-%g mm, accel %g', axis, SHAKE_MM, accel)
+        run = self.printer.lookup_object('gcode').run_script_from_command
+        try:
+            run('\n'.join(lines + ['M400'] + restore))
+        except Exception:
+            logging.exception('Attention shake failed; restoring the G-code state')
+            run('\n'.join(restore))
+
+    def _shake_callback(self, now):
+        with self.printer.lookup_object('gcode').get_mutex():
+            self._shake(self.reactor.monotonic(), inline=True)
+
+    def in_wait(self):
+        """Called by a procedure that holds the G-code mutex while it waits."""
+        now = self.reactor.monotonic()
+        if self._shake_due is None:
+            return
+        due, self._shake_due = self._shake_due, None
+        if now - due <= SHAKE_DUE_S:
+            self._shake(now, inline=True)

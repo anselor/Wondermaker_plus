@@ -2,13 +2,13 @@
 // Runtime print pause, resume, cancel, completion and recovery holds.
 #pragma once
 #include "runtime.hpp"
+#include "resume_command.hpp"
 namespace wmp_ui { namespace native {
 inline std::string Runtime::resume_command(){
  const auto snapshot_view=stock_snapshot();const auto&snapshot=*snapshot_view;
- if(!snapshot.contains("recovery_tool_retry"))return "RESUME";
- if(snapshot.value("fresh",false))return "WMP_RECOVERY_RETRY_TOOL";
- navigation_refused("Waiting for printer status. Press Resume again when connected.");
- return {};
+ const auto command=resume_command_for(snapshot);
+ if(command.empty())navigation_refused("Waiting for printer status. Press Resume again when connected.");
+ return command;
 }
 inline std::string Runtime::main_resume_hold(){
  const auto data_view=stock_snapshot();const auto&data=*data_view;
@@ -73,6 +73,12 @@ inline std::string Runtime::openace_warning_caption(){
  std::lock_guard<std::mutex> lock(mutex_);
  const auto now=ui_.now_ms();
  return status_.current(now)?stock_openace_warning_caption(status_.data()):std::string();
+}
+inline bool Runtime::openace_command_error(const char*text){
+ const auto message=openace_command_error_text(text);
+ if(message.empty()||!openace_command_error_owned(*stock_snapshot()))return false;
+ std::lock_guard<std::mutex>lock(mutex_);openace_refusal_=message;
+ return true;
 }
 inline bool Runtime::stock_runout_warning_obsolete(const char*text){
  const int head=stock_runout_head(text);

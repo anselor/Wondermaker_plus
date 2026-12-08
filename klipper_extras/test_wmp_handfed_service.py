@@ -73,7 +73,7 @@ def test_wm_manual_plan_and_physical_execution_use_owner_metadata(managed_manual
     assert wm.filament_operation['physical_owner'] == 'wm'
     assert wm.filament_operation['physical_outcome']['completed'] is True
     assert heater['target'] == 0
-    assert feeds == (['G1 E55 F400', 'G1 E50 F400'] if action == 'load'
+    assert feeds == (['G1 E80 F400', 'G1 E50 F400'] if action == 'load'
                      else ['_TIP_SHAPE_MOVES CLASS=petg ACE_ASSIST=0\nG1 E-50 F400'])  # tail clears the gears (019e111)
     assert ('WIPE_NOZZLE XY_ONLY=1\nM400' in commands) is (action == 'load')
     assert Path(wm.profile_path).read_bytes() == profile_before

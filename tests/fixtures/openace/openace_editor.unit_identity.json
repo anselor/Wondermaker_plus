@@ -1,0 +1,166 @@
+{
+  "candidates": [
+    {
+      "claimed_by": null,
+      "device": "/dev/ttyACM0",
+      "generation": "ace2",
+      "label": "C",
+      "slots": 4,
+      "uid": "uid:1a2b3c4d5e6f708192a3b4c5",
+      "usb_path": "/dev/serial/by-path/platform-xhci-hcd.0.auto-usb-0:1.1:1.0",
+      "usb_serial": "5B5F011090"
+    },
+    {
+      "claimed_by": null,
+      "device": "/dev/ttyACM1",
+      "generation": "ace2",
+      "label": "C",
+      "slots": 4,
+      "uid": "uid:8f3b4b9749b091083536364b",
+      "usb_path": "/dev/serial/by-path/platform-xhci-hcd.0.auto-usb-0:1.2:1.0",
+      "usb_serial": "5B5F011092"
+    },
+    {
+      "claimed_by": null,
+      "device": "/dev/ttyACM2",
+      "generation": "ace2",
+      "label": "C",
+      "slots": 4,
+      "uid": null,
+      "usb_path": "/dev/serial/by-path/platform-xhci-hcd.0.auto-usb-0:1.3:1.0",
+      "usb_serial": "5B5F011093"
+    }
+  ],
+  "config_revision": 7,
+  "heads": {
+    "h0": {
+      "feed": "unit",
+      "filament": null,
+      "tools": []
+    },
+    "h1": {
+      "feed": "unit",
+      "filament": null,
+      "tools": []
+    },
+    "h2": {
+      "feed": "unit",
+      "filament": null,
+      "tools": []
+    },
+    "h3": {
+      "feed": "unit",
+      "filament": null,
+      "tools": []
+    }
+  },
+  "max_virtual_tools": 32,
+  "revision": 12,
+  "schema": 1,
+  "session": "286379",
+  "slot_assign": 1,
+  "tool_maps": 1,
+  "tools": {
+    "0": {
+      "head": "h0",
+      "source": "ace0:0"
+    },
+    "1": {
+      "head": "h1",
+      "source": "ace0:1"
+    },
+    "2": {
+      "head": "h2",
+      "source": "ace0:2"
+    },
+    "3": {
+      "head": "h3",
+      "source": "ace0:3"
+    }
+  },
+  "units": {
+    "ace0": {
+      "connected": false,
+      "device": "uid:8f3b4b9749b091083536364b",
+      "generation": "ace2",
+      "label": "A",
+      "name": "",
+      "observed_device": "device uid:8f3b4b9749b091083536364b",
+      "slots": [
+        {
+          "filament": null,
+          "head": "h0",
+          "index": 0,
+          "tools": [
+            0
+          ]
+        },
+        {
+          "filament": null,
+          "head": "h1",
+          "index": 1,
+          "tools": [
+            1
+          ]
+        },
+        {
+          "filament": null,
+          "head": "h2",
+          "index": 2,
+          "tools": [
+            2
+          ]
+        },
+        {
+          "filament": null,
+          "head": "h3",
+          "index": 3,
+          "tools": [
+            3
+          ]
+        }
+      ],
+      "unidentified": false,
+      "usb_path": null,
+      "usb_serial": "5B5F011090"
+    },
+    "ace1": {
+      "connected": false,
+      "device": null,
+      "generation": "ace2",
+      "label": "B",
+      "name": "Dry box",
+      "observed_device": null,
+      "slots": [
+        {
+          "filament": null,
+          "head": null,
+          "index": 0,
+          "tools": []
+        },
+        {
+          "filament": null,
+          "head": null,
+          "index": 1,
+          "tools": []
+        },
+        {
+          "filament": null,
+          "head": null,
+          "index": 2,
+          "tools": []
+        },
+        {
+          "filament": null,
+          "head": null,
+          "index": 3,
+          "tools": []
+        }
+      ],
+      "unidentified": true,
+      "usb_path": null,
+      "usb_serial": "5B5F011091"
+    }
+  },
+  "write_fence": 1
+}

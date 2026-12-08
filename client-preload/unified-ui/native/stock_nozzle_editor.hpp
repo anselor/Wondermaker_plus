@@ -45,14 +45,24 @@ public:
   form_.style_open_lists();
   enable_save();
  }
- bool show(void*parent,unsigned head,bool replace_card=false)try{
+ // Over the parent's content area (a stock card or the Filaments content).
+ bool show(void*parent,unsigned head,bool replace_card=false){
+  surface::Area area;area.parent=parent;
+  if(stock_object_valid(parent)){
+   area.w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent);area.h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
+  }
+  return show(area,head,replace_card);
+ }
+ // On a surface (normally the tab pane).
+ bool show(const surface::Area&area,unsigned head,bool replace_card=false)try{
   close();head_="h"+std::to_string(head);
+  auto*parent=area.parent;
   if(!stock_object_valid(parent)||!viewable()||!data_.value("nozzle_settings",Json::object()).contains(head_))return false;
   original_=data_["nozzle_settings"][head_];owner_=data_.value("owner","");
   session_=data_.value("session","");helper_session_=data_.value("nozzle_session","");revision_=data_.value("nozzle_revision","");
-  const int w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent),h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
+  const int w=area.w;
   FormLayout layout;layout.notice_y=214;layout.notice_h=80;
-  if(!form_.open(parent,0,0,w,h,layout))return false;
+  if(!form_.open(area,layout))return false;
   form_.title(head_label(unsigned(head))+" - Nozzle");
   const auto notice=application_notice();
   if(!form_.add(FieldRow::dropdown("material","Select material\nHardened steel\nStainless steel",material_index(original_),160,66,w-180).labelled("Material",20,80,130,28))||

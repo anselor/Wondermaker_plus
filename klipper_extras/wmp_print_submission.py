@@ -6,6 +6,7 @@ material state, owner routing and PLR startup evidence."""
 import copy
 import uuid
 import json
+import logging
 import math
 import os
 import re
@@ -427,9 +428,15 @@ class PrintSubmission:
             if stats is not None:
                 now = self.material.printer.get_reactor().monotonic()
                 filename = self.print_submission["file"]
-                if stats.get_status(now).get("filename") == filename:
-                    publication.bind_completed_file(
-                        filename, getattr(sd, "current_file", None), ticket)
+                observed = stats.get_status(now).get("filename")
+                stream = getattr(sd, "current_file", None)
+                if observed == filename and stream is not None:
+                    publication.bind_completed_file(filename, stream, ticket)
+                    logging.info("WM+ bound screen submission %s to %s at dispatch", ticket, filename)
+                else:
+                    # Adopted later by wmp_screen when the job is observed.
+                    logging.info("WM+ screen submission %s not bound at dispatch: "
+                                 "print_stats file=%r stream=%s", ticket, observed, stream is not None)
         gcmd.respond_info("Print submitted: " + ticket)
 
 

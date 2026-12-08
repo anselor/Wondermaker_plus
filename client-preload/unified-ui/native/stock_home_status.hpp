@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "stock_progress_panel.hpp"
-#include "stock_header_action.hpp"
+#include "ui/progress_panel.hpp"
+#include "ui/stock_header_action.hpp"
 #include "ui/procedure_view.hpp"
+#include "ui/page_shell.hpp"
 #include <functional>
 namespace wmp_ui { namespace native {
 // Standalone Home presentation; transport and operation authority stay in Runtime.
 // Header actions are an ActionBar (primary rightmost, secondary to its left).
-// The prominent STOP is a local button centred low in the panel.
+// The prominent STOP is a local button centred low in the panel. The card is a
+// PageShell without title, rule or body.
 class StockHomeStatus {
- void*root_=nullptr,*stop_=nullptr;StockProgressPanel progress_;ActionBar bar_;
+ PageShell shell_;void*stop_=nullptr;StockProgressPanel progress_;ActionBar bar_;
  bool done_=false,enabled_=false;int width_=0,height_=0;std::string rendered_title_,rendered_message_;
  std::function<void()> primary_callback_,secondary_callback_;
- void deleted(void*e){
-  if(stock_function<void*(*)(void*)>(lv_event_get_target)(e)==root_)root_=stop_=nullptr;
- }
+ void deleted(void*){stop_=nullptr;}
  bool usable()const{
-  return visible()&&lv::shown_under(root_,stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr),20);
+  return visible()&&lv::shown_under(shell_.root(),stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr),20);
  }
  void run(bool primary){
   if(!usable())return;
@@ -32,27 +32,36 @@ class StockHomeStatus {
  }
 public:
  std::function<void()>cancel,done;
- bool visible()const{return stock_object_valid(root_);}
+ bool visible()const{return shell_.active();}
  void close(){
   rendered_title_.clear();rendered_message_.clear();done_=enabled_=false;progress_.close();bar_.clear();
-  auto*p=root_;root_=stop_=nullptr;if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);
+  stop_=nullptr;shell_.close();
  }
+ // Over the parent's content area.
  bool show(void*parent){
-  close();if(!stock_object_valid(parent))return false;
-  const int w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent),h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
+  surface::Area area;area.parent=parent;
+  if(stock_object_valid(parent)){
+   area.w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent);area.h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
+  }
+  return show(area);
+ }
+ // On a surface: homing progress on the tab pane; the bed-lowering fault and
+ // Raise bed prompts on the full screen.
+ bool show(const surface::Area&area){
+  close();if(!stock_object_valid(area.parent))return false;
+  const int w=area.w,h=area.h;
   if(w<360||h<200)return false;
-  root_=stock_function<void*(*)(void*)>(lv_obj_create)(parent);if(!root_)return false;
-  stock_dialog_backdrop(root_);stock_object_place(root_,0,0,w,h);width_=w;height_=h;
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(root_,lv::theme::card,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(root_,255,0);
-  if(!lv::on_event<StockHomeStatus,&StockHomeStatus::deleted>(root_,33,this)
-     ||!progress_.attach(root_,0,0,w,h)){close();return false;}
-  stop_=stock_header_action(root_,"STOP",(w-stop_w)/2,(h-stop_h)*2/3,stop_w,stop_h,stop_h);
+  PageLayout layout;layout.title=layout.rule=layout.body=false;
+  if(!shell_.open(area.parent,area.x,area.y,w,h,layout))return false;
+  auto*root=shell_.root();width_=w;height_=h;
+  if(!lv::on_event<StockHomeStatus,&StockHomeStatus::deleted>(root,33,this)
+     ||!progress_.attach(root,0,0,w,h)){close();return false;}
+  stop_=stock_header_action(root,"STOP",(w-stop_w)/2,(h-stop_h)*2/3,stop_w,stop_h,stop_h);
   if(!stop_||!lv::on_event<StockHomeStatus,&StockHomeStatus::stop_pressed>(stop_,7,this)){close();return false;}
   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(stop_,0xffb42318U,0);
   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(stop_,255,0);
   stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(stop_,1);
-  bar_.attach(root_,w-8,0,action_w,action_h);bar_.pressed=[this](const std::string&id){action(id);};
+  bar_.attach(root,w-8,0,action_w,action_h);bar_.pressed=[this](const std::string&id){action(id);};
   bar_.set({ActionBar::Action("primary","CANCEL")});
   return true;
  }

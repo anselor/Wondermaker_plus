@@ -258,11 +258,11 @@ class RecoveryJobs:
                 or getattr(self.material, "_print_recovery_error", "")):
             self._pending_recovery_submission = None
             self.material._deposition_envelope = None
-            gcmd.respond_info("Power-loss recovery unavailable: " +
+            gcmd.respond_info("This print will not be saved for continuing later: " +
                               (getattr(self.material, "_print_recovery_error", "") or "print mesh was not persisted"))
             return
         if not getattr(self, "_pending_recovery_submission", None):
-            gcmd.respond_info("No managed material snapshot; managed power-loss admission is unavailable")
+            gcmd.respond_info("This print will not be saved for continuing later: the filament manager gave no material snapshot.")
             return
         try:
             owner = self._pending_recovery_submission["record"]["owner"]

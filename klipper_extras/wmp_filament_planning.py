@@ -7,9 +7,11 @@ import math
 
 try:
     from .wmp_observation import _status_observation
+    from . import wmp_m600
     from .wmp_filament_types import MATERIALS, GENERIC_NOZZLE_RANGES, material_family, cross_family_purge, transition_temperature, saved_purge_position, saved_dock_lane_y
 except ImportError:
     from wmp_observation import _status_observation
+    import wmp_m600
     from wmp_filament_types import MATERIALS, GENERIC_NOZZLE_RANGES, material_family, cross_family_purge, transition_temperature, saved_purge_position, saved_dock_lane_y
 
 def service_progress_steps(head, context, phase_name="preparing"):
@@ -288,6 +290,9 @@ class FilamentPlanning:
         recipe = self.material._manual_filament_recipe(head, action, identity)
         target, cls = recipe["target"], recipe["class"]
         transition_note = recipe.get("transition_note", "")
+        if pause_origin and action == "load":
+            transition_note = " ".join(filter(None, (transition_note,
+                wmp_m600.load_warning(self.material._pause_origin, key, identity))))
         heater = "extruder" if head == 0 else "extruder%d" % head
         state = self.material.printer.lookup_object(heater).get_status(now)
         config = self.material.printer.lookup_object("configfile").get_status(now)["settings"][heater]

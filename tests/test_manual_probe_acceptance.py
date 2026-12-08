@@ -181,7 +181,7 @@ def preparation(manual):
     manual.helper.gcode = gcode
     def probe_calibrate_finalize(position):
         manual.finalized.append(position)
-    probe_calibrate_finalize.__self__ = NS(name='probe')
+    probe_calibrate_finalize.__self__ = NS(name='probe', probe_calibrate_z=0.)
     manual.helper.finalize_callback = probe_calibrate_finalize
     def prepare():
         gcode.register_command('ACCEPT', 'dummy')
@@ -251,7 +251,7 @@ def editor(manual, preparation, tmp_path, monkeypatch):
             config.autosave.fileconfig.set('probe', 'z_offset', '-0.145')
             config.status_save_pending = {'probe': {'z_offset':'-0.145'}}
             config.save_config_pending = True
-    probe_calibrate_finalize.__self__ = NS(name='probe')
+    probe_calibrate_finalize.__self__ = NS(name='probe', probe_calibrate_z=0.)
     manual.helper.finalize_callback = probe_calibrate_finalize
     endpoints = {}
     webhooks = NS(register_endpoint=lambda name, callback: endpoints.setdefault(name, callback), endpoints=endpoints)
@@ -266,6 +266,7 @@ def editor(manual, preparation, tmp_path, monkeypatch):
     def run(command):
         sent.append(command)
         if command == '_WMP_PROBE_CALIBRATE':
+            manual.helper.finalize_callback = probe_calibrate_finalize
             manual.status.status = {'is_active': True}
             prepare()
         elif command == 'ACCEPT': manual.helper.cmd_ACCEPT(manual.command)
@@ -840,3 +841,52 @@ def test_preparation_stop_clears_owned_toolchange_transient(editor):
     value.cmd_run(command('BEGIN', 0))
     assert value.state == 'aborted' and variables['changing_tool'] == 0
     assert sent[-2:] == ['drain', 'SAVE_VARIABLE VARIABLE=changing_tool VALUE=0']
+
+
+# R5-PAPER-Z-OFFSET: the paper step opens at the saved gap; Re-probe returns
+# to the probe-triggered start; a jog never goes past measured contact.
+
+def test_paper_step_starts_at_the_saved_gap(editor, manual):
+    value, command, sent, _ = editor
+    owner = manual.helper.finalize_callback.__self__
+    owner.probe_calibrate_z, owner.probe = 0., NS(get_offsets=lambda: (0., 0., -0.145))
+    value.cmd_run(command('BEGIN', 0))
+    # Clearance 4.000 above contact 0: one move down to contact + 0.145.
+    assert sent[:2] == ['_WMP_PROBE_CALIBRATE', 'TESTZ Z=-3.855']
+    assert abs(manual.position[2] - 0.145) < 1e-9
+    manual.status.status.update(z_position=0.145)
+    assert value.get_status()['contact_gap'] == 0.145
+
+
+@pytest.mark.parametrize('offset', [0.2, 0.0, -5.0, float('nan')])
+def test_paper_step_stays_at_the_probe_start_without_a_usable_saved_gap(editor, manual, offset):
+    value, command, sent, _ = editor
+    owner = manual.helper.finalize_callback.__self__
+    owner.probe_calibrate_z, owner.probe = 0., NS(get_offsets=lambda: (0., 0., offset))
+    value.cmd_run(command('BEGIN', 0))
+    assert not any(s.startswith('TESTZ') for s in sent) and manual.position[2] == 4.
+
+
+def test_jog_past_measured_contact_is_refused(editor, manual):
+    value, command, sent, _ = editor
+    owner = manual.helper.finalize_callback.__self__
+    owner.probe_calibrate_z = 3.5
+    value.cmd_run(command('BEGIN', 0))
+    with pytest.raises(ValueError, match='past measured contact'):
+        value.cmd_run(command('JOG', 1, Z='-1'))
+    assert manual.position[2] == 4.
+
+
+def test_reprobe_returns_to_the_probe_triggered_start(editor, manual):
+    value, command, sent, _ = editor
+    owner = manual.helper.finalize_callback.__self__
+    owner.probe_calibrate_z, owner.probe = 0., NS(get_offsets=lambda: (0., 0., -0.145))
+    value.cmd_run(command('BEGIN', 0))
+    old = value.receipt
+    manual.position[2] = 4.  # a fresh probe starts at the stock clearance again
+    owner.probe = NS(get_offsets=lambda: (0., 0., 0.))  # no saved gap this time
+    value.cmd_run(command('REPROBE', 1))
+    assert old.state == 'invalidated'
+    assert sent.count('_WMP_PROBE_CALIBRATE') == 2 and 'ABORT' in sent
+    assert value.state == 'editing' and manual.position[2] == 4.
+    assert value.get_status()['reprobe_protocol'] == 1

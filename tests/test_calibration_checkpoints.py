@@ -500,3 +500,60 @@ def test_saved_pid_keeps_an_unrelated_pending_option_in_its_section(env):
         pid(env)
     pending = env.config.get_status(0)['save_config_pending_items']
     assert pending['extruder'] == {'rotation_distance': '21.999'}
+
+
+def bed_mesh(env, section, points='0.01, 0.02\n0.03, 0.04'):
+    for key, value in dict(version='1', points=points, x_count='2', y_count='2',
+                           min_x='10', max_x='290', min_y='10', max_y='290').items():
+        env.config.set(section, key, value)
+
+
+def test_bed_leveling_at_a_bed_temperature_saves_both_profiles(bound):
+    """MESH-PER-BED-TEMP end to end: _WMP_CALIBRATION_COMMAND admits G29 BED=60,
+    checkpoints it, and printer.cfg gets bed_60 and default."""
+    from test_calibration_tickets import ticket
+    env = bound
+    def run(command):
+        assert command == 'G29 BED=60'
+        bed_mesh(env, 'bed_mesh default')
+        bed_mesh(env, 'bed_mesh bed_60')
+    env.p.on_run = run
+    env.runner.cmd_run(ticket(env.runner, 'G29 BED=60', 1))
+    attempt = env.runner.attempt_status()
+    assert attempt['earlier_results'] and attempt['checkpoints'][0]['state'] == 'saved'
+    disk = env.disk()
+    for section in ('bed_mesh default', 'bed_mesh bed_60'):
+        assert disk.get(section, 'points').split() == ['0.01,', '0.02', '0.03,', '0.04']
+        assert section not in env.config.status_save_pending
+    assert env.p.sent == ['G29 BED=60']
+
+
+def test_bed_leveling_cancel_rolls_back_both_profiles_and_clears_the_marker(bound):
+    from test_calibration_tickets import ticket
+    from test_calibration_cancel_ingress import Request
+    env = bound
+    raw = env.path.read_bytes()
+    macro = NS(variables={'bed_leveling': False})
+    env.p.objects['gcode_macro G29'] = macro
+    def partial(command):
+        macro.variables = dict(macro.variables, bed_leveling=True)
+        bed_mesh(env, 'bed_mesh default')
+        bed_mesh(env, 'bed_mesh bed_60')
+        env.runner.handle_cancel(Request(env.runner))
+        env.runner.check_cancel('before another mesh point')
+    env.p.on_run = partial
+    with pytest.raises(RuntimeError, match='before another mesh point'):
+        env.runner.cmd_run(ticket(env.runner, 'G29 BED=60', 1))
+    assert env.path.read_bytes() == raw
+    autosave = env.config.autosave.fileconfig
+    assert not autosave.has_section('bed_mesh default') and not autosave.has_section('bed_mesh bed_60')
+    assert 'bed_mesh bed_60' not in env.config.status_save_pending
+    assert macro.variables == {'bed_leveling': False}
+
+
+def test_bed_leveling_temperature_outside_the_command_form_is_not_admitted(bound):
+    from test_calibration_tickets import ticket
+    env = bound
+    env.p.on_run = lambda command: pytest.fail('must not run')
+    with pytest.raises(Exception):
+        env.runner.cmd_run(ticket(env.runner, 'G29 BED=6000', 1))

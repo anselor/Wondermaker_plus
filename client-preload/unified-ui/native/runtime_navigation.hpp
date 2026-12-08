@@ -164,7 +164,7 @@ inline bool Runtime::finish_onboarding(){
  const auto admission=stock_maintenance_reason(data);if(!admission.empty())return reject_action("setup FINISH",admission);
  calibration_flow_.observe(data);
  if(calibration_flow_.blocked())return reject_action("setup FINISH","Setup calibration flow is blocked.");
- if(!data.value("calibration_failed","").empty())return reject_action("setup FINISH","Calibration failure remains: "+rejection_value(data.value("calibration_failed","")));
+ if(!data.value("calibration_failed","").empty())return reject_action("setup FINISH","Calibration failure remains: "+rejection_value(klipper_error_text(data.value("calibration_failed",""))));
  if(data.value("calibration_active",false))return reject_action("setup FINISH","Backend calibration_active=true.");
  if(data.value("calibration_session","").empty())return reject_action("setup FINISH","Calibration session is missing.");
  if(!data.value("fresh",false))return reject_action("setup FINISH","Printer status is not fresh.");

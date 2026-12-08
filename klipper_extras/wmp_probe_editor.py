@@ -224,6 +224,15 @@ class ProbeEditorCommands:
         def retain(receipt):
             if self._preparation_owned(scope):
                 scope['receipt'] = self.receipt = receipt
+        def start_editing(receipt):
+            self._require_preparation_owner(scope)
+            if self.stop_requested:
+                return
+            adjust = receipt.saved_gap_adjustment()
+            self._require_preparation_owner(scope)
+            if not self.stop_requested and adjust is not None:
+                self.gcode.run_script_from_command('TESTZ Z=%.3f' % adjust)
+                self._require_preparation_owner(scope)
         try:
             try:
                 self._require_preparation_owner(scope)
@@ -232,7 +241,8 @@ class ProbeEditorCommands:
                 self.preparation_config = self._pending_config()
                 self._executing = True
                 receipt = ProbeEditorReceipt.prepare(session, self.gcode,
-                    lambda: self.calibration.session, admit, prepare, failed=retain)
+                    lambda: self.calibration.session, admit, prepare,
+                    failed=retain, start_editing=start_editing)
                 self._require_preparation_owner(scope)
                 scope['receipt'] = self.receipt = receipt
             except Exception as error:
@@ -320,7 +330,7 @@ class ProbeEditorCommands:
         result = {'protocol': 1, 'session': self.calibration.session,
                   'request': self.request, 'state': self.state, 'error': self.error,
                   'sequence': self.sequence, 'stop_requested': self.stop_requested,
-                  'stop_protocol': 1, 'action_refused': self.action_refused,
+                  'stop_protocol': 1, 'reprobe_protocol': 1, 'action_refused': self.action_refused,
                   'openace_supported': openace_local_owner(self.printer) is not None,
                   'save_review_required': self.save_review_required, 'save_review_protocol': 2,
                   'save_review_sequence': self.save_review_sequence, 'save_retain_protocol': 1,
@@ -353,6 +363,9 @@ class ProbeEditorCommands:
                 position = helper.manual_probe.status.get('z_position') if valid else None
                 if isinstance(position, (int, float)) and not isinstance(position, bool) and math.isfinite(position):
                     result['z_position'] = position
+                    contact = receipt.measured_contact()
+                    if contact is not None:
+                        result['contact_gap'] = round(position - contact, 3)
             except (AttributeError, KeyError, TypeError, ValueError):
                 result['binding_valid'] = False
         return result
@@ -419,7 +432,7 @@ class ProbeEditorCommands:
                 return  # Nothing open: a repeated Abort or Discard does nothing.
             raise gcmd.error('No probe calibration is open. Start it again.')
         request, token, sequence = self.request, self.receipt.token, self.sequence + 1
-        if action not in ('JOG', 'ACCEPT', 'ABORT', 'SAVE', 'DISCARD', 'KEEP') or (step and action != 'JOG'):
+        if action not in ('JOG', 'ACCEPT', 'ABORT', 'REPROBE', 'SAVE', 'DISCARD', 'KEEP') or (step and action != 'JOG'):
             raise gcmd.error('Unsupported probe editor action')
         if action == 'JOG' and step not in self.STEPS:
             raise gcmd.error('Unsupported probe adjustment')
@@ -433,6 +446,8 @@ class ProbeEditorCommands:
             cleanup = action == 'ABORT' and self.state == 'failed' and self.receipt.cleanup_available()
             self.receipt._require('preparation_failed' if cleanup else
                                   'accepted' if action in ('SAVE', 'DISCARD', 'KEEP') else 'editing')
+            if action == 'JOG':
+                self.receipt.check_jog(step)
             if action == 'SAVE':
                 if self.config_change is None:
                     raise gcmd.error('No owned probe configuration result')
@@ -454,6 +469,25 @@ class ProbeEditorCommands:
         self.sequence, self.last = sequence, identity
         self.action_refused = False
         self.error = self.preparation_error if cleanup else ''
+        if action == 'REPROBE':
+            self._executing, self.state = True, 'aborting'
+            try:
+                self.gcode.run_script_from_command('ABORT')
+                if self.receipt.state != 'aborted':
+                    raise gcmd.error('Previous probe adjustment could not be retired')
+            except Exception as error:
+                self.state, self.error = 'unknown', str(error)[:512]
+                raise
+            finally:
+                self._executing = False
+            self.receipt.invalidate()
+            self.receipt, self.config_change = None, None
+            self.failure_token = uuid.uuid4().hex
+            self.preparation_error = ''
+            self.stop_requested = self.stop_checkpoint_hit = False
+            self.stop_exception = None
+            self.state = 'preparing'
+            return self._run_preparation(gcmd, session)
         self._executing = True
         self.state = {'JOG':'jogging', 'ACCEPT':'accepting', 'ABORT':'aborting',
                       'SAVE':'saving', 'DISCARD':'discarding', 'KEEP':'keeping'}[action]

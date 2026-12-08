@@ -43,10 +43,21 @@ inline bool stock_runout_notice_obsolete(int head,const Json&data){
  return procedure.value("head","")=="h"+std::to_string(head)&&(action=="load"||action=="unload")&&
   (state=="running"||state=="pending");
 }
+// openACE unit-identity lines (an ACE that is not a registered unit, a unit
+// with no recorded identity, two units saved with one identity) say what to
+// do and no attention carries them: they stay on the status bar as written.
+inline bool openace_identity_notice(const char*text){
+ if(!text)return false;
+ if(std::strncmp(text,"!! ",3)==0)text+=3;
+ if(std::strncmp(text,"openace: ",9)!=0)return false;
+ for(const auto*phrase:{"a new ACE is attached","has no recorded identity","were saved with the same ACE identity"})
+  if(std::strstr(text,phrase))return true;
+ return false;
+}
 inline bool stock_openace_console_warning(const char*text){
  if(!text)return false;
  if(std::strncmp(text,"!! ",3)==0)text+=3;
- return std::strncmp(text,"openace:",8)==0;
+ return std::strncmp(text,"openace:",8)==0&&!openace_identity_notice(text);
 }
 inline std::string stock_openace_warning_caption(const Json&data){
  if(!data.is_object()||!data.value("fresh",false)||!mode_of(data).openace())return "";

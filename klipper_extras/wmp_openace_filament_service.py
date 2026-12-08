@@ -42,7 +42,7 @@ class FilamentCommandContext:
         if owner._print_cancel_active():
             raise ValueError('The print is being cancelled. Wait for it to stop.')
         if owner._recovery_attempt_active():
-            raise ValueError('Power-loss recovery is running. Wait for it to finish.')
+            raise ValueError('A saved print is being continued. Wait for it to finish.')
         if owner._identification_pending(now):
             raise ValueError('Head identification is running. Wait for it to finish.')
         for operation, text in ((owner.filament_operation, 'Load or Unload'),

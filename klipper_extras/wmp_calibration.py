@@ -53,7 +53,7 @@ class CalibrationCommands(CalibrationCleanup):
     Unbound legacy tails remain stopped until an explicit bound request starts.
     """
     COMMAND = re.compile(
-        r'(?:G28|G29|M400|M106 S255|G1 X150 Y150|SHAPER_CALIBRATE|'
+        r'(?:G28|G29(?: BED=[0-9]{2,3})?|M400|M106 S255|G1 X150 Y150|SHAPER_CALIBRATE|'
         r'PARK_CURRENT_TOOL|SAVE_CONFIG|_WMP_CALIBRATION_TOOL T=[0-3]|'
         r'PID_CALIBRATE HEATER=extruder[1-3]? TARGET=220|'
         r'NOZZLE_PREPARE S=(?:[1-9][0-9]?|[12][0-9]{2}|300) T=[0-3]|'
@@ -393,6 +393,20 @@ class CalibrationCommands(CalibrationCleanup):
         if error is not None:
             raise error
 
+    def _already_homed(self):
+        """Klipper reports X, Y and Z homed and WM+ holds a valid Z reference."""
+        now = self.printer.get_reactor().monotonic()
+        toolhead = self.printer.lookup_object('toolhead', None)
+        recovery = self.printer.lookup_object('wmp_recovery', None)
+        if toolhead is None or recovery is None:
+            return False
+        try:
+            homed = toolhead.get_status(now).get('homed_axes', '')
+            valid = recovery.get_status(now).get('z_reference_valid') is True
+        except Exception:
+            return False
+        return all(axis in homed for axis in 'xyz') and valid
+
     def cmd_run(self, gcmd):
         return self._run_operation(gcmd, 'calibration')
 
@@ -502,7 +516,12 @@ class CalibrationCommands(CalibrationCleanup):
                                 and gcmd.get('CLEARANCE_RECOVERY', '0') == '1'
                                 and attempt is not None and re.fullmatch('[0-9a-f]{32}', request)):
                             attempt['clearance_recovery'] = True
-                        self.gcode.run_script_from_command(command)
+                        if operation == 'calibration' and command == 'G28' and self._already_homed():
+                            # The stock worker homes before each type; skip it
+                            # when every axis is homed with a valid Z reference.
+                            pass
+                        else:
+                            self.gcode.run_script_from_command(command)
                     # A soft coupling fault is not a completed measurement.
                     # Check it before the type's atomic checkpoint can publish.
                     if save is None:

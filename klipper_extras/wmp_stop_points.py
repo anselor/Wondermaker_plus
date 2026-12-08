@@ -163,6 +163,7 @@ class StopPoints:
         self._openace_print_stop = None
         self._wait_wrappers_installed = False
         self._stop_note_error_installed = False
+        self._armed_stops = {}
 
     def install(self):
         """Register the stop commands and wrappers; called from klippy:ready."""
@@ -379,6 +380,12 @@ class StopPoints:
         record["version"] = 3
         record["stop_point"] = {"phase": phase, "label": label, "state": state}
 
+    def _arm(self, message):
+        """Remember that this stop text belongs to a requested cancel."""
+        cancel = self.material.stop_requested() or {}
+        self._armed_stops = {message: cancel.get("cancel_id")}
+        return message
+
     def check_stop_point(self, phase, label, state):
         if self.material.stop_requested() is None:
             return
@@ -389,7 +396,7 @@ class StopPoints:
         except Exception:
             logging.exception("Unable to record stop point %s", phase)
         raise self.material.printer.lookup_object("gcode").error(
-            "Print cancellation requested; stopped at " + label)
+            self._arm("Print cancellation requested; stopped at " + label))
 
     def _stop_heat_wait(self, name, error):
         """Close the wait region, record the stop and return the error to raise."""
@@ -403,7 +410,7 @@ class StopPoints:
                                              (name + " wait interrupted; cleanup turns heaters off")[:160])
         except Exception:
             logging.exception("Unable to record stop point %s", phase)
-        return error("Print cancellation requested; stopped while heating " + label)
+        return error(self._arm("Print cancellation requested; stopped while heating " + label))
 
     def _stop_mesh(self, measured, total):
         """Close the wait region, record the stop and return the error to raise."""
@@ -414,7 +421,7 @@ class StopPoints:
         except Exception:
             logging.exception("Unable to record stop point %s", self.MESH_PHASE)
         return self.material.printer.lookup_object("gcode").error(
-            "Print cancellation requested; stopped during " + label)
+            self._arm("Print cancellation requested; stopped during " + label))
 
     def _install_mesh_stop(self):
         """Stop BED_MESH_CALIBRATE between probe points after Cancel.
@@ -474,8 +481,10 @@ class StopPoints:
         if not callable(original) or getattr(gcode, "_wmp_quiet_stop_errors", False):
             return
         try:
-            if len(inspect.signature(original).parameters) != 1:
-                return  # not the dispatcher method this wrap was written for
+            # The dispatcher's method takes one message. Another wrapper of it
+            # (openACE installs respond_error(msg, *args, **kwargs)) also
+            # accepts one; only a method that cannot is left alone.
+            inspect.signature(original).bind('message')
         except (TypeError, ValueError):
             return
         reported = set()
@@ -485,6 +494,10 @@ class StopPoints:
                 return None
             if msg.startswith(self.STOP_ERROR_PREFIX):
                 cancel = self.material.stop_requested()
+                if cancel is None and msg in self._armed_stops:
+                    # Raised for a requested cancel whose binding has since
+                    # been retired while the macros unwound.
+                    cancel = {"cancel_id": self._armed_stops[msg]}
                 if cancel is not None:
                     return (("print", cancel.get("cancel_id"), msg),
                             "Print cancelled " + msg[len(self.STOP_ERROR_PREFIX):])
@@ -499,14 +512,14 @@ class StopPoints:
                         return (("calibration", attempt.get("request"), msg),
                                 name + " cancelled " + msg[len(prefix):])
             return None
-        def respond_error(msg):
+        def respond_error(msg, *args, **kwargs):
             try:
                 quiet = cancelled(msg)
             except Exception:
                 logging.exception("Unable to check the cancel for a stop message")
                 quiet = None
             if quiet is None:
-                return original(msg)
+                return original(msg, *args, **kwargs)
             key, line = quiet
             if key in reported:
                 return None
@@ -533,7 +546,7 @@ class StopPoints:
         self._stop_note_error_installed = True
         def note_error(message):
             if (isinstance(message, str) and message.startswith(self.STOP_ERROR_PREFIX)
-                    and self.material.stop_requested() is not None):
+                    and (self.material.stop_requested() is not None or message in self._armed_stops)):
                 return stats.note_cancel()
             return original(message)
         stats.note_error = note_error

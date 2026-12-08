@@ -15,6 +15,7 @@
 //   body   (inset-4, rule_y+8) to 4 px inside the bottom-right inset
 // Deleting the parent clears every pointer; close() deletes the root.
 #include "action_bar.hpp"
+#include "surface.hpp"
 #include "../stock_dialog_backdrop.hpp"
 #include <functional>
 #include <string>
@@ -75,6 +76,11 @@ public:
   bar_.attach(root_,w-layout.bar_right,layout.bar_y,layout.bar_width,layout.bar_height,layout.bar_caption_height);
   bar_.pressed=[this](const std::string&id){if(lv::on_screen(root_)&&pressed)pressed(id);};
   return true;
+ }
+ // On a surface (surface::tab_pane or surface::full_screen).
+ bool open(const surface::Area&area,const Layout&layout=Layout()){
+  if(!area.valid()){close();return false;}
+  return open(area.parent,area.x,area.y,area.w,area.h,layout);
  }
  void close(){auto*p=root_;bar_.forget();forget();if(lv::valid(p))lv::fn<void(*)(void*)>(lv_obj_del)(p);}
  // Writes the title only when it changed.

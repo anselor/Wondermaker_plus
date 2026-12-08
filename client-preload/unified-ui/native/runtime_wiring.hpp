@@ -5,6 +5,7 @@
 namespace wmp_ui { namespace native {
 inline Runtime::Runtime(wmp_openace::HttpPort&http,wmp_openace::NativeUi&ui,wmp_openace::UiChannel&channel)
  :http_(http),ui_(ui),channel_(channel),worker_(http,channel),legacy_(ui,channel,false),backend_(channel),native_backend_(backend_,standalone_),app_(native_backend_),stock_preview_(app_){
+  install_hold_routes();
   print_preparation_.stop_without_fresh_status=[this]{return static_cast<bool>(cancel_worker_);};
   print_preparation_.stop=[this]{
    if(!route_print_cancel()&&calibration_sender_)calibration_sender_("CANCEL_PRINT");
@@ -16,17 +17,24 @@ inline Runtime::Runtime(wmp_openace::HttpPort&http,wmp_openace::NativeUi&ui,wmp_
   home_status_.cancel=[this]{request_calibration_cancel();};
   home_status_.done=[this]{if(home_terminal_){home_status_.close();home_active_=false;clearance_ticket_.clear();}};
   scrub_.cancel_requested=[this]{return request_calibration_cancel();};
+  scrub_.host=[this]{return calibration_status_.page();};
   guide_calibration_status_.back=[this]{
    // Leave the result without declaring setup complete or cancelling motion.
    calibration_flow_=StockCalibrationFlow{};guide_calibration_status_.created(nullptr);
    requested_.store(-1);if(stock_)stock_("main_page");
   };
-  pause_prompt_.review=[this](unsigned head){const auto data_view=stock_snapshot();const auto&data=*data_view;if(StockPausePrompt::eligible(data)&&paused_filament_for(data,"h"+std::to_string(head)))request_stock_service(head,true);};
+  pause_prompt_.review=[this](unsigned head){const auto data_view=stock_snapshot();const auto&data=*data_view;if(StockPausePrompt::eligible(data)&&paused_filament_for(data,"h"+std::to_string(head))){
+   // Filament already held in the paused head: its preload page.
+   if(preload_status(data).held("h"+std::to_string(head))&&open_preload("h"+std::to_string(head)))return;
+   request_stock_service(head,true);}};
+  pause_prompt_.unload=[this](unsigned head){const auto data_view=stock_snapshot();const auto&data=*data_view;if(StockPausePrompt::eligible(data)&&paused_filament_for(data,"h"+std::to_string(head)))request_stock_service(head,false);};
   pause_prompt_.resume=[this]{
    const auto data_view=stock_snapshot();const auto&data=*data_view;
-   return mode_of(data).live_openace()&&
-    data.value("job",Json::object()).value("state","")=="paused"&&
-    data.value("openace_pause_attention",Json()).is_object()&&send_resume();
+   const bool paused=data.value("job",Json::object()).value("state","")=="paused";
+   const bool openace=mode_of(data).live_openace()&&data.value("openace_pause_attention",Json()).is_object();
+   // A hand-fed M600 pause resumes through the same path.
+   const bool m600=paused_filament_for(data)&&data.value("paused_filament",Json::object()).value("filament_change",false);
+   return paused&&(openace||m600)&&send_resume();
   };
   filament_procedure_.submit=[this](FilamentProcedureReview&review){
    auto data=*stock_snapshot();
@@ -44,10 +52,43 @@ inline Runtime::Runtime(wmp_openace::HttpPort&http,wmp_openace::NativeUi&ui,wmp_
     stock_filament_.message("Load or unload may not have started.");throw;
    }
   };
+  // Try again after a Load timed out waiting for filament: the same request
+  // path as Load, HEAD and SOURCE from Klipper's retry offer, a new ID.
+  filament_procedure_.retry=[this](const Json&offer){
+   auto data=*stock_snapshot();
+   if(machine_busy(data)||app_.operation().value("state","")=="pending"){
+    const std::string refusal="Wait for the current operation to finish.";
+    report_rejection("filament retry",refusal);return Receipt{"","refused",refusal};
+   }
+   const auto source=offer.value("source",Json());
+   const Json arguments={{"head",offer.value("head","")},{"source",source.is_string()?source.get<std::string>():std::string()},{"job",data.value("job",Json::object())}};
+   tool_busy_action_="load";tool_busy_head_=offer.value("head","");
+   try{
+    const auto receipt=standalone_.submit({"load",data.value("revision",""),data.value("owner",""),arguments});
+    tool_receipt_=receipt.id;if(receipt.state=="refused")stock_filament_.message(receipt.message);return receipt;
+   }catch(...){
+    tool_receipt_=standalone_.unresolved_request_id();
+    stock_filament_.message("Load may not have started.");throw;
+   }
+  };
+  diagnostics_.send=[this](const std::string&script){
+   if(!command_worker_||!command_http_)return false;
+   return command_worker_->submit(3,[this,script]{try{(void)command_http_->post("/printer/gcode/script",Json{{"script",script}}.dump());}catch(...){}});
+  };
   filament_procedure_.stop_now=[this](const std::string&id){const bool sent=standalone_.stop_openace_now(id);if(sent&&manual_worker_)manual_worker_->notify();return sent;};
   running_now_view_.open=[this](const std::string&key){open_running(key);};
   running_now_view_.save=[this]{save_calibration();};
   running_now_view_.discard=[this]{discard_calibration();};
+  preload_.stop=[this](const std::string&,const std::string&operation,bool now,bool openace){
+   const bool sent=openace||now?!operation.empty()&&standalone_.stop_openace(operation,now):standalone_.stop_live_filament();
+   if(sent&&manual_worker_)manual_worker_->notify();
+   return sent;
+  };
+  // The diagnostics gcode path: command worker, POST /printer/gcode/script.
+  openace_activity_.recover=[this](const std::string&script){
+   if(!command_worker_||!command_http_)return false;
+   return command_worker_->submit(3,[this,script]{try{(void)command_http_->post("/printer/gcode/script",Json{{"script",script}}.dump());}catch(...){}});
+  };
   openace_activity_.stop=[this](const std::string&id,bool immediate){const bool sent=standalone_.stop_openace(id,immediate);if(sent&&manual_worker_)manual_worker_->notify();return sent;};
   filament_procedure_.cancel=[this](const std::string&id){const bool accepted=standalone_.cancel_operation(id);if(accepted&&manual_worker_)manual_worker_->notify();return accepted;};
   filament_procedure_.service=&filament_client_;
@@ -140,6 +181,7 @@ inline Runtime::Runtime(wmp_openace::HttpPort&http,wmp_openace::NativeUi&ui,wmp_
    else if(id=="source-colour")begin_ace_colour();
    else if(id.size()==14&&id.compare(0,13,"extra-colour:")==0&&id.back()>='0'&&id.back()<='3')begin_ace_colour(id.back()-'0');
    else if(id=="source-save")save_ace_identity();
+   else if(id.compare(0,8,"preload-")==0)preload_action(id);
    else if(id=="adopt-pending")stock_filament_.message("Registration outcome is pending; no repeat request will be sent.");
   };
   stock_filament_.tool_controls().action=[this](const std::string&action){tool_action(action);};
@@ -168,8 +210,13 @@ inline void Runtime::enable_dryer(wmp_openace::HttpPort&transport){
  if(dryer_worker_)throw std::runtime_error("Dryer transport already configured");
  dryer_worker_.reset(new DryerWorker(transport));
  auto&controls=stock_filament_.ace_controls();
- controls.dryer_submit=[this](const std::string&unit,bool start,int temperature,int minutes){return dryer_worker_->submit(unit,start,temperature,minutes);};
+ // Dryer commands are G-code; during a start-up hold they are refused, not queued.
+ controls.dryer_submit=[this](const std::string&unit,bool start,int temperature,int minutes){
+  if(current_hold().is_object())return reject_action("dryer",hold_edit_refusal);
+  return dryer_worker_->submit(unit,start,temperature,minutes);
+ };
  controls.dryer_policy_submit=[this](const std::string&unit,const std::string&material,int minutes){
+  if(current_hold().is_object())return reject_action("dryer",hold_edit_refusal);
   return dryer_worker_->submit(unit,true,0,minutes,material);
  };
  controls.dryer_result=[this](const std::string&unit){return dryer_worker_->result(unit);};

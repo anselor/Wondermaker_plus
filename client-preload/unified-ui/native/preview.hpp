@@ -96,26 +96,65 @@ inline std::string material_key(std::string value){
  if(value=="PLA MATTE")return "PLA";
  return value;
 }
+// openACE: one row per tool the file body selects, id = its T number. Tn
+// uses slicer preset n (Orca's rule); a tool without a preset shows the
+// filament of the slot Tn maps to, else "Unknown". A tool that is missing
+// from the map, blocked, or at or above openACE's tool count carries its own
+// reason.
+inline Json openace_tool_rows(const Json&out,const Json&metadata){
+ const auto materials=metadata_strings(metadata,"filament_type"),colors=metadata_strings(metadata,"preset_colours"),brands=metadata_strings(metadata,"filament_vendor");
+ const auto presets=std::max(materials.size(),colors.size());
+ const auto routes=out.value("routes",Json::array()),sources=out.value("sources",Json::array());
+ const auto units=out.value("units",Json::array());
+ // openACE's published tool count; WM+ maps and submits T0..T31.
+ const auto published=out.value("tool_map_capacity",Json());
+ const int capacity=published.is_number_integer()&&published.get<int>()>0&&published.get<int>()<32?published.get<int>():32;
+ Json rows=Json::array();
+ for(const auto&tool:metadata.at("wmp_used_tools")){
+  const int n=tool.get<int>();const auto id=std::to_string(n);const auto index=std::size_t(n);
+  const Json*route=nullptr,*source=nullptr;
+  for(const auto&r:routes)if(r.value("id","")=="T"+id)route=&r;
+  if(route)for(const auto&s:sources)if(s.value("id","")==route->value("source",""))source=&s;
+  const auto slot=source?source->value("identity",Json::object()):Json::object();
+  std::string color,material,brand;
+  if(index<presets){
+   color=index<colors.size()?colors[index].get<std::string>():"";
+   material=index<materials.size()?materials[index].get<std::string>():"Unknown";
+   brand=index<brands.size()?brands[index].get<std::string>():"";
+  }else{
+   color=identity_display_text(slot,"color","");material=identity_display_text(slot,"material","Unknown");
+   brand=identity_display_text(slot,"brand","");
+  }
+  const bool color_known=color.size()==7&&color[0]=='#'&&color.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos;
+  Json row={{"id",id},{"color",color_known?color:"#888888"},{"color_known",color_known},{"material",material.empty()?"Unknown":material},{"brand",brand}};
+  for(const auto*key:{"filament_used_mm","filament_used_g"})
+   if(index<presets&&metadata.contains(key)&&metadata[key].is_array()&&index<metadata[key].size()&&metadata[key][index].is_number()&&metadata[key][index].get<double>()>0)
+    row[key]=metadata[key][index];
+  // Card notes fit the 56 px card text (test_mapping_tile_text_fit.py).
+  if(n>=capacity){
+   row["out_of_range"]=true;row["tool_note"]="No tool";
+   row["tool_problem"]="T"+id+" is outside the "+std::to_string(capacity)+" tools this printer has.";
+  }else if(!route){
+   const bool mapped=out.value("tool_map_table",Json::object()).contains(id);
+   row["tool_note"]=mapped?"Offline":"No slot";
+   row["tool_problem"]=mapped?"T"+id+"'s head is not available.":"T"+id+" has no filament assigned.";
+  }else if(!route->value("eligible",false)){
+   const auto code=route->value("blocked","");
+   std::string unit=source?ace_unit_name(units,source->value("unit","")):"";
+   if(code=="slot_empty"&&source){row["tool_note"]="Empty";row["tool_problem"]=source->value("name","Slot")+" is empty.";}
+   else if(code=="unit_disconnected"&&!unit.empty()){row["tool_note"]="Offline";row["tool_problem"]=unit+" is not connected.";}
+   else if(code=="head_hand_loaded"){row["tool_note"]="Busy";row["tool_problem"]=head_label(route->value("head",""),"The head")+" has hand-loaded filament; unload it first.";}
+   else{row["tool_note"]=code.empty()?"Offline":"Busy";row["tool_problem"]="T"+id+" can't be used right now.";}
+  }
+  rows.push_back(std::move(row));
+ }
+ return rows;
+}
 inline void project_preview(Json&out,const std::string&path,const Json&metadata,const std::string&error){
  const auto mode=mode_of(out);
  auto file=preview_file(path,metadata,error,mode.standalone()&&out.value("print_material_confirmation_protocol",0)==1);
  if(mode.openace()&&error.empty()&&metadata.contains("wmp_used_tools")){
-  auto&rows=file["sliced"];
-  const auto&tools=metadata.at("wmp_used_tools");
-  Json matched=Json::array();
-  for(const auto&tool:tools){
-   const auto id=std::to_string(tool.get<int>());
-   for(const auto&row:rows)if(row.value("id","")==id){matched.push_back(row);break;}
-  }
-  const auto order=metadata.value("wmp_preset_tools",Json::array());
-  if(matched.size()==tools.size())rows=std::move(matched);
-  else if(rows.size()==1&&tools.size()==1)rows[0]["id"]=std::to_string(tools[0].get<int>());
-  else if(rows.size()==tools.size()&&order.size()==tools.size()){
-   for(std::size_t i=0;i<rows.size();++i)rows[i]["id"]=std::to_string(order[i].get<int>());
-  }else{
-   rows=Json::array();
-   file["metadata_error"]="Filament presets do not match the tools used in this file.";
-  }
+  file["sliced"]=openace_tool_rows(out,metadata);
   file["usage_known"]=true;
  }
  out["files"]=Json::array({std::move(file)});
@@ -138,7 +177,9 @@ inline void project_preview(Json&out,const std::string&path,const Json&metadata,
    }continue;
   }
   if(material.empty()||material=="UNKNOWN")continue;
-  for(const auto&row:out["files"][0]["sliced"])if(material_key(row.value("material",""))==material)route["sliced_rows"].push_back(row["id"]);
+  // An openACE tool with no preset and no slot has no material to match.
+  for(const auto&row:out["files"][0]["sliced"])if(!row.value("out_of_range",false)&&(material_key(row.value("material",""))==material||
+     (row.contains("tool_note")&&material_key(row.value("material",""))=="UNKNOWN")))route["sliced_rows"].push_back(row["id"]);
  }
  out["revision"]=revision(Json{{"printer",out["revision"]},{"file",out["files"][0]}});
  // Procedures belong to this same composed snapshot. Their backend tokens

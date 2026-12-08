@@ -2,6 +2,7 @@
 #pragma once
 #include "stock_api.hpp"
 #include "button_caption.hpp"
+#include "ui/text_block.hpp"
 #include <array>
 #include <functional>
 #include <list>
@@ -42,12 +43,9 @@ public:
   if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(modal,&deleted,33,d)){
    dialogs_.pop_back();erase(modal);return false;
   }
-  current_=d;d->notice=stock_function<void*(*)(void*)>(lv_label_create)(modal);
+  current_=d;d->notice=TextBlock::create(modal,89,8,696,lv::theme::font_body);
   if(!d->notice){erase(modal);return false;}
-  stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(d->notice,reinterpret_cast<void*>(MyriadPro_Regular_16),0);
-  stock_function<void(*)(void*,int,int)>(lv_obj_set_pos)(d->notice,89,8);
-  stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(d->notice,696,24);
-  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(d->notice,caption.c_str());
+  lv::place(d->notice,89,8,696,24);lv::text(d->notice,caption);
   for(unsigned i=0;i<13;++i){d->keys[i]={d,i};
    if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(keys[i],&pressed,7,&d->keys[i])){erase(modal);return false;}
   }
@@ -66,15 +64,14 @@ private:
  // Keep the stock key's geometry and click binding. Hide the baked caption
  // through the image style and attach the replacement text to the key itself.
  static bool action_caption(void*key,const char*text){
-  auto*label=stock_function<void*(*)(void*)>(lv_label_create)(key);if(!label)return false;
+  // Size and position come from center_button_caption.
+  auto*label=TextBlock::create(key,0,0,0,lv::theme::font_action);if(!label)return false;
   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_img_opa)(key,0,0);
   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(key,0xff5a5b5dU,0);
   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(key,255,0);
   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_radius)(key,5,0);
   stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(label,2);
-  stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(label,reinterpret_cast<void*>(MyriadPro_Bold_20),0);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(label,lv::theme::text,0);
-  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(label,text);
+  lv::text(label,text);
   center_button_caption(key,label,text);return true;
  }
  static void erase(void*p){stock_function<void(*)(void*)>(lv_obj_del)(p);}

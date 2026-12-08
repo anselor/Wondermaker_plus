@@ -41,6 +41,17 @@ inline void pace_filename_scroll() {
 inline void pace_filename_scroll() {}
 #endif
 
+// Remaining time of 100 hours or more as days and hours, so the caption stays
+// on one line in the half-bar box. Empty below that; the stock text is used.
+inline std::string long_remaining_text(int seconds) {
+ const int hours=seconds/3600;
+ if (hours<100) return {};
+ const int days=hours/24;
+ std::string text=std::to_string(days)+"d";
+ if (days<100) text+=" "+std::to_string(hours%24)+"h";
+ return text;
+}
+
 // The stock full refresh also publishes the filename and thumbnail. Leave its
 // complete path in charge when requested, and when inputs cannot be converted.
 inline void refresh_print_captions() {
@@ -92,10 +103,22 @@ inline void refresh_print_captions() {
  *reinterpret_cast<int*>(0x386ce28)=elapsed;
  const auto time_text=stock_function<std::string(*)(int)>(0x616b78);
  home_status_label(widgets[2],time_text(int(elapsed64)).c_str());
+ // Time left follows file progress: print_duration includes START_PRINT
+ // preparation (homing, heating, mesh), so estimate minus elapsed reaches
+ // zero with most of the print still to go. Without file progress, fall back
+ // to estimate minus elapsed. The stock caption showed total time instead
+ // (cal_total_time: elapsed / progress from a threshold, else the estimate).
  std::string remaining="— left";
- if (total>0) {
-  const int seconds=std::max(0,total-int(elapsed64));
-  remaining=seconds>0 && seconds<60 ? "<1m left" : time_text(seconds)+" left";
+ const double estimate_s=double(estimated)/speed;
+ if (estimated>0&&std::isfinite(estimate_s)) {
+  // Position 0 of a known file is 0 %, not unknown progress.
+  const bool file_known=length>0&&position>=0;
+  const double done=file_known?std::min(1.0,double(position)/double(length)):0.0;
+  const double left=file_known?estimate_s*(1.0-done):estimate_s-double(elapsed64);
+  const int seconds=int(std::min(double(std::numeric_limits<int>::max()),std::max(0.0,left)));
+  const auto long_text=long_remaining_text(seconds);
+  remaining=seconds>0 && seconds<60 ? "<1m left"
+   : (long_text.empty() ? time_text(seconds) : long_text)+" left";
  }
  home_status_label(widgets[3],remaining.c_str());
  const auto layer=std::max(0,stock_function<int(*)()>(0x51f088)());

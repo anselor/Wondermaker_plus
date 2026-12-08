@@ -81,6 +81,12 @@ class ConfigurationSave:
 
     def cmd_SAVE_PRINT_MESH(self, gcmd):
         """Optional print recovery persistence; never save unrelated edits."""
+        get = getattr(gcmd, "get", None)
+        if get is not None and get("NONE", "0") == "1":
+            # START_PRINT found no saved mesh and no print area: nothing to keep.
+            self.material._print_mesh_persisted = False
+            self.material._print_recovery_error = "This print has no bed mesh"
+            return
         pending_job = getattr(self.material, "_pending_recovery_submission", None) or {}
         ace_recovery = pending_job.get("record", {}).get("owner") == "openace"
         if ((self.material.printer.lookup_object("openace", None) is not None and not ace_recovery)
@@ -108,7 +114,7 @@ class ConfigurationSave:
                 self.material.printer.command_error) as error:
             self.material._print_recovery_error = "Print mesh was not persisted: " + str(error)[:384]
             gcmd.respond_info(self.material._print_recovery_error +
-                              ". Printing can continue; power-loss recovery is unavailable for this job.")
+                              ". Printing continues, but this print will not be saved for continuing later.")
 
 
     def _publish_print_mesh(self, config):

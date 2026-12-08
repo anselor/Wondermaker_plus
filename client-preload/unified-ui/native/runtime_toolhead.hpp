@@ -7,6 +7,15 @@ inline bool Runtime::send_heater_target(unsigned head,int value){
  if(head>=4)return reject_action("heater","Physical head must be Head 1 through Head 4.");
  if(!off_worker_)return reject_action("heater","Heater transport is unavailable.");
  const auto label=head_label(unsigned(head));
+ {
+  const auto data_view=stock_snapshot();const auto hold=data_view->value("openace_hold",Json());
+  if(hold.is_object()){
+   const auto why=send_hold_run(hold,off_worker_.get(),head,"SET_HEATER_TEMPERATURE",
+    {{"HEATER",head?"extruder"+std::to_string(head):"extruder"},{"TARGET",std::to_string(value)}},
+    label+" heater change",label+" heater change could not be confirmed. Check its temperature.",true);
+   return why.empty()||reject_action("heater",why);
+  }
+ }
  off_worker_->submit(head,[this,head,value,label]{
   const auto heater=head?"extruder"+std::to_string(head):"extruder";
   // Success shows as live heating status; only a failure is a message.
@@ -94,6 +103,17 @@ inline void Runtime::tool_action(const std::string&action){
   const auto data_view=stock_snapshot();const auto&data=*data_view;
   const auto head="h"+std::to_string(tool_head_);
   if(!data.value("fresh",false)){reject("Waiting for the printer...");return;}
+  const auto hold=data.value("openace_hold",Json());
+  if(hold.is_object()){
+   // Only the held head jogs, through openACE's lend; queued jogs do not apply.
+   if(hold_head(hold)!=head){reject(hold_refusal(hold));return;}
+   const int mm=action=="retract"?-tool_step_:tool_step_;
+   const auto what=head_label(unsigned(tool_head_))+" "+action;
+   const auto why=send_hold_run(hold,resume_pause_worker_.get(),1,"OPENACE_JOG",{{"HEAD",head},{"MM",std::to_string(mm)}},
+    what,what+" could not be confirmed. Check the head.",true);
+   if(!why.empty())reject(why);
+   return;
+  }
   Request request{"step",data.value("revision",""),data.value("owner",""),{{"head",head},{"mm",action=="retract"?-tool_step_:tool_step_}}};
   if(jog_running(data,head)){
    if(jog_queue_.size()>=16){reject("16 moves are already waiting. Wait for them to finish.");return;}
@@ -104,6 +124,7 @@ inline void Runtime::tool_action(const std::string&action){
  }
  if(action=="take-dock"){
   const auto data_view=stock_snapshot();const auto&data=*data_view;
+  if(data.value("openace_hold",Json()).is_object()){reject(hold_refusal(data.at("openace_hold")));return;}
   if(held(data)){reject(held_reason());return;}
   const auto mounting=StockToolheadView::mounting_for(data,tool_head_);
   if(mounting=="Attachment unknown"){reject("Could not tell which head is mounted. Check the toolhead and docks.");return;}
@@ -117,6 +138,7 @@ inline void Runtime::tool_action(const std::string&action){
  }
  if(action=="filaments"){request(7);return;}
  if(action=="nozzle"){
+  {const auto hold=stock_snapshot()->value("openace_hold",Json());if(hold.is_object()){reject(hold_refusal(hold));return;}}
   if(!mode_of(*stock_snapshot()).standalone()&&held(*stock_snapshot())){reject(held_reason());return;}
   nozzle_editor_.update(*stock_snapshot());nozzle_editor_.show(stock_filament_.content(),tool_head_,true);
   stock_filament_.interaction_blocked(nozzle_editor_.active());return;
@@ -135,6 +157,7 @@ inline void Runtime::tool_action(const std::string&action){
  }
  if(action=="load"||action=="unload"){
   const auto data_view=stock_snapshot();const auto&data=*data_view;const auto head="h"+std::to_string(tool_head_);
+  if(data.value("openace_hold",Json()).is_object()){reject(hold_refusal(data.at("openace_hold")));return;}
   if(held(data)){reject(held_reason());return;}
   const bool paused_direct=paused_direct_filament_for(data,head,action);
   if(action=="load"&&!paused_direct&&!StockToolheadView::ace_managed(data,head)){pending_external_load_=head;request(9+int(tool_head_));return;}

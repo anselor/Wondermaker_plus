@@ -31,7 +31,13 @@ int main() {
  for(const auto*key:{"fresh","maintenance_cancel_requested"}){auto d=data;d[key]=false;assert(!matches(d,text));}
  for(const auto*state:{"error","shutdown","startup"}){auto d=data;d["printer_state"]=state;assert(!matches(d,text));}
  for(const auto*key:{"calibration_session","maintenance_cancel_session","maintenance_cancel_request"}){auto d=data;d[key]=std::string(32,'c');assert(!matches(d,text));}
- for(const auto*owner:{"openace","AFC","unknown"}){auto d=data;d["owner"]=owner;assert(!matches(d,text));}
+ for(const auto*owner:{"AFC","unknown"}){auto d=data;d["owner"]=owner;assert(!matches(d,text));}
+ {auto d=data;d["owner"]="openace";assert(matches(d,text));}
+ // A calibration cancelled while openACE owns the tools parks "held" too.
+ {auto d=data;d["calibration_attempt"]["operation"]="calibration";d["calibration_attempt"]["cancel_phase"]="after G28";
+  d["calibration_attempt"]["error"]="Calibration cancellation requested; stopped after G28";d["owner"]="openace";
+  assert(matches(d,"Calibration cancellation requested; stopped after G28"));
+  d["calibration_attempt"]["cancel_cleanup"]["state"]="running";assert(!matches(d,"Calibration cancellation requested; stopped after G28"));}
  auto d=data;d["calibration_active"]=true;assert(!matches(d,text));
  for(const auto*key:{"session","request"}){d=data;d["calibration_attempt"][key]="replacement";assert(!matches(d,text));}
  for(const auto*state:{"pending","complete","refused"}){d=data;d["calibration_attempt"]["state"]=state;assert(!matches(d,text));}

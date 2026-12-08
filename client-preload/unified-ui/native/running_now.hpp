@@ -19,7 +19,9 @@ namespace wmp_ui { namespace native {
 //   result in status never raises a badge after a screen restart.
 // - save: a calibration result waits for Save or Discard; shown while
 //   reported.
-enum class RunningState{running,failed,save};
+// - attention: running and waiting on the person (a choice or a step only
+//   they can do); shown while reported, otherwise as running.
+enum class RunningState{running,failed,save,attention};
 struct RunningEntry{std::string key,label,icon;RunningState state;};
 
 class RunningNow {
@@ -40,6 +42,18 @@ public:
   report(key,label,icon,RunningState::failed);
  }
  void save(const std::string&key,const std::string&label,const std::string&icon=busy){report(key,label,icon,RunningState::save);}
+ // Running and waiting on the person.
+ void attention(const std::string&key,const std::string&label,const std::string&icon=busy){
+  report(key,label,icon,RunningState::attention);seen_running_.insert(key);viewed_.erase(key);
+ }
+ // A running operation that another entry stands for: no entry of its own
+ // (a running one clears; a failure stays until viewed), but it stays known
+ // as running and viewed, so a later failure in this process still shows.
+ void covered(const std::string&key){
+  reported_.insert(key);seen_running_.insert(key);
+  const auto it=std::find_if(entries_.begin(),entries_.end(),[&](const RunningEntry&e){return e.key==key&&e.state!=RunningState::failed;});
+  if(it!=entries_.end()){entries_.erase(it);++generation_;}
+ }
  // End the pass: unreported running and save entries clear; failures stay
  // until viewed. Keys no longer reported forget that they were viewed.
  void end(){
@@ -65,11 +79,15 @@ public:
  }
  // The icon: the one entry's own icon, the generic one for several.
  std::string icon()const{return entries_.size()==1?entries_[0].icon:std::string(busy);}
- // The badge: "failed" before "save"; empty for none.
+ // The badge: "failed" before "attention" before "save"; empty for none.
  std::string badge()const{
-  bool save=false;
-  for(const auto&e:entries_){if(e.state==RunningState::failed)return "failed";if(e.state==RunningState::save)save=true;}
-  return save?"save":"";
+  bool save=false,attention=false;
+  for(const auto&e:entries_){
+   if(e.state==RunningState::failed)return "failed";
+   if(e.state==RunningState::attention)attention=true;
+   if(e.state==RunningState::save)save=true;
+  }
+  return attention?"attention":save?"save":"";
  }
  // A tap opens the one entry; several open the list (empty key).
  std::string tap()const{return entries_.size()==1?entries_[0].key:std::string();}

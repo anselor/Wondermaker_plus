@@ -595,7 +595,7 @@ def test_load_sequence_once_without_claiming_loaded(sequence_material, monkeypat
     monkeypatch.setattr('wm_material.run_standalone_extrusion_sequence', lambda printer, script: calls.append(script))
     cmd = sequence_command(material)
     material.cmd_FILAMENT_SEQUENCE(cmd)
-    assert calls == ['G1 E55 F400', 'G1 E50 F400']
+    assert calls == ['G1 E80 F400', 'G1 E50 F400']
     assert material.filament_operation['state'] == 'complete'
     assert material._filament_checks == {}
 

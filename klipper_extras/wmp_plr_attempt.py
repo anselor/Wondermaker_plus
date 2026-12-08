@@ -117,7 +117,7 @@ class RecoveryLifecycle:
         if self.material._print_cancel_active():
             raise ValueError("Print cancellation is running; wait for it to stop")
         if self._recovery_attempt_active():
-            raise ValueError("Power-loss recovery is running; stop it before another operation")
+            raise ValueError("A saved print is being continued. Stop it before doing anything else.")
 
 
     def _stop_recovery_heaters(self, review, owner=None):

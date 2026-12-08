@@ -3,22 +3,37 @@
 R5 targets vendor System **1.1.13**. The list below covers user-visible changes
 compared with R4 (`fw-1.1.13/r4`).
 
+## Fixes to R5 features (dev preview, 2026-12-07)
+
+These correct behaviour that shipped in R5.
+
+- **Filament editor notice:** with Gradient or Co-extrusion colours, or a
+  profile list, the notice under the editor form showed only its first line
+  ("Unsaved changes") and could not be scrolled into view. The whole notice
+  now shows when the form is scrolled to the bottom.
+- **Time left on Home:** time left is now the slicer estimate (scaled by the
+  speed factor) times the part of the file still to print. Before, the start
+  of the print (homing, heating, mesh) was counted as printing, so a short
+  print could show almost no time left at 0 %. Estimates of 100 hours or more
+  read as days and hours, for example "7d 0h left".
+- **Start notice:** a print start from the screen that ended before it was
+  confirmed (for example cancelled during preparation) no longer leaves a
+  "start_print · unknown · ..." notice on every file's preview. Notices
+  belong to the file they were started from.
+- **Quiet cancel with openACE:** a cancel you request ends quietly (one
+  console line, no error notification) with openACE installed too.
+- **Button captions:** **STOPPING...** and **VIEW PROGRESS** no longer wrap or
+  run over the header line. Every WM+ button caption is now checked to fit on
+  one line.
+- **Calibration result after a save:** once Klipper has restarted, the
+  result page shows **DONE** right away under "Calibration settings saved."
+  instead of **BACK** for a few seconds.
+
 ## Fix: filament editor stuck after saving (2026-12-06)
 
 - After saving a Standard or Translucent hand-fed filament (brand, colour,
   material or temperature), the filament editor stayed waiting and every
   head's editor refused edits until a restart. Saves now finish normally.
-
-## Fix: installing from Windows (2026-12-05)
-
-- Installing from a Windows PC no longer fails with a printer path such as
-  `G:\home\t13dp\printer_data\config\printer.cfg` "not in the subpath".
-  Printer paths are always handled as Linux paths.
-- The installer no longer warns on Windows that `screen.so` was built from
-  different UI sources. The warning came from Windows path separators in the
-  source check; the published screen was built from the published sources.
-  The screen was rebuilt for the corrected check; its compiled code is
-  unchanged.
 
 ## Fix: changed WM+ files (2026-12-05)
 
@@ -97,9 +112,37 @@ compared with R4 (`fw-1.1.13/r4`).
   clears the drive gears.
 - Load and Unload act on the head as it is when you press the button.
 - Settings are saved as entered, without review steps.
+- **Auto pre-load:** push filament into an empty hand-fed head and the
+  extruder grips it. The screen opens the filament settings for that head on
+  Settings > Filament (or shows "Filament in Head N" on the status bar when
+  something else is open). **Release** lets the filament go. With several
+  gripped heads, **Previous** and **Next** step through them; **Load** on the
+  last page loads them all, the mounted head first. Nothing is released on its
+  own; the status-bar reminder stays until you load or release. During a pause
+  only the paused head grips. openACE external (hand-fed) heads need openACE
+  int-12.
 
 ## Bed and calibration
 
+- **Bed mesh at print start:** the print option is labelled **Adaptive mesh**.
+  - On: the printer measures only the area the print covers, taken from the
+    file's object outlines or the slicer's mesh bounds.
+  - Off: the printer loads the mesh saved in Maintenance, or prints without a
+    mesh if none is saved.
+  - A print start never measures the whole bed. A file without object outlines
+    uses the saved mesh instead.
+  - A print that runs without a mesh cannot be continued after a power loss.
+- **Bed mesh per bed temperature:** Maintenance Bed Leveling measures at a bed
+  temperature you choose (55 C unless you pick another; `G29 BED=<C>` from the
+  console), up to 5 C below the bed heater's maximum, and keeps one mesh per
+  temperature.
+  - With the print option off, a print loads the mesh measured closest to its
+    bed temperature, and says which one. When none is within 5 C, it uses the
+    closest and names the temperature to measure.
+  - A mesh saved before this update counts as measured at 55 C.
+  - A `default` mesh measured outside Maintenance (for example from Fluidd) is
+    not used once temperature meshes exist, and the print says so.
+  - **Discard** after Bed Leveling drops the new mesh at its temperature too.
 - **Discard a new bed mesh:** `WMP_DISCARD_BED_MESH` discards an unsaved bed
   mesh without a restart. The saved mesh becomes active again, or compensation
   turns off if there is none. The screen's **Discard** uses it and shows the
@@ -126,6 +169,9 @@ compared with R4 (`fw-1.1.13/r4`).
 
 ## Screen and printing
 
+- After a print ends or is cancelled, the motors stay locked so the next action
+  needs no re-homing; they turn off with the heaters when the printer has been
+  idle for 10 minutes (not during a pause).
 - Stop and Cancel act on the operation that is running now. Print Stop sends a
   plain `CANCEL_PRINT`.
 - Running operations are reached from one status-bar icon: a running Load,
@@ -151,7 +197,7 @@ compared with R4 (`fw-1.1.13/r4`).
   rehomed" and "XY rehoming failed" messages always appear.
 - Heater controls and Stop stay available at all times.
 - While a Load or Unload is stopping, its right-hand button stays in place as a
-  greyed-out **STOPPING...** instead of disappearing.
+  greyed-out **STOPPING** instead of disappearing.
 - When Klipper shuts down, reports an error or disconnects, WM+ panels close so
   the stock Ignore/Restart screen can be reached.
 - Header buttons on the print preparation, recovery and enlarged-preview screens
@@ -167,10 +213,270 @@ compared with R4 (`fw-1.1.13/r4`).
 - The `--files` and `--config-only` install options.
 - Upgrading directly from builds older than R4.
 
+## Dev preview updates (2026-12-07)
+
+Changes on the dev preview since the 2026-12-04 update and auto pre-load.
+
+### Installing and updating
+
+- The `material` component adds two Klipper helpers, `wmp_preload.py` (auto
+  pre-load) and `wmp_attention.py` (attention alerts). No settings need to be
+  changed on upgrade.
+
+### Attention alerts
+
+- When WM+ waits for you, the case light flashes, the waiting head's LED
+  flashes amber, and the mounted head gives one short shake. This happens:
+  - when a hand-fed Load has heated the nozzle and waits for filament;
+  - when a hand-fed Unload on an openACE external head waits for the
+    filament to be pulled out;
+  - at a pause from `M600`, a head change fault, or with the paused head
+    empty (a runout); a pause you start with filament in the head does not
+    alert;
+  - when openACE asks for attention;
+  - when a calibration has waited for review for 10 seconds;
+  - when a blocked bed clearance or a platform stall waits for you;
+  - at the nozzle scrub prompt.
+- Any action stops the alert: a tap anywhere on the screen, opening or
+  closing a door, pushing filament into any head, or doing what the printer
+  waits for. If the printer is still waiting 5 minutes after you stopped the
+  alert, it alerts again; each stop restarts the 5 minutes.
+- When the alert ends, the head LED shows blue with filament at its sensor,
+  red without. While openACE runs an operation it drives the head LEDs, and
+  no head LED flashes.
+- The shake moves the head ±0.3 mm for about half a second and returns it to
+  where it started. It runs only when X and Y are homed, a head is mounted and
+  locked, and nothing is moving; never while printing or paused, during a
+  head change, homing, calibration or openACE operation, or near the end of
+  an axis.
+- About WonderMaker+ has two switches: **Flash the case light to get
+  attention** and **Shake the head to get attention** (both on). From the
+  console: `SET_CASE_LIGHT_ATTENTION ENABLE=0|1` and
+  `SET_ATTENTION_SHAKE ENABLE=0|1`.
+- **Try again after a Load timeout:** when a hand-fed Load stops because no
+  filament arrived within 3 minutes, the result shows **TRY AGAIN** next to
+  **DONE**. It runs the same Load again, heating first; the heater stays off
+  until then.
+
+### Filament
+
+- **Purge between kinds of one material:** a change between different kinds
+  of the same filament, such as PLA-CF to PLA, now purges the extra amount.
+  Load decides the extra purge the same way openACE does: the first word of
+  the material name, ignoring "+" (PLA Matte, PLA Silk and PLA+ are PLA; PLA-CF
+  and PLA-S are not), and a filament marked Unknown always gets the extra
+  purge. Temperatures are chosen as before.
+- **Filament tab:** each ACE unit is a tray of four slot tiles filled with
+  the filament's colour, showing the slot, brand and material and the head as
+  the stock circled head number. A slot with no head shows an empty, struck
+  through circle (⦸). The unit name, dryer and **Edit unit** are under the
+  tray. Hand-fed heads have their own tray with **Load** or **Unload** on each
+  tile. A slot tap opens one row of buttons: **Edit**, **Load**, **Unload**,
+  **Cancel**. Slots no longer show "at hub", and the trays use the strip at
+  the bottom of the tab that stayed empty before.
+- ACE units are named by letter, name or position ("ACE 2"); internal unit
+  ids no longer appear on the screen.
+
+### Tools tab
+
+- The head selector is a row of 48 px chips with the circled head numbers;
+  the mounted head's chip is orange.
+- The selected head's filament is a tile like the Filament tab's, with the
+  edit pencil in its corner; a tap on the tile edits a hand-fed head. A tap
+  on an ACE-fed tile says where to edit it, for example "Edit A1 on the
+  Filament tab."
+- Controls are 48 px tall.
+
+### Printing
+
+- **Mapping cards:** the print preview shows one card per file tool: the
+  file colour and material, the chosen source in its colour ("A1" or
+  "Head 2"), and the head. A tap opens the slot chooser, which shows the ACE
+  trays and hand-fed heads as tiles.
+- **Re-print** fills in the filament mapping of the last print of the same
+  file, and its **Adaptive mesh** and timelapse choices, when every head and
+  filament still match; the preview says "Using the filament mapping from the
+  last print of this file." Otherwise the normal choices apply.
+- With openACE, a file whose body uses tools above T3 shows a card for each
+  tool (up to openACE's tool count) and can print once each has a usable
+  slot. A card that cannot be used says why in place of **Choose** ("No slot",
+  "Empty", "Offline", "Busy", "No tool"), with the full sentence on the
+  notice line, for example "B3 is empty." or "T40 is outside the 32 tools
+  this printer has." A file whose filament information cannot be read says so
+  instead of asking for a refresh. Standalone printers stay at T0-T3.
+- A Local file opened during an openACE operation shows its setup with
+  **Start** disabled and "Wait for the current openACE operation to finish."
+  until the operation ends.
+
+### openACE
+
+- A refused openACE command shows its message in the tab pane with **DONE**,
+  not in the stock warning popup with **RESTART**.
+- While openACE redoes a filament change to resume a print, the print page has
+  one **STOP** (it ends the print). The openACE card no longer shows a second
+  **STOP** that only stopped the change.
+- During print preparation, a start-up load shows in one panel with one
+  **STOP**.
+- A Stop pressed while openACE shapes a tip reads "Stopping after the tip"
+  until the tip is done.
+- When an openACE Load or Unload fails with no print running, **DONE** on its
+  result also clears openACE's alert for that head. To try again, press
+  Load or Unload. A paused print is unchanged.
+
+### Bed and calibration
+
+- A calibration waiting on you (the scrub prompt, the offsets re-check, or
+  **Save**/**Discard**) keeps the motors on; the 10-minute idle timeout no
+  longer turns them off under it. The nozzle scrub homes first when the
+  printer lost its home position.
+- Bed Leveling at a chosen bed temperature works from the screen;
+  `G29 BED=<C>` was refused before.
+- After **BACK** or **DONE** on a calibration result, the bed temperature
+  field under Bed Leveling works again without reopening Maintenance.
+- A refused calibration shows only the reason, for example "Choose a bed
+  temperature from 40 to 115 C.", without Klipper's error wrapper.
+- A new calibration starts normally after a cancelled calibration whose head
+  stayed with openACE; the repeated "Calibration stopped" banner is gone.
+
+## Dev preview updates (2026-12-04)
+
+Changes since the first R5 preview (`fw-1.1.13/r5`). Nothing is released until
+the planned R5 tasks are finished.
+
+### Installing and updating
+
+- Updating from the first preview uses `tools/deploy.py` as before. The
+  install adds one Klipper helper, `wmp_m600.py`, with the `material`
+  component.
+- No settings need to be changed on upgrade.
+
+### Filament
+
+- **Loading after a different material:** Load no longer refuses when the nozzle
+  last held a material from another family (for example PLA after PC). The load
+  temperature follows both materials' ranges:
+  - Ranges that overlap: the load runs at the middle of the overlap (PETG after
+    PLA loads at 230 C).
+  - The new material runs hotter: the load runs at the lowest temperature
+    both can share, which is the new material's lowest (PC after PLA loads at
+    260 C).
+  - The old material runs hotter: the load starts at the old material's lowest
+    temperature and purges 45 mm, then sets the new material's highest
+    temperature and keeps purging in 5 mm steps while the nozzle cools. It stops
+    when the nozzle is within 5 C of that temperature, or after 100 mm, and
+    finishes with an 18 mm purge (PLA after PC starts at 260 C and cools to
+    240 C).
+  - Same family, or nothing known about the nozzle: unchanged.
+  The Load page states the temperature and the reason.
+- **Hand-fed M600:** a print that sends `M600` pauses and the pause prompt reads
+  "Filament change for Head N". The prompt offers **UNLOAD** while the head is
+  loaded and **LOAD** once it is empty, plus **RESUME** and **CANCEL**. Load
+  and Unload use the same purge position and dock-lane route as at idle, and
+  the cross-material purge above. **RESUME** continues the print when the head
+  sensor shows filament; there is no other check. The console line is
+  "Filament change for Head N. Load the new filament, then press Resume."
+  - `M600` outside a running print is refused: "M600 only works while a print
+    is running."
+  - A plain `M600` from any slicer gets this prompt. Without the header below,
+    the prompt does not name the expected filament.
+  - A versioned `M600 V1 P<id> F<id>` reads the filament the slicer planned
+    from the file's `OPENACE_MANUAL_V1` header. Only the modified OrcaSlicer
+    build with the "openACE manual file tools" button writes that header and
+    the versioned `M600`. That build is a local Linux preview, not a public
+    release. The prompt shows it as
+    "name (material) colour", and the Load editor's notice starts with
+    "Slicer filament: ...". Choosing a different material or colour adds a
+    warning line to the Load page; the load runs with your choice. A header
+    that cannot be read still pauses the print, with a line saying why.
+  - With openACE or AFC installed, they handle `M600`. A `[gcode_macro M600]`
+    in your configuration is kept and used instead.
+
+### Bed and calibration
+
+- **Paper Z offset:** when the probe calibration reaches the paper step, the
+  nozzle moves once to the saved Z offset above the measured contact, so only
+  small adjustments are usually needed. With no measured contact or no usable
+  saved offset it stays at the stock clearance.
+  - The page shows "Gap above contact: N.NNN mm" under the Z line.
+  - **RE-PROBE** in the header (while adjusting Z) runs the probing again.
+  - A jog that would go below the measured contact is refused: "This move would
+    go past measured contact. Use a smaller step or re-probe."
+- Calibrations no longer re-home axes that are already homed. Probe calibration
+  after a bed mesh skips the X/Y/Z re-homing (about 30 s). Axes whose motors
+  were turned off still home, an explicit **Home** always homes, and the stock
+  bed mesh (G29) homes as before.
+- Nozzle scrub **Re-check**: **CLEAN AGAIN**, **SAVE ANYWAY** and **CANCEL** are
+  header buttons and act on one tap. The body shows only the text and the
+  per-head readings.
+
+### Screen
+
+- **Tab pane and full screen:** WM+ pages now open in the current tab's content
+  area, next to the tab icons, as the stock Maintenance calibrations do. This
+  covers calibrations, the probe and nozzle editors, bed leveling, Load and
+  Unload, the colour picker, print preparation, refusal notices, the running
+  operations list with **Save**/**Discard**, openACE activity, and the
+  recovery Stop result. Only alerts cover the whole screen: power-loss
+  **Continue** at start-up, the dock-fault rehome prompt, the bed-lowering
+  fault and **Raise bed** prompt, and the pause prompt.
+  - The nozzle scrub fills the Settings tab pane and keeps running when you
+    switch tabs. Its entry in the running-task list returns to it in the
+    stage it has reached. A yellow badge on the running-task icon shows when
+    the scrub is waiting for you (brushing, reheating or the Re-check
+    choice). An unattended hot nozzle is switched off after 10 minutes.
+    Started from the setup guide, the scrub still fills the screen.
+- Page titles use the same bold title font across WM+ pages, and header button
+  captions use the same bold caption font.
+- **Colour picker:** each colour family has seven shades ordered light to
+  dark, including the pure red, green, blue, yellow, cyan, magenta and black.
+  Teal is now "Teal / cyan" and Pink is "Pink / magenta". Family tiles keep the
+  shade they showed before.
+- **Saved print:** the screen no longer shows "PLR". The recovery page title is
+  "Saved print" and its discard card reads "Discard saved print", both in the
+  page title font. Summaries and messages say "saved print" or "recovery".
+- Klipper messages use the same words, for example "A saved print is being
+  continued. Wait for it to finish." and "This print will not be saved for
+  continuing later: ..." A saved print that cannot be read is described as "The
+  saved print record ...", and a print file changed since it was saved reads
+  "The print file changed after the print was saved. Start the print again."
+
+### openACE
+
+These need openACE R1 pre-release (int-2 build, 2026-12-03) or later. The
+screen turns each one on only when openACE reports it (`step_message`,
+`start_hold` and the `config_notice` key). With an older openACE the screen
+behaves as before.
+
+- **Step line:** while openACE runs an operation, the screen shows openACE's
+  own sentence for the current step as the progress heading, with no WM+
+  motion wording or attempt count beside it.
+- **Settings notice:** when openACE reports settings it ignored or could not
+  use, About WonderMaker+ shows an "openACE settings: ..." line with the
+  details. It shows during a print too.
+- **Start-up hold:** when openACE holds a print at start-up, the hold card
+  shows **RESUME** and **CLOSE**. **RESUME** releases the hold. Outside a hold
+  the same button retries the tool as before.
+- **Heaters and jog during a hold:** heater targets set on the screen, and
+  Extrude/Retract on the held head, are passed to openACE and run during the
+  hold. A refusal shows openACE's reason. Dock, Pick up, Load, Unload and
+  Nozzle, and jogging another head, are refused with "Head N is held at
+  start-up. Press Resume or Stop."
+
+### Removed in this update
+
+- The refusal to load across material families with no shared temperature.
+
+## Known / still being verified
+
+- Waking the screen by opening a door.
+- Power-loss **Continue** with openACE installed.
+- A Head 2 swap problem seen with openACE; the cause is on openACE's side.
+- The XY rehome offered after a dock fault.
+
 ## Known limitations
 
 - Requires vendor System 1.1.13. Other firmware versions are not supported.
-- openACE screen support is not in this preview.
+- openACE screen support is limited to the items under Dev preview updates.
 - Advanced and custom calibration work is deferred to a later release.
 - The stock bed mesh writes the mesh to `printer.cfg` when it finishes, so
   **Discard** applies only to a mesh that has not been saved yet.

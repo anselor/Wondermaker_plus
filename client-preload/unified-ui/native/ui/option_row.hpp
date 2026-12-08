@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "stock_api.hpp"
-#include "stock_dialog_backdrop.hpp"
+#include "../stock_api.hpp"
+#include "../stock_dialog_backdrop.hpp"
 #include <algorithm>
 #include <string>
 namespace wmp_ui { namespace native {

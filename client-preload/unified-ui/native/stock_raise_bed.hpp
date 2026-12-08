@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "ui/lv.hpp"
-#include "stock_header_action.hpp"
+#include "ui/stock_header_action.hpp"
 #include <functional>
 #include <string>
 #include <vector>

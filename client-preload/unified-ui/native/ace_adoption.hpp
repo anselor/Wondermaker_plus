@@ -14,7 +14,9 @@ public:
  const Json&context()const{return context_;}
  bool begin(const Json&data,const std::string&id){
   if(pending()||!data.value("fresh",false)||!mode_of(data).openace())return false;
-  for(const auto&c:data.value("candidates",Json::array()))if(c.value("id","")==id){clear();candidate_=c;context_=data;
+  for(const auto&c:data.value("candidates",Json::array()))if(c.value("id","")==id){
+   if(c.value("identifying",false))return false;   // no Adopt before openACE has the ACE's UID
+   clear();candidate_=c;context_=data;
    if(data.value("capabilities",Json::object()).value("adopt_atomic",false)){
     const auto slots=c.value("slots",Json());
     if(!slots.is_number_integer()||slots<Json(1)||slots>Json(4)){clear();return false;}
@@ -34,49 +36,6 @@ public:
      settings_["slots"].push_back({{"slot",slot},{"head",nullptr}});
    }
    return true;}
-  return false;
- }
- static Json replacement_candidate(const Json&data,const std::string&id){
-  if(!data.value("capabilities",Json::object()).value("accept_replacement",false))return Json();
-  if(data.contains("openace_editor")){
-   const auto&units=data.at("openace_editor").at("units");
-   if(!units.contains(id))return Json();
-   const auto&unit=units.at(id);
-   if(!unit.value("replacement",false)||!unit.value("observed_device",Json()).is_string())return Json();
-   const auto observed=unit.at("observed_device");
-   return {{"action","accept_replacement"},{"logical_name",id},{"name",ace_unit_title(unit,id)},
-    {"observed_device",observed},{"device_label","Observed: "+observed.get<std::string>()}};
-  }
-  for(const auto&unit:data.value("units",Json::array()))if(unit.value("id","")==id){
-   const auto accepted=unit.value("accepted_identity",Json()),observed=unit.value("observed_identity",Json());
-   const auto context=unit.value("accept_context",Json());
-   if(!accepted.is_object()||!observed.is_object()||!context.is_string())return Json();
-   const auto token=context.get<std::string>();
-   if(token.size()!=64||token.find_first_not_of("0123456789abcdef")!=std::string::npos)return Json();
-   return {{"action","accept_replacement"},{"logical_name",id},{"name",ace_unit_title(unit,id)},
-    {"context",token},{"accepted_identity",accepted},{"expected_identity",observed},
-    {"device_label","Accepted: "+accepted.value("device",std::string("Unknown"))+"\nObserved: "+observed.value("device",std::string("Unknown"))}};
-  }
-  return Json();
- }
- bool begin_replacement(const Json&data,const std::string&id){
-  if(pending()||!data.value("fresh",false)||!mode_of(data).openace())return false;
-  const auto candidate=replacement_candidate(data,id);if(candidate.is_null())return false;
-  clear();candidate_=candidate;context_=data;return true;
- }
- static bool replacement_accepted(const Json&data,const Json&candidate){
-  if(candidate.contains("observed_device")&&data.contains("openace_editor")){
-   const auto&units=data.at("openace_editor").at("units");
-   const auto id=candidate.value("logical_name","");
-   return units.contains(id)&&units.at(id).value("replacement",Json())==Json(false)&&
-    units.at(id).value("observed_device",Json())==candidate.at("observed_device");
-  }
-  if(!candidate.value("expected_identity",Json()).is_object()||data.value("unit_identity_persistence","")!="saved")return false;
-  for(const auto&unit:data.value("units",Json::array()))if(unit.value("id","")==candidate.value("logical_name","")){
-   const auto observed=unit.value("observed_identity",Json());
-   return unit.value("accepted_identity",Json())==candidate.value("expected_identity",Json())&&
-    unit.value("accept_context",Json()).is_null()&&(observed.is_null()||observed==candidate.value("expected_identity",Json()));
-  }
   return false;
  }
  bool atomic()const{return settings_.is_object();}
@@ -120,11 +79,12 @@ public:
   if(!operation_.is_null())return "A request was already submitted; check its result.";
   if(!data.value("fresh",false)||!mode_of(data).openace())return "Fresh openACE status is required.";
   if(!AceUnitPreview::idle(data))return "Unit setup is unavailable during an active or paused print.";
+  // The same port is being identified again: wait; the review stays open and
+  // is ready again once the same UID is back.
+  for(const auto&c:data.value("candidates",Json::array()))
+   if(c.value("id","")==candidate_.value("id","")&&c.value("identifying",false))return identifying_text();
   for(const auto*key:{"owner","session","revision"})if(data.value(key,"").empty()||data.value(key,"")!=context_.value(key,""))return "Printer context changed; reopen the unit review.";
   if(data.value("openace_editor_revision",Json())!=context_.value("openace_editor_revision",Json()))return "Editor data changed; reopen the unit review.";
-  if(candidate_.value("action","")=="accept_replacement"){
-   return replacement_candidate(data,candidate_.value("logical_name",""))==candidate_?"":"The replacement device changed; reopen its review.";
-  }
   if(atomic()){
    if(!data.value("capabilities",Json::object()).value("adopt_atomic",false))return "Unit adoption is temporarily unavailable.";
    const auto rows=data.value("openace_editor",Json::object()).value("candidates",Json::array());
@@ -134,6 +94,7 @@ public:
   return "This discovery changed; reopen adoption.";
  }
  bool can_confirm(const Json&data)const{return unavailable(data).empty();}
+ static std::string identifying_text(){return "Identifying\xe2\x80\xa6";}
  void confirmed(const Receipt&r){if(!operation_.is_null())return;operation_={{"id",r.id},{"state",r.state},{"message",r.message},{"action",candidate_.value("action",std::string("adopt"))},{"owner",context_.value("owner","")},{"session",context_.value("session","")},{"arguments",candidate_}};}
  void confirmed_atomic(const Receipt&receipt,const Json&request){
   confirmed(receipt);
@@ -154,7 +115,7 @@ public:
    operation_["unit"]=id;
   }else if(state=="complete"){
    bool present=false;for(const auto&u:data.value("units",Json::array()))if(u.value("id","")==candidate_.value("logical_name",""))present=true;
-   if(!present||(operation_.value("action","")=="accept_replacement"&&!replacement_accepted(data,candidate_)))return;
+   if(!present)return;
   }
   operation_["state"]=state;operation_["message"]=r.value("message","");
  }

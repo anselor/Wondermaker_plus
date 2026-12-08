@@ -84,6 +84,7 @@ WAIT_TOOL_CALIBRATE_SYNC, WAIT_SYNC = 0x4b8bc4, 0x6426dc
 IDLE_TIMEOUT_STATE, KLIPPER_STATE = 0xe6451b0, 0xe645170
 PAIRING_ING, PAIRING_FAILED, WORKER_STATUS = 0xe64572c, 0xe64572d, 0x385fc18
 G28_SENT, RAPID_SENT, PARK_SENT, SAVE_SENT = 0x4b7fbc, 0x4b842c, 0x4b847c, 0x4b869c
+G29_SENT = 0x4b7828
 
 
 def run_offset_stage(on_send=None, rapid=1):
@@ -230,9 +231,9 @@ def test_offset_stage_profile_entries_match_the_worker():
         'is_rapid_mode': 0x384c570, 'auto_check_selected': 0x385fa88,
         'current_thr_number': 0x385c260, 'knife_pairing_failed': PAIRING_FAILED,
         'calibration_selected': 0x386c1c0, 'auto_checking_status': 0x385fc18,
-        'stock_warning_label': 0x386f7f8}
+        'stock_warning_label': 0x386f7f8, 'auto_check_rows': 0x385fae0}
     assert {row['name']: int(row['address'], 16) for row in profile['sender_returns']} == {
-        'offset_home': G28_SENT, 'offset_rapid': RAPID_SENT, 'offset_park': PARK_SENT}
+        'bed_level_send': G29_SENT, 'offset_home': G28_SENT, 'offset_rapid': RAPID_SENT, 'offset_park': PARK_SENT}
     calls = {row['name']: int(row['address'], 16) for row in profile['functions']}
     for row in profile['sender_returns']:
         assert int(row['address'], 16) == calls[row['call']] + 4
@@ -240,6 +241,32 @@ def test_offset_stage_profile_entries_match_the_worker():
     for group in ('functions', 'data', 'sender_returns'):
         for row in profile[group]:
             assert header.count('constexpr std::uintptr_t %s = %s;' % (row['name'], row['address'])) == 1
+
+
+def test_bed_leveling_g29_send_and_rows_are_the_vendors():
+    """The send returning to 0x4b7828 is the worker's only G29; _ZL3btn holds the six rows."""
+    ELFFile = pytest.importorskip('elftools.elf.elffile').ELFFile
+    if not CLIENT.is_file():
+        pytest.skip('exact vendor client required')
+    data = CLIENT.read_bytes()
+    word = lambda address: int.from_bytes(data[address-0x400000:address-0x400000+4], 'little')
+    # adrp x0, 0x870000; add x1, x0, #0x690 ("G29"); bl command_sender.
+    assert word(0x4b7810) == 0xb0001dc0 and word(0x4b7814) == 0x911a4001
+    assert data[0x470690:0x470694] == b'G29\0'
+    call = word(0x4b7824)
+    displacement = call & 0x3ffffff
+    if displacement & (1 << 25):
+        displacement -= 1 << 26
+    assert call >> 26 == 0b100101 and 0x4b7824 + displacement * 4 == 0x614338
+    assert data[0xb7558:0xb7558+5740].count(b'\x01\x40\x1a\x91') == 1  # add x1, x0, #0x690 appears once
+    with CLIENT.open('rb') as handle:
+        symbols = {(s.name, s['st_value'], s['st_size']) for s in ELFFile(handle).get_section_by_name('.symtab').iter_symbols()
+                   if s.name in ('_ZL3btn', 'auto_check_selected')}
+    # _ZL3btn is file-local; the Maintenance page's array is the one at 0x385fae0.
+    assert ('_ZL3btn', 0x385fae0, 48) in symbols and ('auto_check_selected', 0x385fa88, 6) in symbols
+    # Each row: 693 x 74 (mov w2, #0x4a; mov w1, #0x2b5 before lv_obj_set_size) at y = 75 * index.
+    assert word(0x4b4fb8) == 0x52800942 and word(0x4b4fbc) == 0x528056a1
+    assert word(0x4b4fdc) == 0x52800960
 
 
 def test_every_worker_sender_is_profile_bound_and_guarded(tmp_path):

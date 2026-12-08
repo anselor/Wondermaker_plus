@@ -65,16 +65,23 @@ struct ScrubFixture{
  fake::Node*any(const std::string&text)const{for(auto&n:fake::nodes)if(n->live&&n->text==text&&scrub_under(n.get(),page))return n.get();return nullptr;}
  std::vector<fake::Node*>targets()const{std::vector<fake::Node*>out;for(auto&n:fake::nodes)if(scrub_clickable(n.get())&&scrub_shown(n.get(),page))out.push_back(n.get());return out;}
 };
-// Full-screen attach of the progress panel: steps column 200 px, then the
-// instruction column; both start below the 48 px title row.
-const int kScrubStepsWidth=200,kScrubBodyTop=48,kScrubBodyHeight=432,kScrubTextX=kScrubStepsWidth+16+8,kScrubTextWidth=800-kScrubStepsWidth-16-16;
+// The view opens in the tab pane (90,110,695,357 on a page at the screen
+// origin without a content panel object). The progress panel fills it:
+// steps column 180 px, then the instruction column; both start below the
+// 48 px title row.
+const int kScrubPaneX=90,kScrubPaneY=110,kScrubPaneW=695,kScrubPaneH=357,kScrubRight=kScrubPaneX+kScrubPaneW,kScrubBottom=kScrubPaneY+kScrubPaneH;
+const int kScrubStepsWidth=180,kScrubBodyTop=48,kScrubBodyHeight=kScrubPaneH-kScrubBodyTop,kScrubTextX=kScrubPaneX+kScrubStepsWidth+16+8,kScrubTextWidth=kScrubPaneW-kScrubStepsWidth-16-16;
+bool scrub_in_pane(const fake::Node*n){
+ const auto r=scrub_rect(n);
+ return r.x>=kScrubPaneX&&r.y>=kScrubPaneY&&r.x+r.w<=kScrubRight&&r.y+r.h<=kScrubBottom;
+}
 void nozzle_scrub_prepare_layout(){
  ScrubFixture f;auto v=scrub_view(ScrubState::Prepare,0);f.view.update(v);assert(f.view.visible());
  assert(f.label("Nozzle offset calibration")&&f.label("How will the nozzles be cleaned?"));
  const char*steps[]={"1. Prepare","2. Head 1","3. Head 2","4. Head 3","5. Head 4","6. Calibrate"};
  for(auto*s:steps)assert(f.label(s));
  assert(f.label("1. Prepare")->text_color==0xffff6600U&&f.label("2. Head 1")->text_color==0xffeeeeeeU&&f.label("6. Calibrate")->text_color==0xffeeeeeeU);
- for(int i=0;i<6;++i){const auto r=scrub_rect(f.label(steps[i]));assert(r.x<kScrubStepsWidth&&r.x+r.w<=kScrubStepsWidth&&(i==0||r.y-scrub_rect(f.label(steps[i-1])).y==MyriadPro_Regular_22_line_height+8));}
+ for(int i=0;i<6;++i){const auto r=scrub_rect(f.label(steps[i]));assert(r.x>=kScrubPaneX&&r.x+r.w<=kScrubPaneX+kScrubStepsWidth&&(i==0||r.y-scrub_rect(f.label(steps[i-1])).y==MyriadPro_Regular_22_line_height+8));}
  auto*brush=f.label("Wire brush"),*blob=f.label("Printed blob");assert(brush&&blob);
  assert(f.label("Scrub each heated nozzle by hand. Have a wire brush ready.")&&f.label("Every head must be loaded with filament."));
  auto*brush_row=brush->parent,*blob_row=blob->parent;assert(scrub_clickable(brush_row)&&scrub_clickable(blob_row));
@@ -88,52 +95,60 @@ void nozzle_scrub_prepare_layout(){
  assert(scrub_rect(f.label("CANCEL")->parent).x<scrub_rect(f.label("CONFIRM")->parent).x);
  fake::send(f.label("CONFIRM")->parent,7);fake::send(f.label("CANCEL")->parent,7);assert(f.confirms==1&&f.cancels==1&&f.backs==0);
 }
+// Re-check: every action is in the header (CLEAN AGAIN rightmost, SAVE
+// ANYWAY, CANCEL); each choice selects and confirms in one tap. No option row
+// or other target lies in the body.
+const char*const kRecheckText="Their measurements did not repeat, which usually means residue on the nozzle.\nClean again: Scrub the flagged heads, then measure again.\nSave anyway: Keep the offsets as measured.";
 void nozzle_scrub_recheck_layout(){
  ScrubFixture f;auto v=scrub_view(ScrubState::Recheck,0);f.view.update(v);assert(f.view.visible());
- assert(f.label(v.heading)&&f.label(v.body)&&f.label("Clean again")&&f.label("Save anyway"));
- assert(f.label("Scrub the flagged heads, then measure again.")&&f.label("Keep the offsets as measured."));
- assert(!f.label("Wire brush")&&!f.label("Printed blob"));
- assert(f.label("CANCEL")&&f.label("CONFIRM")&&!f.label("BACK"));
+ assert(f.label(v.heading)&&f.label(kRecheckText));
+ assert(!f.label("Clean again")&&!f.label("Save anyway")&&!f.label("Wire brush")&&!f.label("Printed blob"));
+ assert(f.label("CLEAN AGAIN")&&f.label("SAVE ANYWAY")&&f.label("CANCEL")&&!f.label("CONFIRM")&&!f.label("BACK"));
  assert(f.label("3. Head 2")->text_color==0xffff6666U&&f.label("5. Head 4")->text_color==0xffff6666U);
  assert(f.label("2. Head 1")->text_color!=0xffff6666U&&f.label("4. Head 3")->text_color!=0xffff6666U);
- auto*clean=f.label("Clean again")->parent,*save=f.label("Save anyway")->parent;
- auto marked=[&](fake::Node*row){auto*ring=row->children.at(0);return scrub_shown(ring->children.at(0),f.page);};
- assert(marked(clean)&&!marked(save));
- v.first_selected=false;f.view.update(v);assert(!marked(clean)&&marked(save));
- fake::send(save,7);fake::send(clean,7);assert(f.selects==std::vector<bool>({false,true}));
+ fake::send(f.label("SAVE ANYWAY")->parent,7);assert(f.selects==std::vector<bool>({false})&&f.confirms==1);
+ fake::send(f.label("CLEAN AGAIN")->parent,7);assert(f.selects==std::vector<bool>({false,true})&&f.confirms==2);
+ fake::send(f.label("CANCEL")->parent,7);assert(f.cancels==1&&f.confirms==2);
+ // Disabled choices take no tap.
+ v.confirm_enabled=false;f.view.update(v);
+ assert((f.label("CLEAN AGAIN")->parent->state&128)&&(f.label("SAVE ANYWAY")->parent->state&128));
+ fake::send(f.label("CLEAN AGAIN")->parent,7);fake::send(f.label("SAVE ANYWAY")->parent,7);assert(f.confirms==2&&f.selects.size()==2);
 }
-// Re-check: the readings of every head in two columns above the options; the
-// options keep their size and gaps.
+// Re-check: the readings of every head in two columns below the text, inside
+// the instruction column; the title ends before the header actions.
 void nozzle_scrub_recheck_readings(){
  ScrubFixture f;f.view.update(scrub_view(ScrubState::Recheck,0));
- const auto body=scrub_rect(f.label("Their measurements did not repeat, which usually means residue on the nozzle."));
- const auto clean=scrub_rect(f.label("Clean again")->parent),save=scrub_rect(f.label("Save anyway")->parent);
+ const auto body=scrub_rect(f.label(kRecheckText));
  const char*names[]={"Head 1","Head 2","Head 3","Head 4"};ScrubRect r[4];
  for(int i=0;i<4;++i){auto*l=f.label(names[i]);assert(l&&l->font_address==MyriadPro_Regular_22);r[i]=scrub_rect(l);
-  assert(r[i].y>=body.y+body.h&&r[i].y+r[i].h<=clean.y&&r[i].x>=kScrubTextX&&r[i].x+r[i].w<=800);}
+  assert(r[i].y>=body.y+body.h&&r[i].y+r[i].h<=kScrubBottom&&r[i].x>=kScrubTextX&&r[i].x+r[i].w<=kScrubTextX+kScrubTextWidth);}
  // Column-major: heads 1 and 2 on the left, 3 and 4 on the right.
  assert(r[0].x==r[1].x&&r[2].x==r[3].x&&r[2].x>r[0].x+200&&r[0].y==r[2].y&&r[1].y==r[3].y&&r[1].y==r[0].y+36);
  assert(f.label("0.041 mm")&&f.label("0.012 mm"));
  int marks=0,crosses=0;for(auto&n:fake::nodes)if(n->line_point_count&&scrub_shown(n.get(),f.page)){++marks;if(n->line_color==0xffff6666U)++crosses;
-  const auto m=scrub_rect(n.get());assert(m.y+m.h<=clean.y&&m.x+m.w<=800);}
+  const auto m=scrub_rect(n.get());assert(m.y+m.h<=kScrubBottom&&m.x+m.w<=kScrubTextX+kScrubTextWidth);}
  assert(marks==4&&crosses==2);
- // Options: full width, at least 64 px high, 8 px apart, on the screen.
- assert(clean.h>=64&&save.h>=64&&clean.w>=110&&save.y>=clean.y+clean.h+8&&save.y+save.h<=480&&clean.x==kScrubTextX&&clean.w==kScrubTextWidth);
- auto targets=f.targets();assert(targets.size()==4);
- // Back to Prepare: no rows, the options at the top of the container.
+ // Re-check fits the pane: nothing scrolls. Its shorter title ends before the header actions.
+ assert(!f.label("Scroll for more")&&!f.label("Nozzle offset calibration"));
+ const auto title=scrub_rect(f.label("Offset calibration"));
+ for(auto*caption:{"CLEAN AGAIN","SAVE ANYWAY","CANCEL"})assert(title.x+title.w<=scrub_rect(f.label(caption)->parent).x);
+ // Back to Prepare: no rows, the option rows return.
  f.view.update(scrub_view(ScrubState::Prepare,0));
  for(auto*name:names)assert(!f.label(name));
- assert(scrub_rect(f.label("Wire brush")->parent).y<clean.y);
+ assert(f.label("Wire brush")&&f.label("Printed blob")&&f.label("CONFIRM"));
 }
 void nozzle_scrub_recheck_touch_targets(){
  ScrubFixture f;f.view.update(scrub_view(ScrubState::Recheck,0));
- auto targets=f.targets();assert(targets.size()==4);
+ auto targets=f.targets();assert(targets.size()==3);
  for(std::size_t i=0;i<targets.size();++i){
-  const auto a=scrub_rect(targets[i]);assert(a.w>=110&&a.h>=64&&a.x>=0&&a.y>=0&&a.x+a.w<=800&&a.y+a.h<=480);
+  const auto a=scrub_rect(targets[i]);assert(a.w>=110&&a.h>=64&&a.x>=kScrubPaneX&&a.y==kScrubPaneY&&a.x+a.w<=kScrubRight);
   for(std::size_t j=i+1;j<targets.size();++j){const auto b=scrub_rect(targets[j]);
    assert(b.x>=a.x+a.w+8||a.x>=b.x+b.w+8||b.y>=a.y+a.h+8||a.y>=b.y+b.h+8);}
  }
- for(auto*option:{"Clean again","Save anyway"}){const auto r=scrub_rect(f.label(option)->parent);assert(r.x==kScrubTextX&&r.w==kScrubTextWidth&&r.h>=64);}
+ const auto clean=scrub_rect(f.label("CLEAN AGAIN")->parent),save=scrub_rect(f.label("SAVE ANYWAY")->parent),cancel=scrub_rect(f.label("CANCEL")->parent);
+ assert(clean.x+clean.w==kScrubRight&&clean.w==160&&save.w==160&&cancel.w==116&&save.x+save.w+8==clean.x&&cancel.x+cancel.w+8==save.x);
+ for(auto*caption:{"CLEAN AGAIN","SAVE ANYWAY","CANCEL"}){const auto c=scrub_rect(f.label(caption));
+  assert(c.y>=kScrubPaneY&&c.y+c.h<=kScrubPaneY+40&&f.label(caption)->font_address==MyriadPro_Bold_20);}
 }
 void nozzle_scrub_three_heads_has_five_steps(){
  ScrubFixture f;f.view.update(scrub_view(ScrubState::Mounting,1,3));
@@ -143,33 +158,33 @@ void nozzle_scrub_three_heads_has_five_steps(){
  for(auto&n:fake::nodes)if(scrub_shown(n.get(),f.page))assert(n->text.find("Head 4")==std::string::npos&&n->text.find("6.")!=0);
 }
 // Every touch target, invisible hit area included, is at least 110 x 64 px,
-// on the screen, and at least 8 px from every other target.
+// in the tab pane, and at least 8 px from every other target.
 void nozzle_scrub_touch_targets_meet_minimum(){
  ScrubFixture f;
  auto check=[&](std::vector<fake::Node*>targets,std::size_t expected){
   assert(targets.size()==expected);
   for(std::size_t i=0;i<targets.size();++i){
-   const auto a=scrub_rect(targets[i]);assert(a.w>=110&&a.h>=64&&a.x>=0&&a.y>=0&&a.x+a.w<=800&&a.y+a.h<=480);
+   const auto a=scrub_rect(targets[i]);assert(a.w>=110&&a.h>=64&&scrub_in_pane(targets[i]));
    for(std::size_t j=i+1;j<targets.size();++j){const auto b=scrub_rect(targets[j]);
     assert(b.x>=a.x+a.w+8||a.x>=b.x+b.w+8||b.y>=a.y+a.h+8||a.y>=b.y+b.h+8);}
   }
  };
  f.view.update(scrub_view(ScrubState::Prepare,0));check(f.targets(),4);
  // Header actions: top right, caption inside the 40 px bar.
- for(auto*caption:{"CANCEL","CONFIRM"}){const auto r=scrub_rect(f.label(caption)->parent);assert(r.w==116&&r.h==64&&r.y==0);
-  const auto c=scrub_rect(f.label(caption));assert(c.y>=0&&c.y+c.h<=40&&c.h==MyriadPro_Bold_20_line_height&&f.label(caption)->font_address==MyriadPro_Bold_20);}
- assert(scrub_rect(f.label("CONFIRM")->parent).x+116==800);
+ for(auto*caption:{"CANCEL","CONFIRM"}){const auto r=scrub_rect(f.label(caption)->parent);assert(r.w==116&&r.h==64&&r.y==kScrubPaneY);
+  const auto c=scrub_rect(f.label(caption));assert(c.y>=kScrubPaneY&&c.y+c.h<=kScrubPaneY+40&&c.h==MyriadPro_Bold_20_line_height&&f.label(caption)->font_address==MyriadPro_Bold_20);}
+ assert(scrub_rect(f.label("CONFIRM")->parent).x+116==kScrubRight);
  assert(scrub_rect(f.label("CONFIRM")->parent).x-(scrub_rect(f.label("CANCEL")->parent).x+116)>=8);
  // Option rows: the full width of the panel's choices container, inside the instruction column.
  int previous=0;
  for(auto*option:{"Wire brush","Printed blob"}){auto*row=f.label(option)->parent;const auto r=scrub_rect(row),c=scrub_rect(row->parent);
-  assert(r.x==c.x&&r.w==c.w&&r.x==kScrubTextX&&r.w==kScrubTextWidth&&r.h>=64&&r.y>=64+8);
+  assert(r.x==c.x&&r.w==c.w&&r.x==kScrubTextX&&r.w==kScrubTextWidth&&r.h>=64&&r.y>=kScrubPaneY+64+8&&r.y+r.h<=kScrubBottom);
   assert(previous==0||r.y>=previous+8);previous=r.y+r.h;
   bool mark=false;for(auto*child:row->children)if(child->text.empty()&&child->w>=28&&child->h>=28)mark=true;assert(mark);}
  f.view.update(scrub_view(ScrubState::Scrub));check(f.targets(),2);
  f.view.update(scrub_view(ScrubState::Failed));check(f.targets(),1);
- assert(f.targets()[0]==f.label("BACK")->parent&&scrub_rect(f.label("BACK")->parent).x+116==800);
- const auto back=scrub_rect(f.label("BACK")->parent);assert(back.w==116&&back.h==64&&back.y==0);
+ assert(f.targets()[0]==f.label("BACK")->parent&&scrub_rect(f.label("BACK")->parent).x+116==kScrubRight);
+ const auto back=scrub_rect(f.label("BACK")->parent);assert(back.w==116&&back.h==64&&back.y==kScrubPaneY);
 }
 // The panel view of a state is the one the scrub-state-* cases of
 // tests/fixtures/progress_panel_views.json lay out with the client's fonts.
@@ -178,20 +193,23 @@ void nozzle_scrub_panel_view_matches_the_fit_cases(){
  auto steps=[&](const char*head,const char*calibrate){auto s=done;s.push_back({{"label","Head 4"},{"state",head}});s.push_back({{"label","Calibrate"},{"state",calibrate}});return s;};
  auto heating=scrub_view(ScrubState::Heating);
  assert(nozzle_scrub_panel_view(heating)==Json({{"decisions",false},{"heading","Heating head 4..."},{"instruction",""},{"note",""},{"steps",steps("running","pending")},
-  {"steps_width",200},{"title","Nozzle offset calibration"},{"title_width",540},{"value","127 / 160 \xc2\xb0""C"}}));
+  {"steps_width",180},{"title","Nozzle offset calibration"},{"title_width",430},{"value","127 / 160 \xc2\xb0""C"}}));
  auto failed=scrub_view(ScrubState::Failed);failed.body="Head 4 could not be moved into position.";failed.note="The nozzle may still be hot.";
  assert(nozzle_scrub_panel_view(failed)==Json({{"decisions",false},{"heading",""},{"instruction",failed.body},{"note",failed.note},{"steps",steps("failed","pending")},
-  {"steps_width",200},{"title","Nozzle offset calibration"},{"title_width",540}}));
+  {"steps_width",180},{"title","Nozzle offset calibration"},{"title_width",430}}));
  const auto prepare=nozzle_scrub_panel_view(scrub_view(ScrubState::Prepare,0));
  assert(prepare["decisions"]==true&&prepare["choices_height"]==216&&prepare["heading"]=="How will the nozzles be cleaned?"&&!prepare.contains("value"));
  const auto calibrate=nozzle_scrub_panel_view(scrub_view(ScrubState::Calibrate));
  assert(calibrate["decisions"]==true&&calibrate["choices_height"]==144);
  assert(calibrate["heading"]=="Head 4 of 4"&&calibrate["instruction"]=="Measuring nozzle height..."&&calibrate["note"]=="Keep the door closed."&&calibrate["steps"]==steps("complete","running"));
- // Every state fits the panel at the screen size without scrolling (one-line labels here).
+ const auto recheck=nozzle_scrub_panel_view(scrub_view(ScrubState::Recheck,0));
+ assert(recheck["title"]=="Offset calibration"&&recheck["title_width"]==224&&recheck["steps_width"]==180&&recheck["choices_height"]==72);
+ // Every state fits the tab pane without scrolling (one-line labels here).
  ScrubFixture f;
- for(auto s:{ScrubState::Prepare,ScrubState::ReturnPrompt,ScrubState::Mounting,ScrubState::Heating,ScrubState::Scrub,ScrubState::Cooled,ScrubState::Cancelling,ScrubState::Failed,ScrubState::Calibrate}){
+ for(auto s:{ScrubState::Prepare,ScrubState::ReturnPrompt,ScrubState::Mounting,ScrubState::Heating,ScrubState::Scrub,ScrubState::Cooled,ScrubState::Cancelling,ScrubState::Failed,ScrubState::Calibrate,ScrubState::Recheck}){
   f.view.update(scrub_view(s));
-  for(auto&n:fake::nodes)if(!n->text.empty()&&scrub_shown(n.get(),f.page)){const auto r=scrub_rect(n.get());assert(r.x>=0&&r.y>=0&&r.x+r.w<=800&&r.y+r.h<=480);}
+  for(auto&n:fake::nodes)if(!n->text.empty()&&scrub_shown(n.get(),f.page))assert(scrub_in_pane(n.get()));
+  assert(!f.label("Scroll for more"));
  }
 }
 void nozzle_scrub_heating_text(){
@@ -243,7 +261,7 @@ void nozzle_scrub_calibrate_readings(){
  for(int i=0;i<2;++i){const auto m=scrub_rect(shown[i]);assert(m.y>=row_y(i)&&m.y<row_y(i)+MyriadPro_Regular_22_line_height);
   assert(m.x>scrub_rect(f.label(names[i])).x+scrub_rect(f.label(names[i])).w&&m.x<scrub_rect(f.label("0.006 mm")).x);}
  assert(f.targets().empty());
- for(auto&n:fake::nodes)if(scrub_shown(n.get(),f.page)&&(!n->text.empty()||n->line_point_count)){const auto r=scrub_rect(n.get());assert(r.x>=0&&r.y>=0&&r.x+r.w<=800&&r.y+r.h<=480);}
+ for(auto&n:fake::nodes)if(scrub_shown(n.get(),f.page)&&(!n->text.empty()||n->line_point_count))assert(scrub_in_pane(n.get()));
  // A flag on a head being measured turns its mark into the cross at once.
  auto flagged=v;flagged.rows[2]={"Head 3","0.021 mm",ScrubMark::Flagged};f.view.update(flagged);
  assert(!f.label("\xe2\x80\xa6")&&f.label("0.021 mm")&&!f.label("0.002 mm"));
@@ -263,7 +281,7 @@ void nozzle_scrub_calibrate_readings(){
 void nozzle_scrub_failed_shows_back_only(){
  ScrubFixture f;const auto v=scrub_view(ScrubState::Failed,1);f.view.update(v);
  assert(f.label("BACK")&&!f.label("CANCEL")&&!f.label("CONFIRM")&&f.label(v.body));
- assert(!f.label("Wire brush")&&scrub_rect(f.label(v.body)).y<100); // no heading: the error takes its place
+ assert(!f.label("Wire brush")&&scrub_rect(f.label(v.body)).y<kScrubPaneY+100); // no heading: the error takes its place
  fake::send(f.any("CONFIRM")->parent,7);fake::send(f.any("CANCEL")->parent,7);fake::send(f.label("BACK")->parent,7);
  assert(f.backs==1&&f.confirms==0&&f.cancels==0);
  // A failure that may leave a heated nozzle says so in the panel's note, below the error.
@@ -288,7 +306,7 @@ void nozzle_scrub_update_is_idempotent(){
  for(auto s:{ScrubState::Prepare,ScrubState::Scrub,ScrubState::Failed,ScrubState::Calibrate})f.view.update(scrub_view(s));
  assert(fake::nodes.size()==count);
  f.view.update(scrub_view(ScrubState::Prepare,0));assert(f.label("Wire brush")&&!f.label("Clean again"));
- f.view.update(scrub_view(ScrubState::Recheck,0));assert(fake::nodes.size()==count&&f.label("Clean again")&&f.label("Save anyway")&&!f.label("Wire brush"));
+ f.view.update(scrub_view(ScrubState::Recheck,0));assert(fake::nodes.size()==count&&f.label("CLEAN AGAIN")&&f.label("SAVE ANYWAY")&&!f.label("Wire brush"));
  f.view.update(scrub_view(ScrubState::Prepare,0));assert(fake::nodes.size()==count&&f.label("Wire brush")&&f.label("Printed blob")&&!f.label("Clean again"));
 }
 void nozzle_scrub_dismiss_releases_widgets(){
@@ -318,7 +336,19 @@ struct ScrubRun{
  static Runtime*&live(){static Runtime*r=nullptr;return r;}
  static std::mutex&sent_mutex(){static std::mutex m;return m;}
  static std::vector<std::string>&sent_store(){static std::vector<std::string>v;return v;}
- static void stock_start(void*){++delegated();if(enqueues())live()->stock_calibration_enqueued();}
+ // The stock calibration page the vendor START opens; the scrub is shown in its tab pane.
+ static fake::Node*&calibration(){static fake::Node*p=nullptr;return p;}
+ static void stock_start(void*){
+  ++delegated();if(!enqueues())return;
+  live()->stock_calibration_enqueued();
+  if(!calibration()||!calibration()->live)calibration()=fake::make(fake::screen);
+  live()->stock_calibration_created(calibration());
+ }
+ // The stock page manager closes the calibration page (another tab): it
+ // deletes the page's children and moves it above its area. Opening it again
+ // moves it back and runs its setup (the calibration page hook).
+ void close_calibration(){auto*p=calibration();assert(p&&p->live);fake::clean(p);p->y=-p->h;}
+ void open_calibration(){auto*p=calibration();assert(p&&p->live&&p->children.empty());p->y=0;r.stock_calibration_created(p);}
  // A wrapped command carrying this hex text is not sent: the stock sender throws.
  static std::string&refused_hex(){static std::string v;return v;}
  static std::string hex(const std::string&command){std::string out;constexpr char digits[]="0123456789abcdef";for(unsigned char c:command){out+=digits[c>>4];out+=digits[c&15];}return out;}
@@ -331,6 +361,11 @@ struct ScrubRun{
   return "_WMP_CALIBRATION_COMMAND HEX="+hex+" SESSION="+std::string(32,'a')+" REQUEST="+request+" SEQUENCE="+std::to_string(sequence);
  }
  Http wire;std::unique_ptr<Port>clock;wmp_openace::UiChannel ch;Runtime r;Json ready;fake::Node*page,*start;std::thread worker;std::atomic<bool>returned{false};bool withheld_rapid=false,withheld_park=false;
+ // The flow outcome when the worker's park send returned. Read after the
+ // worker returns, the outcome may already be reset by the GUI tick that
+ // ends the run.
+ std::atomic<int>park_outcome{-1};
+ void parked(){park_outcome.store(int(RuntimeReceiptTest::scrub_outcome(r)));}
  ScrubRun(const Json&data,unsigned char rapid,std::array<unsigned char,4>selected,unsigned heads=1,bool supported=true)
   :clock(supported?new Port:new OldClientPort),r(wire,*clock,ch),page(fake::make(fake::screen)),start(fake::make(page)){
   ready=data;ready["fresh"]=true;ready["owner"]="standalone";ready["job"]={{"state","idle"}};
@@ -340,7 +375,7 @@ struct ScrubRun{
   ready["nozzle_scrub"]={{"protocol",1},{"head",-1},{"phase","idle"},{"target",160.0},{"error",""}};
   ready["calibration_progress"]={{"protocol",1},{"head",-1},{"phase","idle"}};
   status();RuntimeReceiptTest::scrub_vendor(r,rapid,selected,heads);
-  delegated()=0;enqueues()=true;live()=&r;refused_hex().clear();{std::lock_guard<std::mutex>lock(sent_mutex());sent_store().clear();}
+  delegated()=0;enqueues()=true;live()=&r;refused_hex().clear();calibration()=nullptr;{std::lock_guard<std::mutex>lock(sent_mutex());sent_store().clear();}
   wmp_openace::runtime.store(&r);wmp_openace::original_maintenance_event.store(&stock_start);wmp_openace::original_command_sender.store(&stock_send);
   fake::bind(start,&wmp_openace::unified_maintenance_event,7,nullptr);
  }
@@ -349,6 +384,8 @@ struct ScrubRun{
   wmp_openace::runtime.store(nullptr);wmp_openace::original_maintenance_event.store(nullptr);wmp_openace::original_command_sender.store(nullptr);live()=nullptr;
   if(panel())fake::del(panel());
   fake::del(page);
+  if(calibration()&&calibration()->live)fake::del(calibration());
+  calibration()=nullptr;
   // The vendor bytes are shared test storage: back to the values no case offers Prepare with.
   RuntimeReceiptTest::scrub_vendor(r,1,{{0,0,0,0}},4);RuntimeReceiptTest::scrub_failed_byte(r,0);
  }
@@ -361,7 +398,8 @@ struct ScrubRun{
   for(auto&h:ready["heads"]){if(h.value("id","")=="h0"){h["actual"]=actual;h["target"]=target;}}
   ready["nozzle_scrub"]={{"phase",phase},{"head",0},{"target",160.0}};status();
  }
- fake::Node*panel()const{for(auto&n:fake::nodes)if(n->live&&n->text=="Nozzle offset calibration"&&scrub_under(n.get(),fake::screen))return n->parent->parent;return nullptr;}
+ // The scrub screen's root, found by its title (Re-check has the shorter one).
+ fake::Node*panel()const{for(auto&n:fake::nodes)if(n->live&&(n->text=="Nozzle offset calibration"||n->text=="Offset calibration")&&scrub_under(n.get(),fake::screen))return n->parent->parent;return nullptr;}
  fake::Node*label(const std::string&text)const{auto*root=panel();if(!root||(root->flags&1))return nullptr;
   for(auto&n:fake::nodes)if(!text.empty()&&n->text==text&&scrub_shown(n.get(),root))return n.get();
   return nullptr;}
@@ -379,7 +417,7 @@ struct ScrubRun{
     wmp_openace::forward_stock_command(offset_home,"G28");
     withheld_rapid=r.withhold_offset_send(offset_rapid);withheld_park=r.withhold_offset_send(offset_park);
     for(unsigned i=0;i<heads;++i)wmp_openace::forward_stock_command(offset_rapid,"RAPID_MODE T="+std::to_string(i));
-    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");
+    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");parked();
    });
    returned.store(true);
   });
@@ -391,7 +429,8 @@ void maintenance_start_in_accurate_mode_opens_prepare(const Json&data){
  fake::send(t.start,7);
  assert(ScrubRun::delegated()==0&&!t.r.stock_calibration_reserved());
  assert(t.label("How will the nozzles be cleaned?")&&t.label("Wire brush")&&t.label("Printed blob")&&t.label("5. Head 4"));
- assert(t.panel()->parent==fake::screen&&!(t.label("CONFIRM")->parent->state&128));
+ // In the tab pane of the Maintenance page that has START.
+ assert(t.panel()->parent==t.page&&!(t.label("CONFIRM")->parent->state&128));
  assert(RuntimeReceiptTest::scrub_rapid(t.r)==0&&ScrubRun::sent().empty());
 }
 void prepare_blob_delegates_start_unchanged(const Json&data){
@@ -486,7 +525,7 @@ void worker_hold_sends_sequenced_scrub_commands(const Json&data){
  t.run_worker();
  t.until([&]{return ScrubRun::sent().size()>=2;});
  assert(!t.returned.load()&&t.state()==ScrubState::Mounting);
- t.r.gui_step();assert(t.label("Mounting head 1...")&&t.panel()->parent==fake::screen);
+ t.r.gui_step();assert(t.label("Mounting head 1...")&&t.panel()->parent==ScrubRun::calibration());
  t.head(100,160,"heating");t.until([&]{return t.state()==ScrubState::Heating;});
  t.r.gui_step();assert(t.label("Heating head 1...")&&t.label("100 / 160 \xc2\xb0""C"));
  t.head(158,160,"heating");t.until([&]{return ScrubRun::sent().size()>=3;});
@@ -503,10 +542,11 @@ void worker_hold_sends_sequenced_scrub_commands(const Json&data){
  t.r.gui_step();assert(!t.panel()&&t.state()==ScrubState::Idle&&!t.r.stock_calibration_reserved());
  assert(!t.r.withhold_offset_send(offset_rapid));
 }
-// While the flow has the case light signal on, a touch anywhere (the
-// display's inactive time) or a door opening sends one release through the
-// held worker. The touch is still delivered.
-void attention_released_by_touch_or_door(const Json&data){
+// A touch anywhere (the display's inactive time) or a door opening while the
+// scrub prompt waits sends no release: the shared ack stops the alert and
+// Klipper may alert again while the prompt lasts. CONFIRM ends the prompt
+// and sends the one release through the held worker.
+void attention_kept_until_the_prompt_ends(const Json&data){
  for(const bool door:{false,true}){
   ScrubRun t(data,0,{{0,0,0,1}},1);t.ready["doors"]=0;t.status();
   fake::send(t.start,7);t.tap("CONFIRM");t.r.gui_step();
@@ -515,16 +555,10 @@ void attention_released_by_touch_or_door(const Json&data){
   t.until([&]{return ScrubRun::sent().size()>=2;});
   t.head(158,160,"heating");t.until([&]{return ScrubRun::sent().size()>=3;});
   t.r.gui_step();assert(t.state()==ScrubState::Scrub&&ScrubRun::sent()[2]==ScrubRun::wrapped("_WMP_SCRUB_ATTENTION VALUE=1",2,request));
-  // Nothing releases it without a touch or an opening.
+  if(door){t.ready["doors"]=2;t.status();}
+  else{fake::inactive_ms=0;t.r.gui_step();fake::inactive_ms=3600000;}
   for(int i=0;i<5;++i)t.r.gui_step();
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));assert(ScrubRun::sent().size()==3);
-  if(door){t.ready["doors"]=2;t.status();}else fake::inactive_ms=0;
-  t.until([&]{return ScrubRun::sent().size()>=4;});
-  fake::inactive_ms=3600000;
-  assert(ScrubRun::sent()[3]==ScrubRun::wrapped("_WMP_SCRUB_ATTENTION VALUE=0",3,request)&&t.state()==ScrubState::Scrub);
-  for(int i=0;i<5;++i)t.r.gui_step();
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));assert(ScrubRun::sent().size()==4);
-  // CONFIRM still acts and sends no second release.
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));assert(ScrubRun::sent().size()==3&&t.state()==ScrubState::Scrub);
   t.tap("CONFIRM");t.until([&]{return t.returned.load();});
   assert((ScrubRun::sent()==std::vector<std::string>{
    ScrubRun::wrapped("G28",0,request),ScrubRun::wrapped("_WMP_SCRUB_HEAD T=0",1,request),
@@ -533,30 +567,6 @@ void attention_released_by_touch_or_door(const Json&data){
    ScrubRun::wrapped("PARK_CURRENT_TOOL",6,request)}));
   t.r.gui_step();
  }
-}
-// The touch is a decrease of the display's inactive time between two GUI
-// ticks, read in LVGL's own clock. An inactive time that does not decrease
-// is no touch, however far the screen runtime's clock has moved.
-void attention_touch_uses_one_clock(const Json&data){
- fake::inactive_ms=10000;
- ScrubRun t(data,0,{{0,0,0,1}},1);t.ready["doors"]=0;t.status();
- fake::send(t.start,7);t.tap("CONFIRM");t.r.gui_step();
- const auto request=t.request();
- t.run_worker();
- t.until([&]{return ScrubRun::sent().size()>=2;});
- t.head(158,160,"heating");t.until([&]{return ScrubRun::sent().size()>=3;});
- t.r.gui_step();assert(t.state()==ScrubState::Scrub&&ScrubRun::sent()[2]==ScrubRun::wrapped("_WMP_SCRUB_ATTENTION VALUE=1",2,request));
- // 60 s later on the runtime clock; the LVGL tick did not advance (a wall-clock step back).
- t.clock->now+=60000;t.status();
- for(int i=0;i<5;++i)t.r.gui_step();
- std::this_thread::sleep_for(std::chrono::milliseconds(300));assert(ScrubRun::sent().size()==3);
- fake::inactive_ms=12000;for(int i=0;i<5;++i)t.r.gui_step();
- std::this_thread::sleep_for(std::chrono::milliseconds(300));assert(ScrubRun::sent().size()==3);
- // A touch: the inactive time drops.
- fake::inactive_ms=5;t.until([&]{return ScrubRun::sent().size()>=4;});
- assert(ScrubRun::sent()[3]==ScrubRun::wrapped("_WMP_SCRUB_ATTENTION VALUE=0",3,request));
- fake::inactive_ms=3600000;
- t.tap("CONFIRM");t.until([&]{return t.returned.load();});t.r.gui_step();
 }
 void worker_released_on_session_change(const Json&data){
  ScrubRun t(data,0,{{0,0,0,1}},2);
@@ -589,14 +599,14 @@ void worker_released_on_session_change(const Json&data){
   ScrubRun::wrapped("SAVE_CONFIG",2,request)}));
  t.r.gui_step();assert(t.state()==ScrubState::Idle&&!t.panel());
 }
-void worker_released_when_screen_is_torn_down_or_runtime_stops(const Json&data){
- // The stock UI deletes the screen while the worker is held: same as CANCEL.
+void worker_held_when_screen_is_torn_down_released_when_runtime_stops(const Json&data){
+ // The screen removed from the open calibration page is built again; nothing is cancelled.
  {ScrubRun t(data,0,{{0,0,0,1}},1);
-  fake::send(t.start,7);t.tap("CONFIRM");t.r.gui_step();const auto request=t.request();
+  fake::send(t.start,7);t.tap("CONFIRM");t.r.gui_step();
   t.run_worker();t.until([&]{return ScrubRun::sent().size()>=2&&t.panel();});
-  fake::del(t.panel());
-  t.until([&]{return ScrubRun::sent().size()>=3;});
-  assert(ScrubRun::sent()[2]==ScrubRun::wrapped("_WMP_SCRUB_END",2,request)&&!t.returned.load()&&t.state()==ScrubState::Cancelling&&!t.panel());
+  fake::del(t.panel());t.r.gui_step();
+  assert(t.label("Mounting head 1...")&&t.state()==ScrubState::Mounting&&ScrubRun::sent().size()==2&&!t.returned.load());
+  t.tap("CANCEL");t.until([&]{return ScrubRun::sent().size()>=3;});
   t.head(28,0,"ended");t.until([&]{return t.returned.load();});
   assert(ScrubRun::sent().size()==3); // RAPID_MODE and the park are withheld
   t.r.gui_step();assert(t.state()==ScrubState::Idle);
@@ -797,7 +807,8 @@ void scrub_to_calibrate(ScrubRun&t){
  t.head(158,160,"heating");t.until([&]{return ScrubRun::sent().size()>=3;});
  t.r.gui_step();assert(t.state()==ScrubState::Scrub);
  t.tap("CONFIRM");t.until([&]{return ScrubRun::sent().size()>=5;});
- assert(t.state()==ScrubState::Calibrate);
+ // A worker that parks and returns at once ends the run before this check.
+ assert(t.state()==ScrubState::Calibrate||t.returned.load());
 }
 void skip_outcome_withholds_rapid_and_park_sends(const Json&data){
  // Combined run cancelled on the return prompt: the worker's own save follows.
@@ -909,12 +920,12 @@ void failed_byte_cleared_at_park_only_when_skipping(const Json&data){
     wmp_openace::forward_stock_command(offset_home,"G28");
     wmp_openace::forward_stock_command(offset_rapid,"RAPID_MODE T=0");
     RuntimeReceiptTest::scrub_failed_byte(t.r,1);
-    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");
+    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");t.parked();
    });
    t.returned.store(true);
   });
   scrub_to_calibrate(t);t.until([&]{return t.returned.load();});
-  assert(RuntimeReceiptTest::scrub_failed_byte(t.r)==1&&RuntimeReceiptTest::scrub_outcome(t.r)==ScrubOutcome::Proceed);
+  assert(RuntimeReceiptTest::scrub_failed_byte(t.r)==1&&t.park_outcome.load()==int(ScrubOutcome::Proceed));
   assert(ScrubRun::sent().size()==7&&ScrubRun::sent()[6]==ScrubRun::wrapped("PARK_CURRENT_TOOL",6,request));
  }
  // Probing failure: the vendor byte is set before status reports the latched
@@ -930,7 +941,7 @@ void failed_byte_cleared_at_park_only_when_skipping(const Json&data){
     // The vendor loop ends when the failed byte is set: no send for head 2.
     while(RuntimeReceiptTest::scrub_failed_byte(t.r)!=1)std::this_thread::sleep_for(std::chrono::milliseconds(1));
     parking.store(true);
-    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");
+    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");t.parked();
     wmp_openace::forward_stock_command(0x4b869c,"SAVE_CONFIG");
    });
    t.returned.store(true);
@@ -954,7 +965,7 @@ void failed_byte_cleared_at_park_only_when_skipping(const Json&data){
   t.ready["calibration_failed"]="Calibration head changed or tool change failed: fail_flag=-2";
   t.ready["calibration_attempt"]={{"protocol",1},{"session",std::string(32,'a')},{"request",request},{"state","failed"},{"error","x"},{"offsets","stopped"},{"early_save_available",true}};t.status();
   t.until([&]{return t.returned.load();});
-  assert(RuntimeReceiptTest::scrub_outcome(t.r)==ScrubOutcome::Skip&&RuntimeReceiptTest::scrub_failed_byte(t.r)==0);
+  assert(t.park_outcome.load()==int(ScrubOutcome::Skip)&&RuntimeReceiptTest::scrub_failed_byte(t.r)==0);
   const auto sent=ScrubRun::sent();
   assert(sent.size()==before.size()+1&&sent.back().find("HEX="+ScrubRun::hex("SAVE_CONFIG")+" ")!=std::string::npos);
  }
@@ -1391,7 +1402,7 @@ void refused_bound_attempt_releases_the_worker(const Json&data){
  t.ready["calibration_attempt"]={{"protocol",1},{"session",std::string(32,'a')},{"request",request},{"state","refused"},
   {"error","Calibration head changed or tool change failed: fail_flag=-2"},{"offsets","none"}};
  t.status();t.until([&]{return t.returned.load();});
- assert(RuntimeReceiptTest::scrub_outcome(t.r)==ScrubOutcome::Skip&&t.withheld_rapid&&t.withheld_park);
+ assert(t.park_outcome.load()==int(ScrubOutcome::Skip)&&t.withheld_rapid&&t.withheld_park);
  assert((ScrubRun::sent()==std::vector<std::string>{ScrubRun::wrapped("G28",0,request),ScrubRun::wrapped("_WMP_SCRUB_HEAD T=0",1,request)}));
  assert(!t.r.stock_calibration_reserved());
  t.r.gui_step();assert(t.label("Calibration did not start.")&&t.label("BACK")&&!t.label("CONFIRM")&&!t.label("CANCEL")&&!t.label("fail_flag"));
@@ -1524,7 +1535,7 @@ struct RecheckRun{
     wmp_openace::forward_stock_command(offset_home,"G28");
     wmp_openace::forward_stock_command(offset_rapid,"RAPID_MODE T=0");
     while(!park.load())std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");after_park.store(RuntimeReceiptTest::scrub_failed_byte(t.r));
+    wmp_openace::forward_stock_command(offset_park,"PARK_CURRENT_TOOL");after_park.store(RuntimeReceiptTest::scrub_failed_byte(t.r));t.parked();
     if(this->combined)wmp_openace::forward_stock_command(0x4b869c,"SAVE_CONFIG");
    });
    t.returned.store(true);
@@ -1551,12 +1562,12 @@ struct RecheckRun{
  // The worker reaches its park send with head 1 flagged; the Re-check screen is up.
  void to_recheck(){
   measured(Json::array({0}));park.store(true);
-  t.until([&]{return ScrubRun::sent().size()>=first()+1&&t.state()==ScrubState::Recheck&&t.label("Clean again");});
+  t.until([&]{return ScrubRun::sent().size()>=first()+1&&t.state()==ScrubState::Recheck&&t.label("CLEAN AGAIN");});
   assert(at(first())==wrapped("_WMP_SCRUB_ATTENTION VALUE=1",first()));
  }
  // Clean again from Re-check: the repeat scrub of head 1, then its RAPID_MODE.
  void clean_again(){
-  t.tap("CONFIRM");t.until([&]{return t.state()==ScrubState::Mounting&&ScrubRun::sent().size()>=first()+3;});
+  t.tap("CLEAN AGAIN");t.until([&]{return t.state()==ScrubState::Mounting&&ScrubRun::sent().size()>=first()+3;});
   t.r.gui_step();assert(t.state()==ScrubState::Mounting); // the cooled status of the first scrub acknowledges nothing
   t.head(158,160,"heating");t.until([&]{return t.state()==ScrubState::Scrub&&ScrubRun::sent().size()>=first()+4;});
   t.r.gui_step();t.tap("CONFIRM");t.until([&]{return ScrubRun::sent().size()>=first()+7;});
@@ -1571,19 +1582,17 @@ struct RecheckRun{
 void park_send_holds_worker_while_recheck_is_shown(const Json&data){
  RecheckRun r(data);r.to_recheck();
  r.t.r.gui_step();
- assert(r.t.label("Head 1 may not be clean")&&r.t.label("Clean again")&&r.t.label("Save anyway")&&r.t.label("CANCEL")&&r.t.label("CONFIRM"));
+ assert(r.t.label("Head 1 may not be clean")&&r.t.label("CLEAN AGAIN")&&r.t.label("SAVE ANYWAY")&&r.t.label("CANCEL")&&!r.t.label("CONFIRM"));
  // Held: nothing more is sent and the park is not forwarded.
  for(unsigned i=0;i<3;++i){std::this_thread::sleep_for(std::chrono::milliseconds(100));r.t.r.gui_step();}
  assert(!r.t.returned.load()&&ScrubRun::sent().size()==r.first()+1&&r.after_park.load()==-1);
  // Released by Save anyway.
- r.t.tap("Save anyway");r.t.r.gui_step();r.t.tap("CONFIRM");r.t.until([&]{return r.t.returned.load();});
+ r.t.tap("SAVE ANYWAY");r.t.until([&]{return r.t.returned.load();});
  assert(ScrubRun::sent().size()==r.first()+3&&r.at(r.first()+2)==r.wrapped("PARK_CURRENT_TOOL",r.first()+2));
 }
 void save_anyway_forwards_the_park_and_the_save(const Json&data){
  RecheckRun r(data,true);r.to_recheck();
- r.t.tap("Save anyway");r.t.r.gui_step();
- assert(RuntimeReceiptTest::scrub_flow_view(r.t.r).state==ScrubState::Recheck&&!r.t.returned.load());
- r.t.tap("CONFIRM");r.t.until([&]{return r.t.returned.load();});
+ r.t.tap("SAVE ANYWAY");r.t.until([&]{return r.t.returned.load();});
  const std::size_t n=r.first();
  assert(ScrubRun::sent().size()==n+4&&r.at(n+1)==r.wrapped("_WMP_SCRUB_ATTENTION VALUE=0",n+1));
  assert(r.at(n+2)==r.wrapped("PARK_CURRENT_TOOL",n+2)&&r.at(n+3)==r.wrapped("SAVE_CONFIG",n+3)&&r.after_park.load()==0);
@@ -1611,7 +1620,7 @@ void recheck_cancel_sends_restore_and_end_then_withholds_the_park(const Json&dat
   assert(r.t.state()==ScrubState::Cancelling&&!r.t.returned.load());
   r.t.ready["nozzle_touch"]["restore"]=restore;r.t.ready["nozzle_scrub"]={{"phase","ended"},{"head",-1},{"target",160.0}};r.t.status();
   r.t.until([&]{return r.t.returned.load();});
-  assert(ScrubRun::sent().size()==n+4&&r.after_park.load()==0&&RuntimeReceiptTest::scrub_outcome(r.t.r)==ScrubOutcome::Skip);
+  assert(ScrubRun::sent().size()==n+4&&r.after_park.load()==0&&r.t.park_outcome.load()==int(ScrubOutcome::Skip));
   assert((r.result()==Json{{"flagged",Json::array()},{"saved_anyway",false},{"cancelled",true},{"restore_failed",std::string(restore)=="failed"}}));
  }
 }
@@ -1626,7 +1635,7 @@ void recheck_outcome_shown_on_the_result_page(const Json&data){
   r.t.ready["calibration_attempt"]={{"protocol",1},{"session",std::string(32,'a')},{"request",r.request},{"state","pending"},{"error",""},{"offsets","measured"}};
   r.t.ready["printer_state"]="ready";r.to_recheck();
   if(std::string(choice)=="Save anyway"){
-   r.t.tap("Save anyway");r.t.r.gui_step();r.t.tap("CONFIRM");r.t.until([&]{return r.t.returned.load();});
+   r.t.tap("SAVE ANYWAY");r.t.until([&]{return r.t.returned.load();});
    assert(shown("Nozzle offsets saved. Head 1 may not be clean."));
   }else{
    const bool failed=std::string(choice)!="CANCEL";
@@ -1656,10 +1665,16 @@ void stale_status_at_park_does_not_hold(const Json&data){
 void backend_without_nozzle_touch_does_not_hold(const Json&data){
  RecheckRun r(data);r.measured(Json());park_forwarded_without_hold(r);
 }
-void recheck_released_when_runtime_stops_or_screen_is_torn_down(const Json&data){
- // The stock UI deletes the Re-check screen: same as CANCEL.
+void recheck_held_while_its_page_is_closed_released_when_runtime_stops(const Json&data){
+ // Another tab: the Re-check screen goes with the calibration page; the
+ // worker stays held and nothing is sent. Opened again, Re-check is back.
  {RecheckRun r(data);r.to_recheck();
-  fake::del(r.t.panel());r.t.until([&]{return ScrubRun::sent().size()>=r.first()+4;});
+  r.t.close_calibration();
+  for(unsigned i=0;i<3;++i){r.t.r.gui_step();std::this_thread::sleep_for(std::chrono::milliseconds(50));}
+  assert(!r.t.panel()&&r.t.state()==ScrubState::Recheck&&!r.t.returned.load()&&ScrubRun::sent().size()==r.first()+1);
+  r.t.open_calibration();r.t.r.gui_step();
+  assert(r.t.label("Head 1 may not be clean")&&r.t.label("CLEAN AGAIN")&&r.t.panel()->parent==ScrubRun::calibration());
+  r.t.tap("CANCEL");r.t.until([&]{return ScrubRun::sent().size()>=r.first()+4;});
   assert(r.at(r.first()+2)==r.wrapped("_WMP_OFFSETS_RESTORE",r.first()+2)&&r.at(r.first()+3)==r.wrapped("_WMP_SCRUB_END",r.first()+3));
   r.t.ready["nozzle_touch"]["restore"]="done";r.t.ready["nozzle_scrub"]={{"phase","ended"},{"head",-1},{"target",160.0}};r.t.status();
   r.t.until([&]{return r.t.returned.load();});
@@ -1707,15 +1722,17 @@ void no_flag_park_after_shutdown_is_forwarded(const Json&data){
  RecheckRun r(data);r.measured(Json::array());
  RuntimeReceiptTest::scrub_shutdown(r.t.r);park_forwarded_without_hold(r);
 }
-// The scrub screen was removed while the worker measured (not held, nothing
-// cancelled). The Re-check screen is created again: the worker is never held
-// waiting for a choice without a screen.
+// The calibration page was closed while the worker measured (not held,
+// nothing cancelled). Opened again, the Re-check screen is created there.
 void recheck_screen_shown_again_after_the_screen_was_left(const Json&data){
  RecheckRun r(data);r.t.r.gui_step();assert(r.t.panel());
- fake::del(r.t.panel());r.t.r.gui_step();
+ r.t.close_calibration();r.t.r.gui_step();
  assert(!r.t.panel()&&r.t.state()==ScrubState::Calibrate&&!r.t.returned.load());
- r.to_recheck();
- r.t.tap("Save anyway");r.t.r.gui_step();r.t.tap("CONFIRM");r.t.until([&]{return r.t.returned.load();});
+ r.measured(Json::array({0}));r.park.store(true);
+ r.t.until([&]{return ScrubRun::sent().size()>=r.first()+1&&r.t.state()==ScrubState::Recheck;});
+ r.t.r.gui_step();assert(!r.t.panel());
+ r.t.open_calibration();r.to_recheck();
+ r.t.tap("SAVE ANYWAY");r.t.until([&]{return r.t.returned.load();});
  assert(r.at(r.first()+2)==r.wrapped("PARK_CURRENT_TOOL",r.first()+2));
 }
 // A re-measurement fails: the vendor byte is set while the worker is held at
@@ -1731,10 +1748,11 @@ void failed_byte_decision_is_made_after_the_hold(const Json&data){
  r.t.ready["calibration_attempt"]={{"protocol",1},{"session",std::string(32,'a')},{"request",r.request},{"state","failed"},{"error","x"},{"offsets","stopped"},{"early_save_available",true}};
  r.t.status();r.t.until([&]{return r.t.returned.load();});
  const std::size_t n=r.first();
- assert(r.after_park.load()==0&&RuntimeReceiptTest::scrub_outcome(r.t.r)==ScrubOutcome::Skip);
+ assert(r.after_park.load()==0&&r.t.park_outcome.load()==int(ScrubOutcome::Skip));
  assert(ScrubRun::sent().size()==n+8&&r.at(n+7)==r.wrapped("SAVE_CONFIG",n+7));
  assert((r.result()==Json{{"flagged",Json::array()},{"saved_anyway",false},{"cancelled",false},{"restore_failed",false}}));
 }
+#include "nozzle_scrub_tab_pane.hpp"
 void nozzle_scrub_lifecycle(const Json&data){
  ScrubLayout layout;
  nozzle_scrub_prepare_layout();nozzle_scrub_recheck_layout();nozzle_scrub_recheck_touch_targets();nozzle_scrub_three_heads_has_five_steps();nozzle_scrub_touch_targets_meet_minimum();
@@ -1743,7 +1761,7 @@ void nozzle_scrub_lifecycle(const Json&data){
  maintenance_start_in_accurate_mode_opens_prepare(data);prepare_blob_delegates_start_unchanged(data);
  prepare_brush_sets_rapid_and_delegates_once(data);prepare_cancel_changes_nothing(data);rapid_mode_start_is_untouched(data);
  stale_status_keeps_confirm_disabled(data);unsupported_profile_never_offers(data);
- worker_hold_sends_sequenced_scrub_commands(data);attention_released_by_touch_or_door(data);attention_touch_uses_one_clock(data);worker_released_on_session_change(data);
+ worker_hold_sends_sequenced_scrub_commands(data);attention_kept_until_the_prompt_ends(data);worker_released_on_session_change(data);
  skip_outcome_withholds_rapid_and_park_sends(data);failed_byte_cleared_at_park_only_when_skipping(data);
  failed_byte_cleared_when_early_save_available(data);failed_byte_not_cleared_when_early_save_unavailable(data);
  result_text_offsets_stopped_saved();result_action_done_on_results();result_save_latched_from_the_local_flag();result_text_offsets_stopped_nothing_saved();successful_run_text_unchanged();
@@ -1753,7 +1771,7 @@ void nozzle_scrub_lifecycle(const Json&data){
  result_text_save_anyway_names_flagged_heads();result_text_recheck_cancelled();cancelled_text_survives_the_restart();
  offsets_saved_after_partial_remeasure();result_text_stopped_after_probing();
  backend_without_scrub_support_never_offers(data);
- worker_released_when_screen_is_torn_down_or_runtime_stops(data);
+ worker_held_when_screen_is_torn_down_released_when_runtime_stops(data);
  refused_brush_start_restores_accurate_mode(data);second_start_while_prepare_open_does_not_double_start(data);
  throwing_scrub_send_does_not_escape_the_worker(data);worker_released_when_status_stays_stale(data);
  refused_bound_attempt_releases_the_worker(data);
@@ -1766,8 +1784,9 @@ void nozzle_scrub_lifecycle(const Json&data){
  park_send_holds_worker_while_recheck_is_shown(data);save_anyway_forwards_the_park_and_the_save(data);
  clean_again_sends_scrub_and_rapid_commands_in_sequence_then_parks(data);recheck_cancel_sends_restore_and_end_then_withholds_the_park(data);
  no_flags_no_hold(data);stale_status_at_park_does_not_hold(data);backend_without_nozzle_touch_does_not_hold(data);
- recheck_released_when_runtime_stops_or_screen_is_torn_down(data);failed_byte_decision_is_made_after_the_hold(data);
+ recheck_held_while_its_page_is_closed_released_when_runtime_stops(data);failed_byte_decision_is_made_after_the_hold(data);
  shutdown_during_remeasure_withholds_the_park(data);recheck_screen_shown_again_after_the_screen_was_left(data);
  no_flag_park_after_shutdown_is_forwarded(data);first_pass_shutdown_forwards_rapid_and_park(data);
  recheck_outcome_shown_on_the_result_page(data);
+ nozzle_scrub_tab_pane(data);
 }

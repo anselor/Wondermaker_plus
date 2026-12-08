@@ -42,6 +42,10 @@ public:
     throw std::runtime_error("invalid ACE interruption request");
    return request("POST",path,body);
   }
+  if(path=="/printer/wmp/attention/ack"){
+   if(body!="{}")throw std::runtime_error("Invalid attention ack request");
+   return request("POST",path,body);
+  }
   if(path=="/printer/wmp/bed_clearance/stop"){
    if(body.size()>256)throw std::runtime_error("Bed clearance stop request too large");
    // Klipper ignores the body; it must still be a JSON object.
@@ -125,7 +129,7 @@ static bool allowed_query(const std::string&path){
   if(path==ScreenWorker::query()||path==ScreenWorker::management_query()||path=="/printer/objects/list"||path=="/server/files/roots"||path=="/printer/wmp/filament/details"||path=="/printer/wmp/filament/screen_details")return true;
   const std::string prefix="/printer/objects/query?";
   if(path.compare(0,prefix.size(),prefix)!=0)return false;
-  const std::set<std::string>allowed={"webhooks","wmp_case_light=enabled,policy_version","gcode_button%20Door_button1=state","gcode_button%20Door_button2=state","wmp_recovery","openace_live","openace_material_state","save_variables=variables","wm_material","print_stats","virtual_sdcard=is_active","pause_resume=is_paused","configfile=settings","configfile=save_config_pending,save_config_pending_items","toolhead=extruder","extruder","extruder1","extruder2","extruder3","gcode_macro%20WMP_EXTRUDER_STEP",wmp_ui::native::openace_status_query()};
+  const std::set<std::string>allowed={"webhooks","wmp_case_light=enabled,policy_version,attention_enabled","wmp_attention","gcode_button%20Door_button1=state","gcode_button%20Door_button2=state","wmp_recovery","openace_live","openace_material_state","save_variables=variables","wm_material","print_stats","virtual_sdcard=is_active","pause_resume=is_paused","configfile=settings","configfile=save_config_pending,save_config_pending_items","toolhead=extruder","extruder","extruder1","extruder2","extruder3","gcode_macro%20WMP_EXTRUDER_STEP",wmp_ui::native::openace_status_query()};
   if(path==prefix+wmp_ui::native::openace_inventory_query()||path==prefix+wmp_ui::native::openace_inventory_query(true))return true;
   auto permitted=allowed;permitted.insert(wmp_ui::native::openace_screen_configuration_query());permitted.insert("webhooks=state");permitted.insert("print_stats=state,filename");
   for(const auto*heater:{"extruder","extruder1","extruder2","extruder3"})permitted.insert(std::string(heater)+"=temperature,target,can_extrude");

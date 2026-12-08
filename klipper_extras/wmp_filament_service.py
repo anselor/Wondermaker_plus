@@ -14,12 +14,12 @@ import uuid
 try:
     from . import wmp_filament_profiles, wmp_printer_motion
     from .wmp_openace_adapter import openace_local_owner
-    from .wmp_filament_types import FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, material_family, transition_temperature, cross_family_purge
+    from .wmp_filament_types import FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, material_family, transition_temperature, cross_family_purge, material_transition
 except ImportError:
     import wmp_filament_profiles
     import wmp_printer_motion
     from wmp_openace_adapter import openace_local_owner
-    from wmp_filament_types import FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, material_family, transition_temperature, cross_family_purge
+    from wmp_filament_types import FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, material_family, transition_temperature, cross_family_purge, material_transition
 
 try:
     from .wmp_filament_planning import service_progress_steps
@@ -292,8 +292,6 @@ class FilamentService:
         return self.material._execute_manual_filament(gcmd, head, action, plan)
 
 
-
-
     def _execute_legacy_openace_filament(self, gcmd, head, action, plan):
         """Compatibility dispatch, separate from the WM physical procedure."""
         steps = [{"phase": "feeding", "label": "Load filament via openACE" if action == "load" else "Unload filament via openACE"}]
@@ -369,7 +367,6 @@ class FilamentService:
         self.material.filament_operation.update(state="complete", message="Filament loaded." if action == "load" else "Filament unloaded.")
         gcmd.respond_info(self.material.filament_operation["message"])
         return
-
 
 
     def _execute_managed_manual_filament(self, gcmd, head, action, plan):
@@ -505,7 +502,9 @@ class FilamentService:
                     deadline = reactor.monotonic() + 180
                     while presence(reactor.monotonic()) != "loaded":
                         self.material._filament_checkpoint("inserting")
+                        getattr(self.material, "_attention", None) and self.material._attention.in_wait()
                         if reactor.monotonic() >= deadline:
+                            self.material.filament_operation.update(reason="insert_timeout", retry={"head": plan["head"], "action": "load", "source": None})
                             raise ValueError("No filament detected at Head %d in 3 minutes. Insert it and press Load again." % (head + 1))
                         reactor.pause(reactor.monotonic() + .25)
                 if self.material._attachment(reactor.monotonic()) != {"state": "attached", "head": plan["head"]}:
@@ -520,7 +519,7 @@ class FilamentService:
             # This procedure handles hand-fed filament. Installing openACE must
             # not activate feeder assistance inside its withdrawal macro.
             if action == "load":
-                sequence = "G1 E%g F400" % plan.get("feed_mm", 55.)
+                sequence = "G1 E%g F400" % plan.get("feed_mm", 80.)
             else:
                 # Continue past the shaped tip so the tail clears the drive gears.
                 sequence = "_TIP_SHAPE_MOVES CLASS=%s ACE_ASSIST=0\nG1 E-%g F400" % (
@@ -547,6 +546,8 @@ class FilamentService:
                 self.material._filament_checkpoint("purging")
                 self.material.filament_operation.update(message="Purging nozzle")
                 extrusion("G1 E%g F400" % plan.get("purge_mm", 50.))
+                if plan.get("ramp"):
+                    self._cool_down_purge(head, heater, plan, extrusion)
                 self.material._record_hotend_material(plan["head"], plan["identity"], purged=True)
                 if "service" in plan:
                     self.material._filament_checkpoint("wiping")
@@ -583,6 +584,7 @@ class FilamentService:
                 self.material.filament_operation.update(message="Remove filament from Head %d" % (head + 1))
                 self._filament_checkpoint("removing")
                 while presence(reactor.monotonic()) != "empty":
+                    getattr(self.material, "_attention", None) and self.material._attention.in_wait()
                     if reactor.monotonic() >= deadline or self.material.filament_operation.get("cancel_requested"):
                         break
                     reactor.pause(reactor.monotonic() + .25)
@@ -644,7 +646,6 @@ class FilamentService:
             gcmd.respond_info(self.material.filament_operation["message"])
 
 
-
     def _manual_filament_recipe(self, head, action, identity):
         """WM physical recipe policy; metadata ownership stays with the caller.
 
@@ -669,10 +670,11 @@ class FilamentService:
         target = temperatures[recipe_material]
         if identity.get("nozzle_temp", 0) > 0:
             target = identity["nozzle_temp"]
-        previous_material, transition_note = None, ""
+        previous_material, transition_note, ramp = None, "", None
         if action == "load":
             previous_material = self.material._hotend_material_history().get(key)
-            target, transition_note = transition_temperature(identity, previous_material, target)
+            transition = material_transition(identity, previous_material, target)
+            target, transition_note, ramp = transition["target"], transition["note"], transition["ramp"]
         minimum, maximum = identity.get("nozzle_temp_min", 0), identity.get("nozzle_temp_max", 0)
         if action == "load" and material in GENERIC_NOZZLE_RANGES:
             minimum, maximum = GENERIC_NOZZLE_RANGES[material]
@@ -683,10 +685,15 @@ class FilamentService:
                 target = max(target, minimum)
             if maximum:
                 target = min(target, maximum)
+        # A cool-down purge starts above the new filament's range on purpose
+        # (to clear the old residue) and ends at its top temperature.
+        finish = ramp["to"] if ramp else target
         if minimum and target < minimum:
             raise ValueError("%s requires %g C; filament minimum is %g C" % (action.capitalize(), target, minimum))
-        if maximum and target > maximum:
-            raise ValueError("%s requires %g C; filament maximum is %g C" % (action.capitalize(), target, maximum))
+        if maximum and finish > maximum:
+            raise ValueError("%s requires %g C; filament maximum is %g C" % (action.capitalize(), finish, maximum))
+        if ramp and maximum and ramp["to"] > maximum:
+            ramp = dict(ramp, to=maximum)
         result = {"target": target, "class": cls}
         if action == "load":
             result.update(previous_material=copy.deepcopy(previous_material), transition_note=transition_note,
@@ -696,11 +703,36 @@ class FilamentService:
             normal_purge = getattr(self.material, "load_purge_mm", 50.)
             cross_material = cross_family_purge(identity, previous_material)
             purge = getattr(self.material, "cross_material_purge_mm", normal_purge) if cross_material else normal_purge
-            result.update(feed_mm=getattr(self.material, "load_feed_mm", 55.), purge_mm=purge,
+            result.update(feed_mm=getattr(self.material, "load_feed_mm", 80.), purge_mm=purge,
                           purge_source="cross_material" if cross_material else "same_family")
+            if ramp:
+                result.update(ramp=ramp, purge_mm=ramp["hot_mm"])
         return result
 
 
+    def _cool_down_purge(self, head, heater, plan, extrusion):
+        """Cool to the new material while extruding; the extruder never waits.
+
+        M109 would block with the extruder stopped, so the new target is set
+        without waiting and small chunks run until the nozzle is near it.
+        """
+        ramp = plan["ramp"]
+        gcode = self.material.printer.lookup_object("gcode")
+        gcode.run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=%g" % (heater, ramp["to"]))
+        plan["target"] = ramp["to"]
+        self.material.filament_operation.update(
+            message="Purging Head %d while it cools to %g C" % (head + 1, ramp["to"]))
+        reactor = self.material.printer.get_reactor()
+        purged = 0.
+        while purged + ramp["chunk_mm"] <= ramp["max_mm"]:
+            temperature = self.material.printer.lookup_object(heater).get_status(reactor.monotonic()).get("temperature", 0.)
+            if abs(temperature - ramp["to"]) <= ramp["within"]:
+                break
+            self.material._filament_checkpoint("purging")
+            extrusion("G1 E%g F%g" % (ramp["chunk_mm"], ramp["feedrate"]))
+            purged += ramp["chunk_mm"]
+        self.material._filament_checkpoint("purging")
+        extrusion("G1 E%g F400" % ramp["final_mm"])
 
     @staticmethod
     def _handfed_recipe_identity(assignment):
@@ -715,7 +747,6 @@ class FilamentService:
             identity["nozzle_temp"] = assignment["temp"]
         wmp_filament_profiles.validate_identity(identity)
         return identity
-
 
 
     def _take_head_for_manual_service(self, head):

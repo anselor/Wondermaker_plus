@@ -53,6 +53,8 @@ class RecoveryModel:
             'extruder': {'target': 0},
             'query_endstops': {'last_query': {'z': 0}},
             'bed_mesh': {'profiles': {'default': {'points': [[0, .1], [.2, .3]]}}, 'profile_name': ''},
+            # One labelled object: the print area a fresh print mesh measures.
+            'exclude_object': {'objects': [{'name': 'part', 'polygon': [[100, 100], [120, 120]]}]},
         }
         self.p['custom_hall'] = {'Raw': 4000}
         self.p['filament_switch_sensor sensor_b'] = {'filament_detected': True}

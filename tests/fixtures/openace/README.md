@@ -50,3 +50,26 @@ the tests for openACE activity the screen did not start.
 SHA-256: `7261bf2800a031000742359a5bd36955b577edde16d26faa023ce9015a875ba8` (running),
 `1e75ab90c9e088e84fb038a247ab021d3c798d68cb530e495554d0b148fb748b` (complete),
 `2272c047727d006dea42fae4e0098aa8817564b6562f2024b8a2102fbf5ae81c` (retry).
+
+`openace_ui.unit_identity.json`, `openace_ui.absent_unit_paused.json` and
+`openace_editor.unit_identity.json` are derived from openACE's status code at
+`fd83cfd` (wip/a1-uid, unit-is-its-UID), not exported by a producer:
+`openace/binding/ui_status.py` `build_ui` and `klipper/extras/openace.py`
+`_editor_state` / `_refresh_candidates`. ACE A (`ace0`, UID recorded) is
+unplugged; ACE B (`ace1`) has records but no recorded identity
+(`unidentified: true`); a never-seen ACE on A's cable is a candidate with its
+`uid` and the next free letter (C); A's own UID on another port is a candidate
+row before its handover opens it. The paused fixture is `build_ui` with
+`unit_lost` set for the absent ACE A.
+The editor fixture's third candidate has `uid: null`: an ACE plugged in whose
+UID openACE has not confirmed yet (shown as identifying, not adoptable).
+`openace_ui.unit_identity_rows.json` is the same state with the unit-row
+fields openACE announced on 2026-12-06 (`unidentified`, `error` as user text
+or null); the final int-11 hash is not yet published.
+
+`purge-rule-v2/vectors.json` is copied unchanged from openACE
+`docs/contracts/purge-rule-v2/vectors.json` at `4f37909` (wip/purge03,
+PURGE-03/04; schema `openace.purge-rule.v3`, 33 vectors). WM+ uses only its
+material test: the hand-fed Load's cross-material purge follows the same base
+type comparison (`purge_base_type` in `klipper_extras/wmp_filament_types.py`).
+SHA-256: `c9fc5169b58f45d6e994f89dc0eda3ad5ce95813a21e5a47702c7d13b51de3a0`.

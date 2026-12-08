@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "stock_progress_panel.hpp"
+#include "ui/progress_panel.hpp"
 #include "filament_progress_view.hpp"
 #include "ui/temp_field.hpp"
+#include "ui/surface.hpp"
 #include <cstring>
 namespace wmp_ui { namespace native {
 inline Json openace_paused_selection_view(const Json&data){
@@ -84,7 +85,11 @@ inline std::string openace_home_operation_caption(const Json&data){
  }
  const auto kind=operation.value("kind","");
  const std::string prefix=resume=="filament"?"Resuming: ":kind=="select"?"Changing filament: ":"ACE: ";
- auto step=openace_motion_detail(operation);
+ // With openACE step messages the running message names the step (for
+ // example "Pushing A2 to the nozzle of Head 2"); older openACE gets the phase.
+ const auto message=operation.value("message",std::string());
+ auto step=data.value("openace_step_message",false)&&operation.value("result",Json()).is_null()&&!message.empty()
+  ?message:openace_motion_detail(operation);
  if(step.empty()){
   static const std::map<std::string,std::string> phases={{"position","positioning"},{"heat","heating"},
    {"unload","unloading"},{"feed","feeding"},{"capture","capturing"},{"purge","purging"}};
@@ -132,6 +137,7 @@ inline Json resume_progress_view(const Json&data){
 // The vendor owns the containing popup and its removal. The shared panel is
 // its child; deletion clears all retained widgets. No command or busy flag.
 class StockResumeProgress {
+ static constexpr int stop_column=105; // Home's Stop action, right of the tab pane
  StockProgressPanel panel_,automatic_;
  bool home_=false;void*preparation_popup_=nullptr;
 public:
@@ -143,12 +149,9 @@ public:
   const auto view=allowed&&home_?openace_runout_reload_view(data):Json();
   if(view.is_null()){automatic_.close();return;}
   if(!automatic_.attached()){
-   auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
-   if(!stock_object_valid(screen))return;
-   const int width=stock_function<int(*)(void*)>(lv_obj_get_width)(screen);
-   const int height=stock_function<int(*)(void*)>(lv_obj_get_height)(screen);
+   const auto pane=surface::tab_pane();if(!pane.valid())return;
    // Cover the competing Resume action and leave Stop at the right.
-   if(!automatic_.attach(screen,90,110,width-210,height-122))return;
+   if(!automatic_.attach(pane.parent,pane.x,pane.y,pane.w-stop_column,pane.h))return;
   }
   automatic_.update(view);
  }

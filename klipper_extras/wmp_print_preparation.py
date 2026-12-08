@@ -87,14 +87,24 @@ class PrintPreparation:
             progress['bytes'] = min(progress['total'], max(0, completed))
 
     def _openace_startup_replay(self):
+        """openACE's published recovery replaying START_PRINT, or None.
+
+        Reads only printer.openace.recovery (openACE contract: null, or
+        {state: resuming|paused, generation, job_identity, replay: null |
+        {command, raw, completed, refresh_completed}, ...}). The returned key
+        names that recovery attempt, so a later attempt is a different one.
+        """
         owner = self.printer.lookup_object('openace', None)
-        transaction = getattr(owner, 'resume_transaction', None)
-        scoped = getattr(transaction, 'replaying_file_command', None)
-        attempt = getattr(transaction, 'pending', None)
-        replay = getattr(attempt, 'replay', None)
-        if (isinstance(replay, dict) and replay.get('macro') == 'START_PRINT'
-                and not replay.get('replayed') and callable(scoped) and scoped()):
-            return attempt
+        if owner is None:
+            return None
+        try:
+            recovery = owner.get_status(self.printer.get_reactor().monotonic()).get('recovery')
+        except Exception:
+            return None
+        replay = recovery.get('replay') if isinstance(recovery, dict) else None
+        if (isinstance(replay, dict) and replay.get('command') == 'START_PRINT'
+                and replay.get('completed') is False and recovery.get('state') == 'resuming'):
+            return (recovery.get('generation'), tuple(recovery.get('job_identity') or ()))
         return None
 
     def cmd_BEGIN(self, gcmd):
@@ -117,10 +127,14 @@ class PrintPreparation:
         steps = ([{'phase': 'file', 'label': 'Read/process G-code'}] if continued_scan else [])
         steps += [{'phase': key, 'label': label} for key, label in PHASES
                   if chamber > 0 or key not in ('chamber', 'stabilizing')]
-        if gcmd.get('MESH', 'probe') == 'load':
+        mesh = gcmd.get('MESH', 'probe')
+        if mesh in ('load', 'none'):
             for step in steps:
                 if step['phase'] == 'mesh':
-                    step.update(phase='mesh_load', label='Load saved bed mesh')
+                    temp = gcmd.get('MESH_TEMP', '')
+                    step.update(phase='mesh_load', label=(
+                        ('Load bed mesh measured at %s C' % temp if temp.isdigit() else 'Load saved bed mesh')
+                        if mesh == 'load' else 'No saved bed mesh; printing without one'))
                     break
         self._job_file = stream
         self._submission = None
@@ -181,7 +195,7 @@ class PrintPreparation:
             return result
         print_state = stats.get('state')
         replaying = (print_state == 'paused' and getattr(self, '_resume_attempt', None) is not None
-                     and self._openace_startup_replay() is self._resume_attempt)
+                     and self._openace_startup_replay() == self._resume_attempt)
         result['active'] = ((print_state == 'printing' or replaying) and stats.get('filename') == result['file']
                             and self._job_file is not None and getattr(sd, 'current_file', None) is self._job_file)
         if result['active']:

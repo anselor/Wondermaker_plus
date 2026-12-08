@@ -38,7 +38,7 @@ def test_single_checkpoint_is_written_only_after_motion_settles(execution_snapsh
     storage = material._recovery_storage()
     assert storage._read_power_loss_checkpoint() == dict(saved, clearance_z=4.)
     target.write_text(json.dumps(dict(saved, file_position=5)))
-    with pytest.raises(ValueError, match="not a line boundary"):
+    with pytest.raises(ValueError, match="not at the start of a line"):
         storage._read_power_loss_checkpoint()
     target.write_text(json.dumps(dict(saved, file=dict(saved['file'], size=100))))
     with pytest.raises(ValueError, match="Print file changed since it was saved"):

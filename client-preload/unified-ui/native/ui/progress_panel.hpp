@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "stock_api.hpp"
-#include "stock_dialog_backdrop.hpp"
-#include "button_caption.hpp"
-#include "../model.hpp"
+#include "../stock_api.hpp"
+#include "../stock_dialog_backdrop.hpp"
+#include "../button_caption.hpp"
+#include "../../model.hpp"
 #include <vector>
 namespace wmp_ui { namespace native {
 // Presentation only: no commands, worker state, or printer activity ownership.

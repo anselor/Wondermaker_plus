@@ -2,6 +2,7 @@
 #pragma once
 #include "stock_api.hpp"
 #include "ui/page_shell.hpp"
+#include "ui/picture.hpp"
 #include <algorithm>
 #include <functional>
 #include <string>
@@ -36,11 +37,7 @@ public:
   PageShell::Layout layout;layout.title=layout.rule=layout.body=layout.opaque=false;
   layout.bar_right=16;layout.bar_y=8;layout.bar_width=116;
   if(!shell_.open(parent,0,0,w,h,layout))return false;
-  auto*image=stock_function<void*(*)(void*)>(lv_img_create)(shell_.root());if(!image){close();return false;}
-  stock_function<void(*)(void*,const void*)>(lv_img_set_src)(image,filename.c_str());
-  stock_function<void(*)(void*,int,int)>(lv_img_set_pivot)(image,0,0);
-  stock_function<void(*)(void*,unsigned)>(lv_img_set_zoom)(image,zoom);
-  stock_function<void(*)(void*,int,int)>(lv_obj_set_pos)(image,(w-int(iw*zoom/256))/2,64+(h-80-int(ih*zoom/256))/2);
+  if(!Picture::create(shell_.root(),filename.c_str(),zoom,(w-int(iw*zoom/256))/2,64+(h-80-int(ih*zoom/256))/2)){close();return false;}
   shell_.pressed=[this](const std::string&){pressed();};
   shell_.actions({{"close","CLOSE"}});if(!shell_.action("close")){close();return false;}
   return true;

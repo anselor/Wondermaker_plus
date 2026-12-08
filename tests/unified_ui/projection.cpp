@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "native/projection.hpp"
 #include "native/wmp_openace_ui.hpp"
+#include "native/resume_command.hpp"
 #include "native/stock_statusbar_warnings.hpp"
 #include "model.hpp"
 #include <cassert>
@@ -17,6 +18,15 @@ int main(int argc,char**argv){
   assert(native::stock_openace_console_warning("!! openace: selecting T6 failed..."));
   assert(!native::stock_openace_console_warning("!! ZRU-M005: Toolhead 2 runout/broken"));
   assert(!native::stock_openace_console_warning("B1 could not be loaded into Head 4."));
+  // openACE unit-identity lines stay on the status bar as written.
+  for(const auto*line:{"openace: ACE A has no recorded identity, so openACE cannot tell whether the ACE attached is it. Remove it and add the attached ACE again.",
+                       "openace: a new ACE is attached (it would be ACE C). ACE A is not connected and keeps its slots and tools.",
+                       "openace: ACE A and ACE B were saved with the same ACE identity; it stays with ACE A. Remove ACE B and add its ACE again.",
+                       "openace: ACE B has no recorded identity, so openACE cannot tell whether the ACE attached is it. Remove it and add the attached ACE again."}){
+   assert(native::openace_identity_notice(line)&&!native::stock_openace_console_warning(line));
+   assert(!native::statusbar_warning_retired(line,retired));
+  }
+  assert(!native::openace_identity_notice("openace: selecting T6 failed..."));
   assert(native::statusbar_warning_retired("!! openace: selecting T2 failed at unload: tip...",retired));
   assert(!native::statusbar_warning_retired("openace: selecting T3 failed at unload: tip...",retired));
   assert(native::statusbar_warning_retired("openace: selecting T2 failed...",retired));
@@ -98,6 +108,43 @@ int main(int argc,char**argv){
   assert(!sources(unadvertised)["ace0:0"]);
   auto absent=ui;absent["units"][0]["slots"][0].erase("position");assert(!sources(absent)["ace0:0"]);
  }
+ // tools[].blocked is a code: it reaches the route as "blocked"; an unknown
+ // code is logged, never shown.
+ if(argc>2){
+  std::ifstream file(argv[2]);Json ui;file>>ui;
+  ui["tools"]["1"]["blocked"]="unit_disconnected";ui["tools"]["2"]["blocked"]="new_code";
+  const auto ace=native::openace_ui_projection(ui);
+  assert(ace.at("blocked_codes")==Json({{"1","unit_disconnected"},{"2","new_code"}}));
+  const auto view=native::project(Json{{"extruder1",Json::object()}},ace,true,"session");
+  for(const auto&route:view.at("routes")){
+   if(route.at("id")=="T1")assert(route.at("blocked")=="unit_disconnected"&&!route.at("eligible").get<bool>());
+   if(route.at("id")=="T2")assert(route.at("blocked")=="new_code"&&route.at("reason")=="Tool is blocked.");
+  }
+ }
+ // Features, not versions: slot_at_hub is an openACE without step_message
+ // and start_hold. A hold it reports is not projected and Resume retries as
+ // before; with the int-2 features the hold and step line are read.
+ if(argc>2){
+  std::ifstream file(argv[2]);Json older;file>>older;
+  older["job"]={{"active",true},{"paused_tool",1},{"resuming",nullptr},
+   {"hold",{{"id","fil-1-2"},{"state","holding"},{"macro","START_PRINT"},{"tool",1},{"head","Head 2"},
+            {"source","A1"},{"reason","Feed failed."},{"actions",Json::array({"resume","cancel","run"})}}}};
+  const Json paused_status={{"extruder1",Json::object()},{"print_stats",{{"state","paused"}}},
+   {"openace_progress",{{"session",older.at("session")},{"operation",{{"id","fil-1-2"},{"kind","select"},{"result",nullptr}}}}}};
+  auto view=native::project(paused_status,native::openace_ui_projection(older),true,"session");
+  assert(!view.contains("openace_hold")&&view["openace_step_message"]==false);
+  view["fresh"]=true;view["recovery_tool_retry"]={{"message",""}};
+  assert(native::resume_command_for(view)=="WMP_RECOVERY_RETRY_TOOL");
+  auto int2=older;
+  for(const auto*feature:{"tip_profiles","step_message","start_hold"})int2["features"].push_back(feature);
+  int2["config_notice"]={{"code","config_notice"},{"head",nullptr},{"source",nullptr},{"tool",nullptr},
+   {"message","openACE ignored 1 setting; see the list."},{"resume",false},{"detail","feed_retries is not used by this version."}};
+  view=native::project(paused_status,native::openace_ui_projection(int2),true,"session");
+  assert(view["openace_hold"]["id"]=="fil-1-2"&&view["openace_step_message"]==true);
+  assert(view["openace_config_notice"]["message"]=="openACE ignored 1 setting; see the list.");
+  view["fresh"]=true;view["recovery_tool_retry"]={{"message",""}};
+  assert(native::resume_command_for(view)=="_WMP_OPENACE_HOLD_RESUME");
+ }
  // A head holding part-way filament keeps its slot label and that slot's
  // filament summary (contract fixture openace_ui.unload_stuck.json).
  if(argc>3){
@@ -106,6 +153,45 @@ int main(int argc,char**argv){
   const auto loaded=view.at("heads").at(0).at("loaded");
   assert(loaded.at("state")=="in_transit"&&loaded.at("source_label")=="A1");
   assert(loaded.at("transit_identity").at("color")=="#008060"&&loaded.at("transit_identity").at("material")=="PLA");
+  // openace_ui.attention reaches the screen as published (DONE's OPENACE_RECOVER).
+  assert(view.at("openace_ui_attention").at("code")=="unload_stuck"&&view.at("openace_ui_attention").at("head")=="h1");
+ }
+ // openACE unit-is-its-UID (int-11) fixtures: an editor unit row's
+ // `unidentified` reaches the unit, a candidate carries its firmware UID, and
+ // a candidate with a registered unit's UID is that unit coming back.
+ if(argc>5){
+  Json ui,editor;{std::ifstream file(argv[4]);file>>ui;}{std::ifstream file(argv[5]);file>>editor;}
+  Json status={{"extruder",Json::object()},{"openace_editor",editor},{"openace_editor_supported",true}};
+  auto view=native::project(status,native::openace_ui_projection(ui),true,"session");
+  assert(view["units"].size()==2&&view["units"][0]["id"]=="ace0"&&view["units"][1]["id"]=="ace1");
+  assert(!view["units"][0].contains("unidentified")&&view["units"][1]["unidentified"]==true);
+  // A known UID is never offered; a null UID (not yet confirmed) is shown as identifying.
+  assert(view["candidates"].size()==2&&view["candidates"][0]["uid"]=="uid:1a2b3c4d5e6f708192a3b4c5");
+  assert(!view["candidates"][0].contains("identifying")&&view["candidates"][1]["identifying"]==true&&
+   !view["candidates"][1].contains("uid")&&view["candidates"][1]["usb_serial"]=="5B5F011093");
+  assert(view["candidates"][0]["name"]=="ACE C"&&view["candidates"][0]["usb_serial"]=="5B5F011090");
+  assert(!view["capabilities"].contains("accept_replacement"));
+  // int-10 rows: `replacement`, no `unidentified`, no candidate UID.
+  auto int10=editor;
+  for(auto&row:int10["units"]){row.erase("unidentified");row["replacement"]=true;}
+  for(auto&candidate:int10["candidates"])candidate.erase("uid");
+  status["openace_editor"]=int10;view=native::project(status,native::openace_ui_projection(ui),true,"session");
+  for(const auto&unit:view["units"])assert(!unit.contains("unidentified"));
+  assert(view["candidates"].size()==3&&!view["candidates"][0].contains("uid"));
+  for(const auto&candidate:view["candidates"])assert(!candidate.contains("identifying"));
+  // openace_ui unit rows with `unidentified` and `error`: openace_ui wins
+  // over the editor row, and the error is projected as written.
+  if(argc>6){
+   Json rows;{std::ifstream file(argv[6]);file>>rows;}
+   auto contrary=editor;contrary["units"]["ace0"]["unidentified"]=true;contrary["units"]["ace1"]["unidentified"]=false;
+   status["openace_editor"]=contrary;view=native::project(status,native::openace_ui_projection(rows),true,"session");
+   assert(view["units"][0]["unidentified"]==false&&view["units"][1]["unidentified"]==true);
+   assert(view["units"][0]["error"]=="waiting: another ACE is being identified on its USB connection");
+   assert(view["units"][1]["error"]=="ACE B has no recorded identity; remove it and add the attached ACE again");
+   rows["units"][0]["error"]=nullptr;
+   view=native::project(status,native::openace_ui_projection(rows),true,"session");
+   assert(!view["units"][0].contains("error"));
+  }
  }
  {
   Json ui={{"session","4"},{"config_revision",2},{"busy",nullptr},{"job",Json::object()},
@@ -135,6 +221,39 @@ int main(int argc,char**argv){
                                          native::openace_ui_projection(ui),true,"session");
   assert(interrupted["heads"][0]["loaded"]["unload_review_source"]=="ace0:0");
   assert(interrupted["sources"][1]["id"]=="ace0:0"&&interrupted["sources"][1]["available"]==true);
+  {
+   // REL-02: openACE's config notice reaches the screen whether or not it is
+   // the attention (during a print it never is).
+   auto noticed=ui;
+   noticed["config_notice"]={{"code","config_notice"},{"head",nullptr},{"source",nullptr},{"tool",nullptr},
+    {"message","openACE ignored 1 setting; see the list."},{"resume",false},{"detail","feed_retries is not used by this version."}};
+   const auto shown=native::project(Json{{"extruder2",Json::object()}},native::openace_ui_projection(noticed),true,"session");
+   assert(shown["openace_config_notice"]["message"]=="openACE ignored 1 setting; see the list.");
+   assert(shown["openace_config_notice"]["detail"]=="feed_retries is not used by this version.");
+   assert(!native::project(Json{{"extruder2",Json::object()}},native::openace_ui_projection(ui),true,"session").contains("openace_config_notice"));
+  }
+  {
+   // RB-14: a start-up hold is projected while paused, and the retry button
+   // sends the marked hold resume then; outside a hold it retries as before.
+   auto held=ui;held["features"].push_back("start_hold");
+   held["job"]={{"active",true},{"paused_tool",1},{"resuming",nullptr},{"tools",Json::object()},
+    {"hold",{{"id","fil-1-2"},{"state","holding"},{"macro","START_PRINT"},{"tool",1},{"head","Head 2"},
+             {"source","A1"},{"reason","Feed failed."},{"actions",Json::array({"resume","cancel","run"})}}}};
+   auto paused=native::project(Json{{"extruder2",Json::object()},{"print_stats",{{"state","paused"}}}},
+                               native::openace_ui_projection(held),true,"session");
+   assert(paused["openace_hold"]["state"]=="holding");
+   paused["fresh"]=true;paused["recovery_tool_retry"]={{"message",""}};
+   assert(native::resume_command_for(paused)=="_WMP_OPENACE_HOLD_RESUME");
+   paused.erase("openace_hold");
+   assert(native::resume_command_for(paused)=="WMP_RECOVERY_RETRY_TOOL");
+   paused.erase("recovery_tool_retry");
+   assert(native::resume_command_for(paused)=="RESUME");
+   paused["recovery_tool_retry"]={{"message",""}};paused["fresh"]=false;
+   assert(native::resume_command_for(paused).empty());
+   held["job"]["hold"]=nullptr;
+   assert(!native::project(Json{{"extruder2",Json::object()},{"print_stats",{{"state","paused"}}}},
+                           native::openace_ui_projection(held),true,"session").contains("openace_hold"));
+  }
   Json discovered={{"extruder2",Json::object()},{"openace_editor_supported",true},
                    {"openace_unclaimed_candidates",1}};
   const auto pending=native::project(discovered,native::openace_ui_projection(ui),true,"session");
@@ -283,7 +402,7 @@ int main(int argc,char**argv){
  {Json raw_status={{"wm_material",{{"toolchange_pause",{{"manual_toolhead_available",true},{"manual_toolhead_reason",""}}}}}};
   const auto data=native::project(raw_status,Json::object(),false,"test");assert(data.at("toolchange_pause").at("manual_toolhead_available")==true);}
 
- assert(argc>=2&&argc<=4);std::ifstream input(argv[1]);Json raw;input>>raw;
+ assert(argc>=2&&argc<=7);std::ifstream input(argv[1]);Json raw;input>>raw;
  const auto profile=native::identity(raw["management"]["identity_settings"]["h0"]["values"]);
  assert(profile["nozzle_temp"]==210&&profile["nozzle_temp_min"]==190&&profile["nozzle_temp_max"]==220);
  assert(!native::identity(Json{{"nozzle_temp",0}}).contains("nozzle_temp"));
@@ -361,7 +480,8 @@ int main(int argc,char**argv){
  }
  {
   const auto supported=native::project(status,raw,true,"unused");
-  for(const auto*action:{"adopt","accept_replacement","save_identity","save_unit"})assert(supported["capabilities"][action]==true);
+  for(const auto*action:{"adopt","save_identity","save_unit"})assert(supported["capabilities"][action]==true);
+  assert(!supported["capabilities"].contains("accept_replacement"));
   auto empty_owner=raw;empty_owner["units"]=Json::array();empty_owner["management"]["units"]=Json::object();
   empty_owner["management"]["add_candidates"]=Json::array({{{"expect_context",std::string(64,'b')},{"usb_serial","new-device"}}});
   const auto empty_view=native::project(status,empty_owner,true,"unused");
@@ -369,9 +489,9 @@ int main(int argc,char**argv){
   for(const auto&value:Json::array({nullptr,0,2,true,"1",1.0})){
    auto owner=raw;owner["management"]["capabilities"]["version"]=value;
    auto view=native::project(status,owner,true,"unused");
-   for(const auto*action:{"adopt","accept_replacement","save_identity","save_unit"})assert(view["capabilities"][action]==false);
+   for(const auto*action:{"adopt","save_identity","save_unit"})assert(view["capabilities"][action]==false);
   }
-  for(const auto&entry:std::map<std::string,std::string>{{"unit_add_expect_context","adopt"},{"unit_accept_expect_context","accept_replacement"},{"identity_settings","save_identity"}}){
+  for(const auto&entry:std::map<std::string,std::string>{{"unit_add_expect_context","adopt"},{"identity_settings","save_identity"}}){
    auto owner=raw;owner["management"]["capabilities"].erase(entry.first);
    const auto view=native::project(status,owner,true,"unused");
    assert(view["capabilities"][entry.second]==false&&view["capabilities"]["save_unit"]==true);
@@ -476,23 +596,20 @@ int main(int argc,char**argv){
   mapping_status["wm_material"]["tool_map_available"]=false;
   assert(native::project(mapping_status,raw,true,"unused")["capabilities"]["save_assignments"]==false);
  }
- // Replacement review consumes the public unit identities and top-level
- // persistence result, not device transport state or a local inferred identity.
+ // A different ACE is a new unit (openACE unit-is-its-UID): an observed
+ // identity or accept context never offers a replacement on the screen.
  {
   auto ace=raw;const Json old_id={{"device","old"}},new_id={{"device","new"}};
   ace["management"]["units"]["ace0"]={{"accepted_identity",old_id},{"observed_identity",new_id},{"accept_context",std::string(64,'a')}};
   ace["management"]["capabilities"]["unit_accept_expect_context"]=1;ace["identity_persistence"]="saved";
   const auto projected=native::project(status,ace,true,"unused");
-  assert(projected["capabilities"]["accept_replacement"]==true&&projected["unit_identity_persistence"]=="saved");
-  assert(projected["units"][0]["accepted_identity"]==old_id&&projected["units"][0]["observed_identity"]==new_id);
-  assert(native::project(status,Json::object(),false,"standalone")["capabilities"]["accept_replacement"]==false);
+  assert(!projected["capabilities"].contains("accept_replacement")&&!projected.contains("unit_identity_persistence"));
+  assert(projected["units"][0]["accepted_identity"]==old_id&&!projected["units"][0].contains("observed_identity")&&
+   !projected["units"][0].contains("accept_context"));
   // Selective Moonraker queries return explicit null for absent legacy fields.
-  // Startup telemetry must survive without granting replacement-save evidence.
   for(const auto&value:Json::array({nullptr,0,true,Json::object(),Json::array()})){
    ace["identity_persistence"]=value;
-   const auto startup=native::project(status,ace,true,"unused");
-   assert(startup["unit_identity_persistence"]=="unknown");
-   assert(startup["heads"].size()==projected["heads"].size());
+   assert(native::project(status,ace,true,"unused")["heads"].size()==projected["heads"].size());
   }
  }
  // The printer prepares externally started jobs with either filament owner.
@@ -528,6 +645,24 @@ int main(int argc,char**argv){
   stopped["virtual_sdcard"]={{"is_active",active}};stopped["pause_resume"]={{"is_paused",paused}};
   auto p=native::project(stopped,Json::object(),false,"session");
   assert(p["job"]["state"]==(paused?"paused":active?"printing":"idle"));
+ }
+ // openACE mode reads an error as idle only when pause and SD are both
+ // reported false and no SD file is bound.
+ {
+  const auto ace_error=[&](Json pause,Json active,Json file){
+   auto stopped=status;stopped["print_stats"]["state"]="error";
+   stopped["pause_resume"]={{"is_paused",pause}};stopped["virtual_sdcard"]={{"is_active",active},{"file_path",file}};
+   return native::project(stopped,raw,true,"session")["job"]["state"];
+  };
+  assert(ace_error(false,false,nullptr)=="idle");
+  assert(ace_error(false,false,"/home/t13dp/printer_data/gcodes/part.gcode")=="error");
+  assert(ace_error(true,false,nullptr)=="paused");
+  assert(ace_error(true,false,"/home/t13dp/printer_data/gcodes/part.gcode")=="paused");
+  assert(ace_error(false,true,nullptr)=="printing");
+  // Missing pause or SD facts leave the error.
+  assert(ace_error(nullptr,false,nullptr)=="error"&&ace_error(false,nullptr,nullptr)=="error");
+  auto unreported=status;unreported["print_stats"]["state"]="error";
+  assert(native::project(unreported,raw,true,"session")["job"]["state"]=="error");
  }
  // Managed maintenance uses the active recovery worker, independent of old records.
  {
@@ -826,6 +961,13 @@ int main(int argc,char**argv){
   // A refused attempt is projected: the scrub flow stops on it.
   attempt["state"]="refused";
   assert(native::calibration_attempt_result(attempt)["state"]=="refused");
+  // Cleanup that held the head is projected for every operation that reports it.
+  attempt["state"]="failed";attempt["cancel_requested"]=true;
+  attempt["cancel_cleanup"]={{"state","complete"},{"offsets","not_needed"},{"park","held"},{"error",""}};
+  for(const auto&operation:{Json("calibration"),Json("home"),Json("bed_level")}){
+   attempt["operation"]=operation;
+   assert(native::calibration_attempt_result(attempt)["cancel_cleanup"]==attempt["cancel_cleanup"]);
+  }
  }
  auto position_status=status;position_status["wm_material"]["filament_position"]={{"ready",false},{"reason","Z position is unknown"}};
  auto standalone_position=native::project(position_status,Json::object(),false,"position-session");

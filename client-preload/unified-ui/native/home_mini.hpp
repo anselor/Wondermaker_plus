@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "filament_appearance.hpp"
+#include "ui/decorations.hpp"
 #include "ui/lv.hpp"
-#include <map>
-#include <array>
 namespace wmp_ui { namespace native {
 // The stock Home button hosts the replacement indicators and retains its input binding.
 class HomeMini {
@@ -86,7 +85,7 @@ public:
    parent_=parent;
    hide_originals(parent);
   }else{
-   for(const auto&item:decorations_)if(valid(item.second))call<void(*)(void*,unsigned)>(lv_obj_add_flag)(item.second,1);
+   decorations_.hide_all();
   }
   signature_=signature.dump();width_=width;height_=height;x_=x;y_=y;
   if(stale){label(parent_,"status","Status\nunavailable",3,5,width-6,height-10);return;}
@@ -116,7 +115,7 @@ public:
       lv::style_value(indicator,lv_obj_set_style_bg_opa,0);
       lv::style_value(indicator,lv_obj_set_style_border_width,1);
       color(indicator,lv_obj_set_style_border_color,0xffaaaaaa);
-      empty_mark(indicator,key,i*4+slot,slot_w,slot_h);
+      empty_mark(indicator,key,slot_w,slot_h);
      }else{
       const auto tiles=filament_appearance_tiles(identity,slot_w,slot_h);
       if(!tiles.empty())clip_appearance(indicator);
@@ -169,8 +168,7 @@ public:
  void clear(){
   if(valid(parent_)){
    call<bool(*)(void*,void(*)(void*))>(lv_obj_remove_event_cb)(parent_,&deleted);
-   for(const auto&item:decorations_)if(valid(item.second)&&call<void*(*)(void*)>(lv_obj_get_parent)(item.second)==parent_)
-    call<void(*)(void*)>(lv_obj_del)(item.second);
+   decorations_.remove_children_of(parent_);
   }
   restore_originals();
   reset();
@@ -186,7 +184,7 @@ private:
   const auto count=call<unsigned(*)(void*)>(lv_obj_get_child_cnt)(parent);
   for(unsigned i=0;i<count&&i<32;++i){
    auto*child=call<void*(*)(void*,int)>(lv_obj_get_child)(parent,int(i));
-   if(!valid(child)||std::any_of(decorations_.begin(),decorations_.end(),[child](const std::pair<const std::string,void*>& item){return item.second==child;}))continue;
+   if(!valid(child)||decorations_.owns(child))continue;
    const auto found=std::find_if(originals_.begin(),originals_.end(),[child](const Original&o){return o.object==child;});
    const bool hidden=call<bool(*)(void*,unsigned)>(lv_obj_has_flag)(child,1);
    if(found==originals_.end()){
@@ -208,49 +206,28 @@ private:
   auto*object=call<void*(*)(void*)>(lv_event_get_target)(event);
   self->originals_.erase(std::remove_if(self->originals_.begin(),self->originals_.end(),[object](const Original&o){return o.object==object;}),self->originals_.end());
  }
- struct Point{short x,y;};
- std::array<std::array<Point,2>,32> empty_points_{};
- void empty_mark(void*parent,const std::string&key,std::size_t index,int width,int height){
+ // A diagonal stroke across an empty slot.
+ void empty_mark(void*parent,const std::string&key,int width,int height){
   if(width<3||height<3)return;
-  auto&line=decorations_[key+":empty"];
-  if(!valid(line))line=call<void*(*)(void*)>(lv_line_create)(parent);
-  if(!valid(line))return;
-  auto&points=empty_points_[index]; // LVGL retains the coordinates.
-  points={Point{0,short(height-3)},Point{short(width-3),0}};
-  call<void(*)(void*,unsigned)>(lv_obj_clear_flag)(line,1);
-  call<void(*)(void*,unsigned)>(lv_obj_clear_flag)(line,2);
-  call<void(*)(void*,int,int)>(lv_obj_set_pos)(line,0,0);
-  lv::style_value(line,lv_obj_set_style_line_width,1);
-  color(line,lv_obj_set_style_line_color,0xffaaaaaa);
-  call<void(*)(void*,const Point*,std::uint16_t)>(lv_line_set_points)(line,points.data(),2);
+  decorations_.line(parent,key+":empty",0,height-3,width-3,0,0xffaaaaaa);
  }
- struct Area{short x1,y1,x2,y2;};void*parent_=nullptr;std::string signature_;std::map<std::string,void*>decorations_;
+ struct Area{short x1,y1,x2,y2;};void*parent_=nullptr;std::string signature_;Decorations decorations_;
  template<class F>static F call(std::uintptr_t p){return lv::fn<F>(p);}
  static bool valid(void*p){return p&&call<bool(*)(void*)>(lv_obj_is_valid)(p);}
  static bool descendant(void*p,void*ancestor){return lv::inside(p,ancestor,64);}
  static bool shown(void*p){return lv::shown_chain(p,false);}
  static void color(void*p,std::uintptr_t f,std::uint32_t v){call<void(*)(void*,std::uint32_t,int)>(f)(p,v,0);}
  static std::uint32_t parse(const std::string&s){if(s.size()!=7||s[0]!='#'||s.substr(1).find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)return 0xff555555;return 0xff000000|std::stoul(s.substr(1),nullptr,16);}
- static void*new_box(void*parent,int x,int y,int w,int h,std::uint32_t shade){auto p=call<void*(*)(void*)>(lv_obj_create)(parent);if(!p)throw std::runtime_error("Home mini allocation failed");
-  call<void(*)(void*,void*,unsigned)>(lv_obj_remove_style)(p,nullptr,0);for(unsigned f:{2U,16U})call<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,f);
-  for(auto f:{lv_obj_set_style_pad_top,lv_obj_set_style_pad_bottom,lv_obj_set_style_pad_left,lv_obj_set_style_pad_right})lv::style_value(p,f,0);
-  call<void(*)(void*,int,int)>(lv_obj_set_pos)(p,x,y);call<void(*)(void*,int,int)>(lv_obj_set_size)(p,w,h);color(p,lv_obj_set_style_bg_color,shade);lv::style_value(p,lv_obj_set_style_bg_opa,255);lv::style_value(p,lv_obj_set_style_radius,2);return p;}
+ // Boxes and labels placed directly in the host are offset to its content area.
  void*box(void*parent,const std::string&key,int x,int y,int w,int h,std::uint32_t shade){
   if(parent==parent_){x+=x_;y+=y_;}
-  auto&p=decorations_[key];if(!valid(p))p=new_box(parent,x,y,w,h,shade);
-  call<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,1);
-  call<void(*)(void*,int,int)>(lv_obj_set_pos)(p,x,y);call<void(*)(void*,int,int)>(lv_obj_set_size)(p,w,h);
-  color(p,lv_obj_set_style_bg_color,shade);lv::style_value(p,lv_obj_set_style_bg_opa,255);lv::style_value(p,lv_obj_set_style_opa,255);
-  lv::style_value(p,lv_obj_set_style_border_width,0);lv::style_value(p,lv_obj_set_style_radius,2);return p;
+  return decorations_.box(parent,key,x,y,w,h,shade);
  }
  void label(void*parent,const std::string&key,const std::string&text,int x,int y,int w,int h){
   if(parent==parent_){x+=x_;y+=y_;}
-  auto&p=decorations_[key];if(!valid(p))p=call<void*(*)(void*)>(lv_label_create)(parent);
-  call<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,1);call<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,2);
-  call<void(*)(void*,int,int)>(lv_obj_set_pos)(p,x,y);call<void(*)(void*,int,int)>(lv_obj_set_size)(p,w,h);
-  color(p,lv_obj_set_style_text_color,0xffffffff);lv::style_value(p,lv_obj_set_style_text_align,1);call<void(*)(void*,const char*)>(lv_label_set_text)(p,text.c_str());
+  decorations_.label(parent,key,text,x,y,w,h);
  }
- void reset(){parent_=nullptr;signature_.clear();decorations_.clear();width_=height_=x_=y_=0;}
+ void reset(){parent_=nullptr;signature_.clear();decorations_.forget();width_=height_=x_=y_=0;}
  static void deleted(void*event)noexcept {
   auto*self=static_cast<HomeMini*>(call<void*(*)(void*)>(lv_event_get_user_data)(event));
   if(self&&call<void*(*)(void*)>(lv_event_get_target)(event)==self->parent_){

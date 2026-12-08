@@ -8,7 +8,7 @@ static void ace_unit_tests(char**argv,Json&data,StubBackend&backend,Http&http,Po
   imported["filament_catalogue"]=Json::array({{{"name","Example PETG"},{"identity",{{"brand","Example"},{"material","PETG"},{"nozzle_temp",245},{"nozzle_temp_min",230},{"nozzle_temp_max",260}}}}});
   auto*parent=fake::make(fake::screen);StockAceFilaments view;view.mount(parent);view.update(imported,"",670,340);
   auto find=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->text==text)for(auto*p=n->parent;p;p=p->parent)if(p==parent)return n->parent;return static_cast<fake::Node*>(nullptr);};
-  fake::send(find("Head 1"),7);view.update(imported,"",670,340);fake::send(find("Edit"),7);view.update(imported,"",670,340);
+  fake::send(fake::head_icon(parent,0)->parent,7);view.update(imported,"",670,340);fake::send(find("Edit"),7);view.update(imported,"",670,340);
   fake::Node*profiles=nullptr;for(const auto&n:fake::nodes)if(n->live&&n->options=="Custom\nExample PETG")profiles=n.get();
   assert(profiles);fake::send(profiles,31);profiles->selected=1;fake::send(profiles,28);view.update(imported,"",670,340);
   assert(view.identity_ready());const auto draft=view.draft_identity();assert(draft["material"]=="PETG"&&draft["brand"]=="Example"&&draft["nozzle_temp"]==245&&draft["color"]=="#888888");
@@ -53,12 +53,9 @@ static void ace_unit_tests(char**argv,Json&data,StubBackend&backend,Http&http,Po
  fake::Node*slot_card=nullptr;
  for(const auto&node:fake::nodes)if(node->live&&node->text=="Slot 1"&&node->parent->parent->parent==pane){slot_card=node->parent;break;}
  assert(slot_card&&slot_card->opacity==255);
- bool stock_swatch=false;
- for(auto*child:slot_card->children)if(child->image=="stock-white-filament.bin"){
-  stock_swatch=true;assert(child->zoom_factor==256&&child->w==83&&child->h==83);
-  assert(child->tint_opa[0]==255&&!(child->flags&2));
- }
- assert(stock_swatch);
+ // A slot tile in its unit tray, filled with the filament colour.
+ assert(slot_card->w==FilamentTrays::tile_w(670)&&slot_card->h==FilamentTrays::tile_h&&(slot_card->flags&2));
+ assert(slot_card->background_opacity==255&&slot_card->background_color!=TileArt::empty_fill&&slot_card->parent->radius==12);
  // A status refresh during a press retains the card and every stable child.
  const auto stable_count=fake::nodes.size();auto*pressed_card=slot_card;
  fake::send(pressed_card,0);
@@ -377,13 +374,25 @@ fake::send(slot_card,7);assert(ace_action.empty());
  unsigned visible_slots=0,dimmed_slots=0;
  for(const auto&node:fake::nodes)if(node->live&&node->text.compare(0,5,"Slot ")==0&&node->parent->parent->parent==pane){++visible_slots;if(node->parent->opacity==100)++dimmed_slots;}
  assert(visible_slots==8&&dimmed_slots==3);
- // A slot openACE left at the hub says "Waiting at hub" on its card.
+ // A slot openACE holds at the hub shows only its head; an unassigned slot
+ // has no head path: the struck ring instead of a circled number. No tile
+ // says "at hub", "Head N" or "Detached".
  {
   auto hubbed=data;for(auto&source:hubbed["sources"])if(source.value("kind","")=="ace")source["at_hub"]=true;
   ace_view.update(hubbed,"h0",670,340);
-  bool shown=false;for(const auto&node:fake::nodes)if(node->live&&node->text=="Waiting at hub")shown=true;assert(shown);
+  auto card_text=[&](const std::string&text){for(const auto&node:fake::nodes)if(node->live&&node->text==text)return true;return false;};
+  unsigned assigned=0,unassigned=0;
+  for(const auto&source:hubbed["sources"])if(source.value("kind","")=="ace"){
+   const auto h=source.value("head","");
+   if(h.size()==2&&h[0]=='h'){++assigned;assert(fake::head_icon(pane,h[1]-'0'));}else ++unassigned;
+  }
+  assert(assigned>0);if(unassigned)assert(fake::head_icon(pane,-1));
+  assert(fake::head_words(pane)==0);
+  for(const auto&node:fake::nodes)assert(!node->live||node->text.find("at hub")==std::string::npos);
+  assert(ace_slot_target("Head 4",true)=="Head 4"&&ace_slot_target("",false)=="Detached");
   ace_view.update(data,"h0",670,340);
-  for(const auto&node:fake::nodes)assert(!node->live||node->text!="Waiting at hub");
+  for(const auto&node:fake::nodes)assert(!node->live||node->text.find("at hub")==std::string::npos);
+  for(const auto&source:data["sources"])if(source.value("kind","")=="ace"){const auto h=source.value("head","");if(h.size()==2&&h[0]=='h')assert(fake::head_icon(pane,h[1]-'0')&&!card_text(head_label(h)));}
   for(const auto&node:fake::nodes)if(node->live&&node->text=="Slot 1"&&node->parent->parent->parent==pane){slot_card=node->parent;break;}
  }
  fake::send(slot_card,7);
@@ -501,7 +510,9 @@ fake::send(slot_card,7);assert(ace_action.empty());
   assert(editor.adoption_name("Second unit"));editor.update(context,"h2",670,340);tap("ADOPT");
   assert(sends==1);
   context["units"].push_back({{"id","ace3"},{"label","C"},{"connected",false}});
-  const std::string detail="ACE C adopted; ACE C unavailable: device disconnected";
+  // openACE int-11 wording when the port is still being identified.
+  const std::string detail="ACE C adopted (ace3): C1 -> Head 3, C2 -> Head 3, C3 -> Head 3, C4 -> Head 3; "
+   "ACE C unavailable: waiting: another ACE is being identified on its USB connection";
   context["receipts"]["atomic-ticket"]={{"owner","openace"},{"session","ace"},{"action","adopt_atomic"},
    {"state","complete"},{"unit","ace3"},{"message",detail}};
   editor.update(context,"h2",670,340);
@@ -519,34 +530,6 @@ fake::send(slot_card,7);assert(ace_action.empty());
  ace_view.update(ack,"h0",670,340);assert(ace_view.adoption_operation()["state"]=="complete");
  assert(ace_view.unit_draft().value("id","")=="ace-new"&&adoption_submits==1&&ace_action.empty());
  ace_tap("CANCEL");ace_view.update(data,"h0",670,340);assert(pane->scroll==overview_scroll);
- // Native replacement reuses the unit review surface and requires exact,
- // durable identity readback. A changed device cannot be accepted by a stale tap.
- {
-  auto replacement=data;replacement["capabilities"]["accept_replacement"]=true;
-  const Json old_id={{"device","old-device"}},new_id={{"device","new-device"}};
-  auto&unit=replacement["units"][0];unit["accepted_identity"]=old_id;unit["observed_identity"]=new_id;unit["accept_context"]=std::string(64,'a');
-  unsigned submissions=0;
-  ace_view.adopt=[&](const Json&candidate,const Json&){++submissions;assert(candidate["action"]=="accept_replacement"&&candidate["expected_identity"]==new_id);return Receipt{"replacement-ticket","pending","Waiting for identity acceptance"};};
-  ace_view.update(replacement,"h0",670,340);ace_tap("Edit unit");ace_view.update(replacement,"h0",670,340);
-  ace_tap("Review replacement");ace_view.update(replacement,"h0",670,340);
-  bool identities=false;for(auto*node:pane->children)if(node->text=="Accepted: old-device\nObserved: new-device")identities=true;
-  assert(identities);
-  auto changed=replacement;changed["units"][0]["observed_identity"]["device"]="third-device";
-  ace_view.update(changed,"h0",670,340);ace_tap("ACCEPT");assert(submissions==0);
-  ace_view.update(replacement,"h0",670,340);ace_tap("ACCEPT");ace_tap("ACCEPT");assert(submissions==1);
-  replacement["receipts"]["replacement-ticket"]={{"owner","openace"},{"session",data["session"]},{"action","accept_replacement"},{"state","complete"}};
-  replacement["units"][0]["accepted_identity"]=new_id;replacement["units"][0]["observed_identity"]=nullptr;replacement["units"][0]["accept_context"]=nullptr;
-  replacement["unit_identity_persistence"]="failed";ace_view.update(replacement,"h0",670,340);assert(ace_view.adoption_unresolved());
-  replacement["unit_identity_persistence"]="saved";ace_view.update(replacement,"h0",670,340);assert(ace_view.adoption_operation()["state"]=="complete");
-  // Lost command replies may reconcile from later durable, exact readback.
-  Http wire;Port clock;wmp_openace::UiChannel c;Runtime runtime(wire,clock,c);
-  auto receipt=std::make_shared<wmp_openace::UiSnapshot>(wmp_openace::View{},0,wmp_openace::Delivery{},0,nullptr,std::string());receipt->delivery.ticket=7;receipt->delivery.outcome=wmp_openace::Delivery::Unknown;
-  receipt->delivery.status_generation=1;receipt->status_generation=2;
-  auto op=ace_view.adoption_operation();op["id"]="7";
-  RuntimeReceiptTest::reconcile(runtime,replacement,receipt,op);assert(replacement["receipts"]["7"]["state"]=="complete");
-  replacement["unit_identity_persistence"]="failed";RuntimeReceiptTest::reconcile(runtime,replacement,receipt,op);assert(replacement["receipts"]["7"]["state"]=="unknown");
-  assert(!ace_view.unit_draft().is_object());ace_view.update(data,"h0",670,340);
- }
  overview_scroll=pane->scroll;
  ace_action.clear();ace_tap("Dryer ?");ace_view.update(data,"h0",670,340);
  assert(ace_view.modal_active()&&pane->y==8);
@@ -608,6 +591,22 @@ fake::send(slot_card,7);assert(ace_action.empty());
   ace_tap("CLOSE");ace_view.update(drying,"h0",670,340);
   ace_tap("41%  02:05");ace_view.update(drying,"h0",670,340);
   assert(ace_view.modal_active());
+  // From one hour the countdown is h:mm; below it, mm:ss.
+  assert(StockAceFilaments::dryer_countdown({{"remaining_seconds",3600}})=="1:00");
+  assert(StockAceFilaments::dryer_countdown({{"remaining_seconds",7140}})=="1:59");
+  assert(StockAceFilaments::dryer_countdown({{"remaining_seconds",3599}})=="59:59");
+  dryer["remaining_seconds"]=7140;ace_view.update(drying,"h0",670,340);
+  assert(std::any_of(pane->children.begin(),pane->children.end(),[](const fake::Node*node){
+   return node->text=="1:59 left";}));
+  ace_tap("CLOSE");ace_view.update(drying,"h0",670,340);
+  ace_tap("41%  1:59");ace_view.update(drying,"h0",670,340);
+  assert(ace_view.modal_active());
+  dryer["remaining_seconds"]=3599;ace_view.update(drying,"h0",670,340);
+  assert(std::any_of(pane->children.begin(),pane->children.end(),[](const fake::Node*node){
+   return node->text=="59:59 left";}));
+  ace_tap("CLOSE");ace_view.update(drying,"h0",670,340);
+  ace_tap("41%  59:59");ace_view.update(drying,"h0",670,340);
+  assert(ace_view.modal_active());
   ace_view.dryer_policy_submit={};
   ace_view.dryer_submit={};ace_view.dryer_input={};ace_view.dryer_result={};
  }
@@ -630,6 +629,10 @@ fake::send(slot_card,7);assert(ace_action.empty());
  // Each slot keeps the unit dialog and offers four physical heads and an explicit Unassigned option.
  auto slot_dropdown=[&](unsigned index){unsigned n=0;for(auto*node:pane->children)if(node->options=="Head 1\nHead 2\nHead 3\nHead 4\nUnassigned"){if(n++==index)return node;}return static_cast<fake::Node*>(nullptr);};
  auto*third_slot=slot_dropdown(2);assert(third_slot&&third_slot->selected==1&&third_slot->border_width==3);
+ // The unit view is built from KeyedControls: head selectors and header actions.
+ assert(third_slot->kind=="dropdown"&&third_slot->h==KeyedControls::head_dropdown_height&&third_slot->background_color==0xff693c2cU);
+ for(const auto&node:fake::nodes)if(node->live&&node->text=="SAVE"&&node->parent->parent==pane)
+  assert(node->parent->h==KeyedControls::header_action_height&&node->text_alignment==2&&node->font_address==lv::theme::font_action);
  fake::send(third_slot,31);third_slot->selected=2;fake::send(third_slot,28);ace_view.update(data,"h0",670,340);
  assert(slot_dropdown(2)->selected==2&&ace_view.modal_active()&&pane->y==8);
  assert(slot_dropdown(0)->selected==1); // other slots retain quick assignment
@@ -691,25 +694,122 @@ fake::send(slot_card,7);assert(ace_action.empty());
  for(auto*node:pane->children)if(!(node->flags&1))for(auto*caption:node->children)assert(caption->text!="Refresh save result");
  assert(ace_action.empty());
 
- // The same stock-styled unit cards serve as a destination chooser.
+ // The print preview's source chooser (SlotTrays): one tray per unit, and
+ // one tap on a slot tile chooses its route and closes the chooser.
  Json picker_fixture;std::ifstream picker_input(argv[1]);picker_input>>picker_fixture;
  App picker_app(backend);picker_app.update(picker_fixture);picker_app.event("file:demo-file");picker_app.event("map:0");
- ace_view.picker_mode(true);ace_view.action=[&](const std::string&id){picker_app.event(id);};
- ace_view.update(picker_app.source_picker_state(),"",670,340);assert(pane->y==0);
- ace_tap("Slot 1");assert(!picker_app.source_picker_state()["picker_open"].get<bool>());
+ auto*chooser_content=fake::make(fake::screen);chooser_content->w=695;chooser_content->h=407;
+ SlotTrays chooser;assert(chooser.mount(chooser_content));
+ chooser.action=[&](const std::string&id){picker_app.event(id=="picker-close"?"close":id=="picker-back"?"source-picker-back":id);};
+ const auto chooser_row=[&]{return picker_app.preview_state()["rows"][0];};
+ const auto chooser_find=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->is_label&&n->text==text){for(auto*p=n->parent;p;p=p->parent)if(p==chooser_content)return n.get();}return static_cast<fake::Node*>(nullptr);};
+ const auto chooser_render=[&](bool editable){chooser.update(picker_app.source_picker_state(),chooser_row(),695,407,editable);};
+ chooser_render(true);assert(chooser_find("Choose filament")&&chooser_find("ACE 1")&&chooser_find("ACE 2"));
+ fake::send(static_cast<fake::Node*>(chooser.tile_of("ace-1:0")),7);assert(!picker_app.source_picker_state()["picker_open"].get<bool>());
  assert(picker_app.preview_state()["rows"][0]["route"]["id"]=="route-0-0");
  auto alias=picker_fixture["routes"][0];alias["id"]="alias-route";alias["label"]="T9 - same slot";picker_fixture["routes"].push_back(alias);
- picker_app.update(picker_fixture);picker_app.event("map:0");ace_view.update(picker_app.source_picker_state(),"",670,340);
- pane->scroll=72;ace_tap("Slot 1");ace_view.update(picker_app.source_picker_state(),"",670,340);assert(pane->scroll==0);
- ace_tap("Back to slots");ace_view.update(picker_app.source_picker_state(),"",670,340);assert(pane->scroll==72);
- ace_tap("Slot 1");ace_view.update(picker_app.source_picker_state(),"",670,340);
- assert(picker_app.source_picker_state()["picker_route_source"]=="ace-1:0");
- ace_tap("T9 - same slot");assert(picker_app.preview_state()["rows"][0]["route"]["id"]=="alias-route");
- // Stale choices cannot change the mapping and edit-unit actions are absent.
+ picker_app.update(picker_fixture);picker_app.event("map:0");chooser_render(true);
+ // The row's current source has the accent ring.
+ bool ringed=false;for(const auto&n:fake::nodes)if(n->live&&n->background_color==lv::theme::accent&&n->w==chooser.tile_width(695)+12)ringed=true;assert(ringed);
+ fake::send(static_cast<fake::Node*>(chooser.tile_of("ace-1:0")),7);chooser_render(true);
+ assert(picker_app.source_picker_state()["picker_route_source"]=="ace-1:0"&&chooser_find("Choose tool route"));
+ fake::send(chooser_find("Back to slots")->parent,7);chooser_render(true);
+ assert(picker_app.source_picker_state()["picker_route_source"]==""&&chooser_find("Choose filament"));
+ fake::send(static_cast<fake::Node*>(chooser.tile_of("ace-1:0")),7);chooser_render(true);
+ auto*alias_button=chooser_find("T9 - same slot");assert(alias_button&&alias_button->parent->h>=48);
+ fake::send(alias_button->parent,7);assert(picker_app.preview_state()["rows"][0]["route"]["id"]=="alias-route");
+ // Stale choices cannot change the mapping; CANCEL still closes.
  picker_app.event("map:0");picker_fixture["fresh"]=false;picker_app.update(picker_fixture);
- ace_view.update(picker_app.source_picker_state(),"",670,340);ace_tap("Slot 1");
+ chooser_render(false);fake::send(static_cast<fake::Node*>(chooser.tile_of("ace-1:0")),7);
  assert(picker_app.preview_state()["rows"][0]["route"]["id"]=="alias-route");
- ace_tap("CANCEL");assert(!picker_app.source_picker_state()["picker_open"].get<bool>());
+ auto*chooser_cancel=chooser_find("CANCEL");assert(chooser_cancel&&chooser_cancel->parent->h>=48);
+ fake::send(chooser_cancel->parent,7);assert(!picker_app.source_picker_state()["picker_open"].get<bool>());
+ fake::del(chooser_content);chooser.clear();
+ // Chooser tiles: the head the slot feeds (also at the hub); a detached slot
+ // leaves the head line empty; a tap on an unusable tile shows one reason
+ // line and chooses nothing.
+ {
+  Json pick={{"fresh",true},{"owner","openace"},{"picker_open",true},{"picker_row","0"},{"picker_editable",true},
+   {"units",Json::array({{{"id","u"},{"label","A"},{"name",""},{"connected",true}}})},
+   {"heads",Json::array({{{"id","h1"},{"loaded",{{"state","empty"}}}}})},
+   {"sources",Json::array({
+    {{"id","u:0"},{"kind","ace"},{"unit","u"},{"slot",0},{"label","A1"},{"head","h1"},{"at_hub",true},{"present",true},{"available",true},{"identity",{{"material","PLA"},{"color","#3060d0"}}}},
+    {{"id","u:1"},{"kind","ace"},{"unit","u"},{"slot",1},{"label","A2"},{"head",""},{"present",true},{"available",true},{"identity",{{"material","PETG"},{"color","#202020"}}}},
+    {{"id","u:2"},{"kind","ace"},{"unit","u"},{"slot",2},{"label","A3"},{"head",""},{"present",false},{"available",false},{"identity",{{"material","Unknown"}}}}})},
+   {"picker_choices",{{"u:0",Json::array({{{"id","r0"},{"source","u:0"}}})},{"u:1",Json::array()},{"u:2",Json::array()}}}};
+  const Json row={{"id","0"},{"sliced",{{"material","PLA"},{"color","#3060d0"}}},{"source",nullptr}};
+  auto*content=fake::make(fake::screen);content->w=670;content->h=400;
+  SlotTrays trays;assert(trays.mount(content));std::vector<std::string>chosen;trays.action=[&](const std::string&id){chosen.push_back(id);};
+  const auto render=[&]{trays.update(pick,row,670,400,true);};trays.redraw=render;render();
+  const auto texts=[&](const std::string&source){std::vector<std::string>out;for(auto*n:static_cast<fake::Node*>(trays.tile_of(source))->children)if(n->is_label)out.push_back(n->text);return out;};
+  // Slot id and head icon on one line, material below; no head words.
+  assert((texts("u:0")==std::vector<std::string>{"A1","PLA"}));
+  assert((texts("u:1")==std::vector<std::string>{"A2","PETG"}));
+  assert((texts("u:2")==std::vector<std::string>{"A3","/"}));
+  {auto*t0=static_cast<fake::Node*>(trays.tile_of("u:0"));auto*icon=fake::head_icon(t0,1);auto*id=t0->children[0];
+   assert(icon&&icon->w==35&&icon->y<id->y+id->h&&id->y<icon->y+icon->h&&icon->x>=id->x+id->w&&icon->x+icon->w<=t0->w);}
+  assert(fake::head_icon(static_cast<fake::Node*>(trays.tile_of("u:1")),-1)&&fake::head_icon(static_cast<fake::Node*>(trays.tile_of("u:2")),-1));
+  assert(fake::head_words(content)==0);
+  for(auto*tile:{trays.tile_of("u:0"),trays.tile_of("u:1")})assert(static_cast<fake::Node*>(tile)->h>=48&&static_cast<fake::Node*>(tile)->w>=48);
+  const auto reason=[&]{for(const auto&n:fake::nodes)if(n->live&&n->is_label&&n->y==SlotTrays::reason_y&&n->parent->parent==content)return n->text;return std::string("?");};
+  assert(reason().empty());
+  fake::send(static_cast<fake::Node*>(trays.tile_of("u:2")),7);assert(reason()=="A3 is empty."&&chosen.empty());
+  fake::send(static_cast<fake::Node*>(trays.tile_of("u:1")),7);assert(reason()=="A2 is not available for this filament."&&chosen.empty());
+  fake::send(static_cast<fake::Node*>(trays.tile_of("u:0")),7);assert((chosen==std::vector<std::string>{"choose:r0"}));
+  fake::del(content);trays.clear();
+ }
+ // Filament tab trays: tiles, footer row (dryer countdown, Edit unit), the
+ // slot menu as one row over the tiles, Remove under an unidentified unit.
+ {
+  Json trays={{"fresh",true},{"owner","openace"},{"session","s"},{"capabilities",{{"remove_unit",true}}},
+   {"units",Json::array({{{"id","u"},{"label","A"},{"name",""},{"connected",true}},{{"id","v"},{"label","B"},{"name",""},{"connected",true},{"unidentified",true}}})},
+   {"heads",Json::array({{{"id","h0"},{"loaded",{{"state","empty"}}}},{{"id","h1"},{"loaded",{{"state","empty"}}}}})},
+   {"sources",Json::array()},{"dryers",{{"u",{{"state","keeping"},{"humidity_percent",45},{"remaining_seconds",4800}}}}}};
+  for(int i=0;i<4;++i)trays["sources"].push_back({{"id","u:"+std::to_string(i)},{"kind","ace"},{"unit","u"},{"slot",i},{"label","A"+std::to_string(i+1)},
+   {"head",i==0?"h0":i==1?"h1":""},{"at_hub",i==1},{"present",i!=3},{"available",true},{"identity",{{"brand","Generic"},{"material","PLA"},{"color","#3060d0"}}}});
+  auto*parent=fake::make(fake::screen);StockAceFilaments tray_view;
+  tray_view.mount(parent);tray_view.update(trays,"",670,340);
+  const auto label=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->is_label&&n->text==text&&!(n->parent->flags&1)){for(auto*p=n->parent;p;p=p->parent)if(p==parent)return n.get();}return static_cast<fake::Node*>(nullptr);};
+  assert(label("Generic PLA")&&!label("at hub")&&label("Empty")&&label("ACE A")&&fake::head_words(parent)==0);
+  // Top line: slot id left, head icon right on the same row (the struck
+  // ring without a head); brand and material below; nothing about the hub.
+  const auto tile_of=[&](const std::string&slot){return label(slot)->parent;};
+  const auto in_tile=[&](fake::Node*tile,const std::string&text){for(auto*n:tile->children)if(n->is_label&&n->text==text)return n;return static_cast<fake::Node*>(nullptr);};
+  {auto*t=tile_of("A2");auto*id=in_tile(t,"A2");auto*head=fake::head_icon(t,1);auto*detail=in_tile(t,"Generic PLA");
+   assert(id&&head&&detail&&head->parent==t&&head->w==35&&head->h==35);
+   assert(head->y<id->y+id->h&&id->y<head->y+head->h&&head->x+head->w==t->w-8);
+   assert(detail->y>=head->y+head->h&&detail->y+detail->h<=t->h);}
+  {auto*t=tile_of("A3");auto*head=fake::head_icon(t,-1);assert(head&&head->parent==t&&head->x+head->w==t->w-8&&!fake::head_icon(t,0));}
+  {auto*t=tile_of("A1");assert(fake::head_icon(t,0)&&!fake::head_icon(t,1)&&!fake::head_icon(t,-1));}
+  auto*dryer=label("45%  1:20");assert(dryer&&dryer->parent->h==48);
+  bool orange=false;for(auto*n:dryer->parent->children)if(n->background_color==0xffffa52bU)orange=true;assert(orange);
+  auto*edit_unit=label("Edit unit");assert(edit_unit&&edit_unit->parent->h==48&&edit_unit->parent->y==dryer->parent->y);
+  auto*tile=label("A1")->parent;assert(tile->h==FilamentTrays::tile_h&&tile->parent->h==FilamentTrays::unit_h);
+  auto*remove=label("Remove");assert(remove&&remove->parent->h==48&&remove->parent->y>=tile->parent->y+FilamentTrays::unit_h);
+  fake::send(tile,7);tray_view.update(trays,"",670,340);
+  auto*edit=label("Edit");auto*cancel=label("Cancel");
+  assert(edit&&cancel&&edit->parent->h==48&&edit->parent->y==cancel->parent->y&&edit->parent->parent==cancel->parent->parent);
+  assert(edit->parent->parent->parent==tile->parent&&edit->parent->parent->w==FilamentTrays::tray_w(670)-2*FilamentTrays::pad);
+  // Units with no letter and no name (or the id as name): trays and the
+  // chooser name them by position, never by id.
+  {
+   auto plain=trays;plain["units"]=Json::array({{{"id","ace0"},{"name",""},{"connected",true}},{{"id","ace1"},{"name","ace1"},{"connected",true}}});
+   for(auto&src:plain["sources"]){src["unit"]="ace0";src["id"]="ace0:"+std::to_string(src.value("slot",0));src.erase("label");}
+   tray_view.update(plain,"",670,340);
+   assert(label("ACE 1"));
+   auto*chooser_parent=fake::make(fake::screen);SlotTrays chooser_trays;chooser_trays.mount(chooser_parent);
+   chooser_trays.update(plain,Json{{"id","0"},{"sliced",{{"material","PLA"},{"color","#ffffff"}}}},670,400,true);
+   bool named=false;
+   for(const auto&n:fake::nodes){if(!n->live||!n->is_label)continue;
+    bool under=false;for(auto*p=n.get();p;p=p->parent)if(p==parent||p==chooser_parent)under=true;
+    if(!under)continue;
+    for(char d='0';d<='9';++d)assert(n->text.find(std::string("ace")+d)==std::string::npos);
+    if(n->text=="ACE 2")named=true;}
+   assert(named);
+   fake::del(chooser_parent);chooser_trays.clear();
+  }
+  fake::del(parent);
+ }
  fake::del(ace_page);ace_view.update(data,"h0",670,340);
 
 
@@ -726,6 +826,9 @@ fake::send(slot_card,7);assert(ace_action.empty());
   auto*title=find_preparation("Preparing print");assert(title);
   auto*panel=title->parent;auto*overlay=close->parent->parent;
   assert(panel->parent==overlay&&panel->y==0&&title->y==0&&close->parent->y==0);
+  // The overlay is a bare PageShell on the tab pane: card background, the
+  // progress panel and the two actions only.
+  assert(overlay->background_color==lv::theme::card&&overlay->background_opacity==255&&overlay->children.size()==3);
   assert(panel->x+title->x+title->w<=stop->parent->x);
   assert(stop->parent->x+stop->parent->w<=close->parent->x);
   // STOP and CLOSE come from the shared ActionBar: 128x48, CLOSE rightmost.
@@ -782,6 +885,12 @@ fake::send(slot_card,7);assert(ace_action.empty());
   data["heads"][1].erase("loaded");assert(openace_activity_title(data,activity)=="Loading A2 into Head 2…");
   {auto unload=running;unload["operation"]["kind"]="unload";assert(openace_activity_title(data,openace_activity(status(unload,"standby")))=="Unloading Head 2…");}
   assert(openace_activity(status(retry,"standby")).value("phase","").find("attempt 2 of 5")!=std::string::npos);
+  {auto step=retry;step["operation"]["message"]="Feeding B1 to Head 2";step["operation"]["step"]="feed";
+   // Without the step_message feature the attempt count stays on the phase.
+   assert(openace_activity(status(step,"standby")).value("phase","").find("attempt 2 of 5")!=std::string::npos);
+   auto featured=status(step,"standby");featured["openace_step_message"]=true;
+   const auto shown=openace_activity(featured);
+   assert(shown.value("phase","")=="Feeding B1 to Head 2"&&shown.value("message","")=="Feeding B1 to Head 2");}
   {auto other=data;other["openace_progress"]["session"]="other";assert(openace_activity(other).is_null());}
   {auto own=running;own["operation"]["origin"]="runout_auto_load";assert(openace_activity(status(own,"printing")).is_null());}
   {auto resume=running;resume["operation"]["kind"]="resume";assert(openace_activity(status(resume,"paused")).is_null());}
@@ -810,11 +919,16 @@ fake::send(slot_card,7);assert(ace_action.empty());
   }
   fake::send(button("STOP"),7);
   assert(stops.size()==1&&stops[0].first=="fil-1795-7"&&!stops[0].second);
-  assert(find("STOPPING...")&&(button("STOPPING...")->state&128));
-  fake::send(button("STOPPING..."),7);assert(stops.size()==1); // Not offered again.
+  assert(find("STOPPING")&&(button("STOPPING")->state&128));
+  fake::send(button("STOPPING"),7);assert(stops.size()==1); // Not offered again.
   // A held stop (pull-back first) offers STOP NOW, which stops at once.
   auto held=running;held["operation"]["stopping"]=true;data=status(held,"standby");data["heads"][1].erase("loaded");
-  view.update(data,true,"");assert(find("STOP NOW")&&find("Stopping after the pull-back"));
+  view.update(data,true,"");assert(find("STOP NOW")&&find("Stopping after the pull-back")&&!find("Stopping after the tip"));
+  // During tip shaping openACE finishes the tip first (status contract, Stop row).
+  {auto tip=held;tip["operation"]["step"]="tip_shape";auto d=status(tip,"standby");d["heads"][1].erase("loaded");
+   view.update(d,true,"");assert(find("STOP NOW")&&find("Stopping after the tip")&&!find("Stopping after the pull-back"));
+   assert(openace_held_stop_text("tip_shape")=="Stopping after the tip"&&openace_held_stop_text("pull_back")=="Stopping after the pull-back"&&openace_held_stop_text("")=="Stopping after the pull-back");
+   view.update(data,true,"");}
   fake::send(button("STOP NOW"),7);assert(stops.size()==2&&stops[1].first=="fil-1795-7"&&stops[1].second);
   // Ended by the stop: the result message stays until DONE.
   auto stopped=running;stopped["operation"]["result"]="stopped";stopped["operation"]["message"]="Stopped from the printer screen.";
@@ -849,10 +963,43 @@ fake::send(slot_card,7);assert(ace_action.empty());
   assert(view.banner()&&find("Swapping Head 2 to A2…")&&find("Feed filament")&&button("STOP"));
   auto*card=button("STOP")->parent;assert(card->parent==fake::screen&&card->x==116&&card->y==172&&card->w==248&&card->h==198);
   assert(button("STOP")->h>=48);
+  // The card is a FormPage: the title and phase are wrapping notes, STOP its one action.
+  {auto*stop=button("STOP"),*title=find("Swapping Head 2 to A2…"),*phase=find("Feed filament");
+   assert(stop->x==10&&stop->y==142&&stop->w==228&&stop->h==48&&find("STOP")->font_address==MyriadPro_Bold_20);
+   assert(title->parent==card&&title->x==10&&title->y==8&&title->w==228&&title->label_long_mode==0&&title->text_color==0xfff4ba67U&&title->font_address==MyriadPro_Regular_16);
+   assert(phase->parent==card&&phase->x==10&&phase->y==58&&phase->w==228&&phase->text_color==lv::theme::text);
+   assert(card->children.size()==3&&card->children[0]==title&&card->children[1]==phase&&card->children[2]==stop&&card->background_color==lv::theme::card);}
   fake::send(button("STOP"),7);assert(stops.size()==3&&stops[2].first=="oa-268000-4"&&!stops[2].second);
   view.navigation("files_page");view.update(status(change,"printing"),true,"");assert(!view.active());
-  view.navigation("main_page");view.update(status(change,"printing"),true,"");assert(view.banner()&&find("STOPPING..."));
+  view.navigation("main_page");view.update(status(change,"printing"),true,"");assert(view.banner()&&find("STOPPING"));
   change["operation"]["result"]="complete";view.update(status(change,"printing"),true,"");assert(!view.active());
+  // An openACE resume redo: the print header's STOP ends the print, so the
+  // card keeps its status lines and offers no STOP of its own.
+  {
+   auto shown_stops=[&]{int n=0;for(const auto&node:fake::nodes)if(node->live&&node->text=="STOP"&&!(node->parent->flags&1))++n;return n;};
+   auto redo=running;redo["operation"]["id"]="oa-redo-1";
+   auto paused=status(redo,"paused");paused["openace_resuming"]="filament";
+   OpenAceActivity card;card.navigation("main_page");std::size_t stopped=0;
+   card.stop=[&](const std::string&,bool){++stopped;return true;};
+   card.update(paused,true,"");
+   assert(card.banner()&&find("Swapping Head 2 to A2…")&&find("Feed filament")&&shown_stops()==0);
+   {auto*hidden=card.active()?button("STOP"):nullptr;if(hidden){fake::send(hidden,7);assert(stopped==0);}}
+   // A failure still offers DONE.
+   redo["operation"]["result"]="failed";redo["operation"]["message"]="Filament did not reach Head 2.";
+   paused=status(redo,"paused");paused["openace_resuming"]="filament";card.update(paused,true,"");
+   assert(button("DONE")&&!(button("DONE")->flags&1));fake::send(button("DONE"),7);assert(!card.active());
+   // Outside a resume the card's STOP stays.
+   auto other=running;other["operation"]["id"]="oa-redo-2";
+   card.update(status(other,"paused"),true,"");assert(card.banner()&&shown_stops()==1);
+   other["operation"]["result"]="complete";card.update(status(other,"paused"),true,"");assert(!card.active());
+   // Started from Tools or Filament (a screen dialog followed it): its STOP stays.
+   auto own=running;own["operation"]["id"]="oa-redo-3";
+   paused=status(own,"paused");paused["openace_resuming"]="filament";
+   card.update(paused,true,"oa-redo-3");assert(!card.active());
+   card.update(paused,true,"");assert(card.banner()&&shown_stops()==1);
+   fake::send(button("STOP"),7);assert(stopped==1);
+   own["operation"]["result"]="complete";card.update(status(own,"paused"),true,"");assert(!card.active());
+  }
   // The runtime opens it from live status, with nothing started on the screen.
   {
    wmp_openace::UiChannel channel;Runtime runtime(http,port,channel);
@@ -862,6 +1009,37 @@ fake::send(slot_card,7);assert(ace_action.empty());
    live["openace_progress"]=complete;live["openace_progress"]["operation"]["id"]="fil-1795-7";
    RuntimeReceiptTest::publish(runtime,live);runtime.gui_step();
    assert(!RuntimeReceiptTest::activity_shown(runtime)&&!find("Loading A2 into Head 2…"));
+  }
+  // A refused openACE command: its message and DONE in the tab pane, not
+  // the stock WARNING popup; the same text is not shown twice.
+  {
+   const std::string refused="Head 2 could not be unloaded: clear the path, then try again.";
+   auto count=[&]{int n=0;for(const auto&node:fake::nodes)if(node->live&&node->text==refused)++n;return n;};
+   OpenAceActivity refusal;const auto pane=surface::tab_pane(fake::sys);
+   assert(refusal.refusal(pane,refused)&&refusal.refusal_active()&&count()==1&&button("DONE")&&!button("RESTART"));
+   {auto*root=button("DONE");while(root->parent&&root->parent!=fake::sys)root=root->parent;
+    assert(root->parent==fake::sys&&root->x==pane.x&&root->y==pane.y&&root->w==pane.w&&root->h==pane.h);}
+   assert(refusal.refusal(pane,refused)&&count()==1);
+   fake::send(button("DONE"),7);assert(!refusal.refusal_active()&&count()==0);
+   assert(!refusal.refusal(pane,""));
+   // Already shown as the activity's own result: not repeated.
+   auto ended=running;ended["operation"]["id"]="fil-77";
+   refusal.update(status(ended,"standby"),true,"");
+   ended["operation"]["result"]="failed";ended["operation"]["message"]=refused;
+   refusal.update(status(ended,"standby"),true,"");assert(refusal.active()&&count()==1);
+   assert(refusal.refusal(pane,refused)&&!refusal.refusal_active()&&count()==1);
+   fake::send(button("DONE"),7);assert(!refusal.active());
+   // Through the runtime: Klipper ready, the next GUI step shows it.
+   wmp_openace::UiChannel channel;Runtime runtime(http,port,channel);
+   auto live=status(complete,"standby");live["printer_state"]="ready";RuntimeReceiptTest::publish(runtime,live);
+   assert(runtime.openace_command_error(("!! openace: "+refused).c_str()));
+   assert(!runtime.openace_command_error("!! Move out of range: 0.000 400.000 0.000 [0.000]"));
+   runtime.gui_step();assert(count()==1&&button("DONE"));
+   fake::send(button("DONE"),7);assert(count()==0);
+   // Klipper shut down: the stock popup (with RESTART) keeps it.
+   live["printer_state"]="shutdown";live["fresh"]=false;RuntimeReceiptTest::publish(runtime,live);
+   assert(!runtime.openace_command_error(("!! openace: "+refused).c_str()));
+   runtime.gui_step();assert(count()==0);
   }
  }
 

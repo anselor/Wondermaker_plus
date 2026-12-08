@@ -12,6 +12,12 @@ struct RunningNowFacts {
  // vendor page holds a finished result, empty otherwise.
  std::string calibration;
  bool calibration_shown=false;     // the calibration page is on screen
+ // Guided nozzle scrub of the calibration run: "running", "attention"
+ // (waiting on the person) or "failed" (NozzleScrubCoordinator::running_now),
+ // empty otherwise. While it reports,
+ // its entry stands for the calibration run.
+ std::string scrub;
+ bool scrub_shown=false;           // the scrub is on screen
  std::string openace_shown;        // openACE operation whose result is on screen
  std::string procedure_shown;      // filament/toolhead receipt whose result is on screen
  // Procedure views report their own entries (report_procedure) in the same pass.
@@ -80,8 +86,13 @@ inline void report_running_now(RunningNow&r,const Json&data,const RunningNowFact
   if(state=="running"||state=="pending")r.running(key,label,icon);
   else if(state=="failed"||state=="unknown")r.failed(key,label,icon,f.procedure_shown==record.value("id",""));
  }
+ // The guided nozzle scrub of a calibration run.
+ if(f.scrub=="running")r.running("nozzle-scrub","Nozzle scrub",running_icon::calibration);
+ else if(f.scrub=="attention")r.attention("nozzle-scrub","Nozzle scrub",running_icon::calibration);
+ else if(f.scrub=="failed")r.failed("nozzle-scrub","Nozzle scrub",running_icon::calibration,f.scrub_shown);
  // A vendor calibration run (bed mesh, vibration, PID, offsets).
- if(f.calibration=="running")r.running("calibration","Calibration",running_icon::calibration);
+ if(!f.scrub.empty()){if(!f.calibration.empty())r.covered("calibration");}
+ else if(f.calibration=="running")r.running("calibration","Calibration",running_icon::calibration);
  else if(f.calibration=="result"){
   const auto attempt=data.value("calibration_attempt",Json::object());
   const bool failed=!data.value("calibration_failed","").empty()||(attempt.is_object()&&attempt.value("state","")=="failed");

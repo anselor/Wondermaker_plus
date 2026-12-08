@@ -149,10 +149,10 @@ def test_openace_startup_wait_and_mesh_have_stop_points():
 def test_startup_reports_actual_mesh_path(saved):
     profiles = {'default': {}} if saved else {}
     lines = render_start_print(printer_overrides={'bed_mesh': {'profiles': profiles}}, adaptive_mesh=False)
-    mode, stage = ('load', 'mesh_load') if saved else ('probe', 'mesh')
+    mode = 'load MESH_TEMP=55' if saved else 'none'  # a saved 'default' counts as a 55 C mesh
     assert '_WMP_PRINT_PREPARE_BEGIN CHAMBER=0.0 MESH=' + mode in lines
-    assert '_WMP_PRINT_STAGE PHASE=' + stage in lines
-    assert any(line.startswith('BED_MESH_CALIBRATE ') for line in lines) == (not saved)
+    assert '_WMP_PRINT_STAGE PHASE=mesh_load' in lines
+    assert not any(line.startswith('BED_MESH_CALIBRATE') for line in lines)
 
 
 def test_openace_resume_heat_waits_opt_in_to_print_stop():

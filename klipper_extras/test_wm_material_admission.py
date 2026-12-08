@@ -656,7 +656,7 @@ def test_fresh_filament_attempt_rechecks_current_state_without_replaying_history
     monkeypatch.setattr('wm_material.run_standalone_extrusion_sequence', lambda printer, script: calls.append(script))
     request = sequence_command(material)
     material.cmd_FILAMENT_SEQUENCE(request)
-    assert calls == ['G1 E55 F400', 'G1 E50 F400']
+    assert calls == ['G1 E80 F400', 'G1 E50 F400']
     assert material.filament_operation['state'] == 'complete'
 
 

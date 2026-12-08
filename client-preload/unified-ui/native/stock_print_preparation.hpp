@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "stock_progress_panel.hpp"
+#include "ui/progress_panel.hpp"
 #include "filament_progress_view.hpp"
-#include "stock_header_action.hpp"
+#include "ui/stock_header_action.hpp"
+#include "ui/page_shell.hpp"
 #include "ui/procedure_view.hpp"
 #include "ui/temp_field.hpp"
 #include <cstring>
@@ -41,13 +42,15 @@ inline Json print_preparation_view(const Json&data){
        if(!temperature.empty())detail="Nozzle"+temperature;
       }
      }
-     const auto operation_view=openace_operation_progress_view(operation);
+     const auto operation_view=openace_operation_progress_view(operation,data.value("openace_step_message",false));
      const auto motion=operation_view.value("heading","");
      if(!motion.empty())detail=motion;
      view["detail_steps"]=operation_view.at("steps");
      const auto attempt=operation.value("attempt",0),total=operation.value("of",0);
      if(attempt>1&&total>=attempt){
       head=operation.value("head",std::string());
+     }
+     if(attempt>1&&total>=attempt&&!operation_view.value("step_message",false)){
       if(!detail.empty())detail+=" · ";
       detail+="Attempt "+std::to_string(attempt)+" of "+std::to_string(total);
      }
@@ -109,7 +112,7 @@ inline Json print_preparation_view(const Json&data){
 class StockPrintPreparation {
  std::vector<void*> hidden_;
  void*card_=nullptr;
- StockProgressPanel progress_;ActionBar actions_;void*root_=nullptr;void*reopen_button_=nullptr;bool home_=false,stop_ready_=false;std::string closed_,stopped_,id_;
+ StockProgressPanel progress_;PageShell shell_;void*reopen_button_=nullptr;bool home_=false,stop_ready_=false,owns_=false;std::string closed_,stopped_,id_;
 public:
  std::function<void()> stop;
  std::function<bool()> stop_without_fresh_status;
@@ -117,27 +120,31 @@ public:
  void navigation(const char*name){
   home_=name&&std::strcmp(name,"main_page")==0;
   if(home_)closed_.clear(); // Home also reopens a dismissed preparation on the current page.
-  else close();
+  else{close();owns_=false;}
  }
+ // The live print's preparation is on screen, or was closed with VIEW
+ // PROGRESS offered. Its step list shows openACE's start-up load and its
+ // STOP ends the print, so no other openACE view opens for that load.
+ bool owns()const{return owns_;}
  void close(){
   remove_reopen_button();
-  progress_.close();actions_.clear();
-  if(stock_object_valid(root_))stock_function<void(*)(void*)>(lv_obj_del)(root_);
-  root_=nullptr;stop_ready_=false;restore_card_flags();card_=nullptr;
+  progress_.close();shell_.close();
+  stop_ready_=false;restore_card_flags();card_=nullptr;
  }
  bool hides(void*object)const{
-  return stock_object_valid(root_)&&std::find(hidden_.begin(),hidden_.end(),object)!=hidden_.end();
+  return shell_.active()&&std::find(hidden_.begin(),hidden_.end(),object)!=hidden_.end();
  }
  void before_stock_visibility_update(){
-  if(stock_object_valid(root_))restore_card_flags();
+  if(shell_.active())restore_card_flags();
  }
  void after_stock_visibility_update(){
-  if(stock_object_valid(root_)&&stock_object_valid(card_))hide_card();
+  if(shell_.active()&&stock_object_valid(card_))hide_card();
  }
  void update(const Json&data,void*stock_card=nullptr,void*resume_popup=nullptr){
   const auto preparation=data.value("print_preparation",Json::object());const auto id=preparation.value("id","");
   const auto mode=mode_of(data);
-  if(!home_||!mode.controlled()||!preparation.value("active",false)||id.empty()||id==stopped_){close();return;}
+  owns_=home_&&mode.controlled()&&preparation.value("active",false)&&!id.empty()&&id!=stopped_;
+  if(!owns_){close();return;}
   if(id==closed_){
    if(data.value("fresh",false)||data.value("display_fresh",false))show_reopen_button(stock_card);
    else remove_reopen_button();
@@ -145,47 +152,43 @@ public:
   }
   remove_reopen_button();
   if(!data.value("fresh",false)){
-   if(stock_object_valid(root_)&&id==id_&&data.value("display_fresh",false)){
+   if(shell_.active()&&id==id_&&data.value("display_fresh",false)){
     const bool available=stop_without_fresh_status&&stop_without_fresh_status();
     stop_ready_=available;show_actions();
    }else close();
    return;
   }
   const bool popup=stock_object_valid(resume_popup);
-  if(stock_object_valid(root_)&&((popup&&card_!=resume_popup)||(!popup&&card_&&card_!=stock_card)))close();
-  if(!stock_object_valid(root_)){
-   root_=nullptr;auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
+  if(shell_.active()&&((popup&&card_!=resume_popup)||(!popup&&card_&&card_!=stock_card)))close();
+  if(!shell_.active()){
+   auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);
    if(!stock_object_valid(screen))return;
-   const int width=stock_function<int(*)(void*)>(lv_obj_get_content_width)(screen);
-   const int height=stock_function<int(*)(void*)>(lv_obj_get_content_height)(screen);
-   if(width<600||height<360)return;
    if(popup)stock_card=resume_popup;
    const bool reuse=popup||(stock_object_valid(stock_card)
     &&stock_function<void*(*)(void*)>(lv_obj_get_parent)(stock_card)==screen);
-   const auto get_width=stock_function<int(*)(void*)>(lv_obj_get_content_width);
-   const auto get_height=stock_function<int(*)(void*)>(lv_obj_get_content_height);
-   const int view_width=reuse?get_width(stock_card):width-104;
-   const int view_height=reuse?get_height(stock_card):height-122;
+   // The stock card or popup it replaces, otherwise the tab pane.
+   surface::Area area;
+   if(reuse){
+    area.parent=stock_card;area.w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(stock_card);
+    area.h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(stock_card);
+   }else area=surface::tab_pane(screen);
+   const int view_width=area.w,view_height=area.h;
    if(view_width<480||view_height<200)return;
-   root_=stock_function<void*(*)(void*)>(lv_obj_create)(reuse?stock_card:screen);if(!root_)return;
-   stock_dialog_backdrop(root_);
-   stock_object_place(root_,reuse?0:90,reuse?0:110,view_width,view_height);
-   if(!reuse){
-    stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(root_,lv::theme::card,0);
-    stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(root_,255,0);
-   }
-   if(!lv::on_event<StockPrintPreparation,&StockPrintPreparation::deleted>(root_,33,this)){close();return;}
-   if(!progress_.attach(root_,0,0,view_width,view_height-2,MyriadPro_Regular_22)){close();return;}
-   // STOP and CLOSE share the title row, CLOSE rightmost.
-   actions_.attach(root_,view_width-14,0);
-   actions_.pressed=[this](const std::string&id){pressed(id);};
+   // A bare shell: the progress panel draws the title, steps and values;
+   // STOP and CLOSE share the title row, CLOSE rightmost. Over the stock
+   // card the shell stays transparent.
+   PageShell::Layout layout;layout.title=layout.rule=layout.body=false;
+   layout.opaque=!reuse;layout.bar_right=14;
+   if(!shell_.open(area.parent,area.x,area.y,view_width,view_height,layout)){close();return;}
+   if(!progress_.attach(shell_.root(),0,0,view_width,view_height-2,MyriadPro_Regular_22)){close();return;}
+   shell_.pressed=[this](const std::string&id){pressed(id);};
    if(reuse)card_=stock_card;
   }
   stop_ready_=true;show_actions();
-  if(!actions_.button("close")){close();return;}
+  if(!shell_.action("close")){close();return;}
   if(stock_object_valid(card_))hide_card();
   id_=id;auto view=print_preparation_view(data);
-  view["title_width"]=stock_function<int(*)(void*)>(lv_obj_get_content_width)(root_)-294;
+  view["title_width"]=stock_function<int(*)(void*)>(lv_obj_get_content_width)(shell_.root())-294;
   progress_.update(view);
  }
 private:
@@ -201,8 +204,13 @@ private:
   auto*parent=reuse?stock_card:screen;
   if(stock_object_valid(reopen_button_)&&parent_of(reopen_button_)==parent)return;
   remove_reopen_button();
-  // Leave the stock status at the left and its print actions at the right.
-  auto*button=stock_header_action(parent,"VIEW PROGRESS",reuse?150:240,reuse?0:110,170);
+  // Leave the stock status at the left and its print actions at the right,
+  // at the top of the stock card or of the tab pane.
+  surface::Area area;area.parent=parent;
+  if(!reuse)area=surface::tab_pane(screen);
+  // 180 px: "VIEW PROGRESS" in Bold 20 is 163 px; the caption box is 12 px
+  // narrower than the button (tests/test_button_caption_fit.py).
+  auto*button=stock_header_action(parent,"VIEW PROGRESS",area.x+150,area.y,180);
   if(!button)return;
   reopen_button_=button;
   const auto add_event=stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb);
@@ -220,7 +228,7 @@ private:
   const auto count=stock_function<unsigned(*)(void*)>(lv_obj_get_child_cnt)(card_);
   for(unsigned i=0;i<count;++i){
    auto*child=stock_function<void*(*)(void*,int)>(lv_obj_get_child)(card_,int(i));
-   if(child==root_||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(child,1))continue;
+   if(child==shell_.root()||stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(child,1))continue;
    if(std::find(hidden_.begin(),hidden_.end(),child)==hidden_.end())hidden_.push_back(child);
    stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(child,1);
   }
@@ -232,13 +240,10 @@ private:
   hidden_.clear();
  }
  void show_actions(){
-  actions_.set({ActionBar::Action("close","CLOSE"),ActionBar::Action("stop","STOP",stop_ready_)});
- }
- void deleted(void*event){
-  if(stock_function<void*(*)(void*)>(lv_event_get_target)(event)==root_)root_=nullptr;
+  shell_.actions({ActionBar::Action("close","CLOSE"),ActionBar::Action("stop","STOP",stop_ready_)});
  }
  void pressed(const std::string&id){
-  if(!stock_object_valid(root_))return;
+  if(!shell_.active())return;
   if(id=="stop"){if(!stop_ready_||!stop)return;stop();stopped_=id_;close();}
   else if(id=="close"){closed_=id_;close();}
  }

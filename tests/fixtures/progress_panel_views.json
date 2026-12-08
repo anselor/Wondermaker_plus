@@ -1,7 +1,7 @@
 [
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-1",
     "scrub_options": true,
     "view": {
@@ -36,15 +36,15 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-3",
     "scrub_options": false,
     "view": {
@@ -78,15 +78,15 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-4",
     "scrub_options": false,
     "view": {
@@ -120,15 +120,15 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-5",
     "scrub_options": false,
     "view": {
@@ -162,16 +162,16 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540,
+      "title_width": 430,
       "value": "127 / 160 °C"
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-6",
     "scrub_options": false,
     "view": {
@@ -205,15 +205,15 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-7",
     "scrub_options": false,
     "view": {
@@ -247,15 +247,15 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-8",
     "scrub_options": false,
     "view": {
@@ -289,15 +289,15 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-9",
     "scrub_options": false,
     "view": {
@@ -331,15 +331,15 @@
           "state": "pending"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-10",
     "scrub_options": false,
     "scrub_readings": [
@@ -396,27 +396,16 @@
           "state": "running"
         }
       ],
-      "steps_width": 200,
+      "steps_width": 180,
       "title": "Nozzle offset calibration",
-      "title_width": 540
+      "title_width": 430
     },
-    "width": 800
+    "width": 695
   },
   {
     "fit": true,
-    "height": 480,
+    "height": 357,
     "name": "scrub-state-11",
-    "option_texts": [
-      [
-        "Clean again",
-        "Scrub the flagged heads, then measure again."
-      ],
-      [
-        "Save anyway",
-        "Keep the offsets as measured."
-      ]
-    ],
-    "scrub_options": true,
     "scrub_reading_columns": 2,
     "scrub_readings": [
       [
@@ -441,10 +430,10 @@
       ]
     ],
     "view": {
-      "choices_height": 288,
+      "choices_height": 72,
       "decisions": true,
       "heading": "Heads 1, 2, 3 and 4 may not be clean",
-      "instruction": "Their measurements did not repeat, which usually means residue on the nozzle.",
+      "instruction": "Their measurements did not repeat, which usually means residue on the nozzle.\nClean again: Scrub the flagged heads, then measure again.\nSave anyway: Keep the offsets as measured.",
       "note": "",
       "steps": [
         {
@@ -472,11 +461,11 @@
           "state": "running"
         }
       ],
-      "steps_width": 200,
-      "title": "Nozzle offset calibration",
-      "title_width": 540
+      "steps_width": 180,
+      "title": "Offset calibration",
+      "title_width": 224
     },
-    "width": 800
+    "width": 695
   },
   {
     "name": "filament-heat-680x320",

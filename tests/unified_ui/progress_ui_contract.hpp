@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Uses the existing fake LVGL only for widgets. Python answers measure requests
 // by executing the factory lv_txt_get_size against its actual font data.
-#include "native/stock_option_row.hpp"
-#include "native/stock_header_action.hpp"
+#include "native/ui/option_row.hpp"
+#include "native/ui/stock_header_action.hpp"
 #include "native/stock_nozzle_scrub.hpp"
 static int progress_ui_contract(const char*path){
  using namespace wmp_ui;using namespace wmp_ui::native;

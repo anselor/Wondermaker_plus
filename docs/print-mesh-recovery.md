@@ -101,10 +101,12 @@ A bed mesh records height corrections across the plate. Tool offsets account for
 differences between heads. Both depend on which physical head established the
 print's reference.
 
-Fresh meshes, including full, bounded, and native adaptive probing, use the
-reserved `wmp_print` profile. A saved-default start loads `default` using physical
-T0, then copies it to `wmp_print`. Startup saves that copy before marking the print
-ready. Changing `default` later cannot silently replace the recovery mesh.
+Print-area meshes (slicer bounds or native adaptive probing) use the reserved
+`wmp_print` profile; a print start never probes the whole bed. A saved-default
+start loads `default` using physical T0, then copies it to `wmp_print`. Startup
+saves that copy before marking the print ready. Changing `default` later cannot
+silently replace the recovery mesh. A print started with no saved mesh and no
+print area runs without a mesh and is not saved for continuing later.
 
 `G29` selects physical T0 even if slicer T0 maps to another head. Normal default
 calibration/loading rejects a nonzero probing reference. Startup never overwrites

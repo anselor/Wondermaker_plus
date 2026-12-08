@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "../model.hpp"
+#include "klipper_error_text.hpp"
 namespace wmp_ui { namespace native {
 // GUI-thread state. A vendor worker's navigation request is not proof that its
 // queued commands succeeded. Only the backend's matching M400 acknowledgement
@@ -19,7 +20,7 @@ public:
  void observe(const Json&data){
   if(!started_||!data.value("fresh",false))return;
   auto error=data.value("calibration_failed","");
-  if(failure_.empty()&&!error.empty())failure_=error.substr(0,512);
+  if(failure_.empty()&&!error.empty())failure_=klipper_error_text(error).substr(0,512);
   if(failure_.empty()&&sent_&&!data.value("calibration_session","").empty()&&data.value("calibration_session","")!=session_)
    failure_="Printer restarted before calibration completion was confirmed.";
  }

@@ -26,6 +26,8 @@ inline void Runtime::update_running_now(const Json&data){
  facts.calibration=stock_calibration_reserved()?"running":
   *nozzle_scrub_vendor_data<const volatile std::uint32_t>(auto_checking_status)==14?"result":"";
  facts.calibration_shown=calibration_status_.result_shown();
+ facts.scrub=scrub_.running_now(&facts.scrub_shown);
+ running_scrub_=facts.scrub+(facts.scrub_shown?" shown":"");
  facts.openace_shown=openace_activity_.shown_result();
  facts.procedure_shown=filament_procedure_.shown_result();
  if(facts.openace_shown.empty())facts.openace_shown=facts.procedure_shown;
@@ -36,6 +38,9 @@ inline void Runtime::update_running_now(const Json&data){
   if(openace_activity_.operation().empty()||p.running_key!="openace:"+openace_activity_.operation())return;
   report_procedure(r,p,!openace_activity_.shown_result().empty());
  });
+ // Auto-preload: its load, and the heads holding filament.
+ facts.views.push_back([this](RunningNow&r){preload_.report(r);});
+ running_preload_=preload_.signature();
  report_running_now(running_now_,data,facts);
 }
 inline void Runtime::open_running(const std::string&key){
@@ -46,11 +51,17 @@ inline void Runtime::open_running(const std::string&key){
  }
  // A calibration run still out returns to its own page (e3ba166).
  if(key=="calibration"){if(calibration_run_open()&&stock_)stock_("auto_checking_page");return;}
+ // The scrub is shown on the calibration page: opened when it is not open,
+ // the next GUI tick builds the scrub there in its current stage.
+ if(key=="nozzle-scrub"){if(calibration_run_open()&&stock_&&!calibration_status_.page())stock_("auto_checking_page");return;}
+ // Auto-preload: the load's progress or result, else the held heads' pages.
+ if(key=="preload"||key=="preload-heads"){open_preload("");return;}
  const auto data_view=stock_snapshot();const auto&data=*data_view;
  const auto job=data.value("job",Json::object()).value("state","");
  if(key.compare(0,8,"openace:")==0){
-  // During a print its card is on the print page; otherwise the activity
-  // view opens over Filaments once no other dialog holds it back.
+  // During a print its card is on the print page, or the print preparation
+  // list shows it as a step; otherwise the activity view opens over
+  // Filaments once no other dialog holds it back.
   if(job=="printing"||job=="paused"){print_preparation_navigation("main_page");if(stock_)stock_("main_page");}
   else request(7);
   return;

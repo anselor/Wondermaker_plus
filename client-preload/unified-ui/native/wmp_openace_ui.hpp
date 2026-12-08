@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "../model.hpp"
+#include <cstdio>
+#include <mutex>
+#include <set>
 
 namespace wmp_ui { namespace native {
+// An unknown tools[].blocked code goes to the screen log once; the screen
+// shows plain words only.
+inline void log_unknown_blocked_code(const std::string&code){
+ static std::mutex mutex;static std::set<std::string> logged;
+ std::lock_guard<std::mutex>lock(mutex);
+ if(logged.size()<16&&logged.insert(code).second)std::fprintf(stderr,"WM+ openACE: unknown tool blocked code %s\n",Json(code).dump().c_str());
+}
 // Adapt the public v1 subscription to the current screen projection.
 inline Json openace_ui_projection(const Json& ui) {
  const auto session=ui.at("session").get<std::string>();
@@ -20,7 +30,10 @@ inline Json openace_ui_projection(const Json& ui) {
   {"default_tool_map",Json::object()},{"blocked_tools",Json::object()},
   {"unit_remove_unmap",remove_unmap},
   {"adopt_unit",std::find(features.begin(),features.end(),"adopt_unit")!=features.end()},
-  {"slot_position",std::find(features.begin(),features.end(),"slot_position")!=features.end()}};
+  {"slot_position",std::find(features.begin(),features.end(),"slot_position")!=features.end()},
+  {"step_message",std::find(features.begin(),features.end(),"step_message")!=features.end()},
+  {"start_hold",std::find(features.begin(),features.end(),"start_hold")!=features.end()},
+  {"preload",std::find(features.begin(),features.end(),"preload")!=features.end()}};
  const auto identity=[](const Json& row){
   auto result=row;
   result["nozzle_temp"]=row.at("temp");
@@ -42,6 +55,12 @@ inline Json openace_ui_projection(const Json& ui) {
   const auto id=unit.at("id").get<std::string>();
   ace["units"].push_back({{"id",id},{"name",unit.at("name")},{"slots",4}});
   if(unit.value("label",Json()).is_string())ace["units"].back()["label"]=unit.at("label");
+  // openACE unit-is-its-UID: no recorded identity (Remove offered), and the
+  // unit's current error in user words, or null.
+  if(unit.value("unidentified",Json()).is_boolean())ace["units"].back()["unidentified"]=unit.at("unidentified");
+  const auto error=unit.value("error",Json());
+  if(error.is_string()&&!error.get_ref<const std::string&>().empty()&&error.get_ref<const std::string&>().size()<=512)
+   ace["units"].back()["error"]=error;
   ace["devices"]["units"][id]={{"connected",unit.at("connected")}};
   Json presence={nullptr,nullptr,nullptr,nullptr};
   for(const auto&slot:unit.at("slots")){
@@ -82,16 +101,21 @@ inline Json openace_ui_projection(const Json& ui) {
    }
   }
  }
+ // tools[].blocked is one of three codes (openACE ui_status.py); the code
+ // travels in blocked_codes, its words in blocked_tools.
+ Json codes=Json::object();
  const auto map_tools=[&](const Json&tools){
-  Json routes=Json::object(),blocked=Json::object();
+  Json routes=Json::object(),blocked=Json::object();codes=Json::object();
   for(auto tool=tools.begin();tool!=tools.end();++tool){
    const auto&row=tool.value();
    routes[tool.key()]=destination(row.at("source").get<std::string>(),row.at("head").get<std::string>());
    if(row.contains("blocked")){
     const auto code=row.at("blocked").get<std::string>();
+    codes[tool.key()]=code;
     blocked[tool.key()]=code=="head_hand_loaded"?"Unload the hand-fed filament first.":
      code=="unit_disconnected"?"ACE unit is disconnected.":
      code=="slot_empty"?"ACE slot is empty.":"Tool is blocked.";
+    if(code!="head_hand_loaded"&&code!="unit_disconnected"&&code!="slot_empty")log_unknown_blocked_code(code);
    }
   }
   return std::make_pair(std::move(routes),std::move(blocked));
@@ -104,11 +128,19 @@ inline Json openace_ui_projection(const Json& ui) {
   ace["active_tool_map"]=std::move(active.first);
   ace["blocked_tools"]=std::move(active.second);
  }else ace["blocked_tools"]=std::move(configured.second);
+ ace["blocked_codes"]=std::move(codes);
  const auto retired=ui.value("retired_warnings",Json());
  if(retired.is_array()&&retired.size()<=8&&std::all_of(retired.begin(),retired.end(),[](const Json&warning){
   return warning.is_string()&&!warning.get_ref<const std::string&>().empty()
    &&warning.get_ref<const std::string&>().size()<=1024;
  }))ace["retired_warnings"]=retired;
+ // REL-02: a config notice is published on its own, also during a print,
+ // when it is never the attention. Only its words reach the screen.
+ const auto config_notice=ui.value("config_notice",Json());
+ if(config_notice.is_object()&&config_notice.value("message",Json()).is_string()&&
+    !config_notice.at("message").get_ref<const std::string&>().empty())
+  ace["config_notice"]={{"message",config_notice.at("message")},
+   {"detail",config_notice.value("detail",Json()).is_string()?config_notice.at("detail"):Json("")}};
  const auto& attention=ui.at("attention");
  if(attention.is_object()){
   ace["attention"]=attention;

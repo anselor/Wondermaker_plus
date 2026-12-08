@@ -17,7 +17,7 @@ class ProbeEditorFlow {
  }
  static bool settled(const std::string&action,const std::string&state){
   if(state=="failed"||state=="unknown")return true;
-  if(action=="BEGIN")return state=="editing"||state=="aborted"||state=="rejected";
+  if(action=="BEGIN"||action=="REPROBE")return state=="editing"||state=="aborted"||state=="rejected";
   if(action=="JOG")return state=="editing";
   if(action=="ACCEPT")return state=="accepted"||state=="aborted";
   if(action=="ABORT")return state=="aborted";
@@ -60,7 +60,7 @@ public:
   if(data.value("calibration_session","")!=session_){invalidated_=true;message_="Printer restarted; review the calibration result.";return;}
   const auto op=data.value("probe_editor",Json::object());
   if(!matches(op))return;
-  if(pending_&&action_=="BEGIN"&&op.value("state","")=="preparing"&&op.value("stop_protocol",0)==1)
+  if(pending_&&(action_=="BEGIN"||action_=="REPROBE")&&op.value("state","")=="preparing"&&op.value("stop_protocol",0)==1)
    preparation_observed_=true;
   if(action_=="REVIEW"||action_=="ACK"||action_=="RETAIN"){
    const auto r=op.value("save_review_result",Json::object());
@@ -82,6 +82,7 @@ public:
    if(action_=="ACCEPT"&&state=="aborted"&&message_.empty())
     message_="Probe position was not accepted. Start again and adjust Z below its starting position before ACCEPT.";
   }else if(pending_&&((action_=="BEGIN"&&(state=="preparing"||state=="stopping"))
+    ||(action_=="REPROBE"&&(state=="aborting"||state=="preparing"||state=="stopping"))
     ||(action_=="JOG"&&state=="jogging")||(action_=="ACCEPT"&&state=="accepting")
     ||(action_=="ABORT"&&state=="aborting")||(action_=="SAVE"&&state=="saving")
     ||(action_=="DISCARD"&&state=="discarding")||(action_=="KEEP"&&state=="keeping"))){
@@ -111,6 +112,10 @@ public:
   }else{
    if(!step.empty()&&action!="KEEP")return reject("Unexpected parameter for probe action="+rejection_value(action)+".");
    if(action=="ACCEPT"){if(state!="editing")return reject("Probe ACCEPT requires editing state; current="+rejection_value(state)+".");}
+   else if(action=="REPROBE"){
+    if(op.value("reprobe_protocol",0)!=1)return reject("This printer does not support Re-probe.");
+    if(state!="editing")return reject("Re-probe is available while adjusting Z; current="+rejection_value(state)+".");
+   }
    else if(action=="ABORT"){
     const bool cleanup=state=="failed"&&op.value("receipt_state","")=="preparation_failed"&&op.value("cleanup_available",false);
     if(!cleanup&&state!="editing"&&(state!="unknown"||op.value("receipt_state","")!="editing"))return reject("Probe ABORT unavailable: state="+rejection_value(state)+", receipt_state="+rejection_value(op.value("receipt_state",""))+", cleanup_available="+std::to_string(op.value("cleanup_available",false))+".");
@@ -127,6 +132,7 @@ public:
    else return reject("Unsupported probe action="+rejection_value(action)+".");
   }
   if(sequence_>=1000000000)return reject("Probe sequence limit reached: sequence="+std::to_string(sequence_)+".");
+  if(action=="REPROBE")preparation_observed_=false;
   ++sequence_;return command(action,token,step);
  }
  std::string review(const Json&data,const std::string&action,const std::string&token){
@@ -162,14 +168,14 @@ public:
  }
  std::string stop_reason(const Json&data)const{
   if(supported_owner(data)&&mode_of(data).openace())
-   return pending_&&action_=="BEGIN"&&preparation_observed_?
+   return pending_&&(action_=="BEGIN"||action_=="REPROBE")&&preparation_observed_?
     std::string():"No probe preparation is running.";
   const auto op=data.value("probe_editor",Json::object());
   if(!data.value("fresh",false))return "Probe STOP requires fresh status.";
   if(!mode_of(data).standalone())return "Probe STOP requires standalone ownership; current="+rejection_value(data.value("owner",""))+".";
   if(invalidated_)return "Probe STOP context was invalidated.";
   if(!pending_)return "No probe command is pending.";
-  if(action_!="BEGIN")return "Probe STOP requires pending BEGIN; action="+rejection_value(action_)+".";
+  if(action_!="BEGIN"&&action_!="REPROBE")return "Probe STOP requires a running preparation; action="+rejection_value(action_)+".";
   if(data.value("calibration_session","")!=session_)return "Probe STOP calibration session changed.";
   if(!matches(op))return "Probe STOP editor session or request changed.";
   if(op.value("sequence",-1LL)!=sequence_)return "Probe STOP sequence changed: expected="+std::to_string(sequence_)+", current="+std::to_string(op.value("sequence",-1LL))+".";

@@ -46,7 +46,7 @@ class ProbeEditorWorker {
  static Json binding(const Json&data){
   const auto op=data.value("probe_editor",Json::object());Json value=Json::object();
   for(const auto*key:{"owner","calibration_session","command_generation"})value[key]=data.value(key,Json());
-  for(const auto*key:{"available","session","request","state","sequence","token","binding_valid","receipt_state","config_conflict","save_review_protocol","save_retain_protocol","save_review_required","save_review_sequence","save_review_confirmable","save_review","save_review_result"})value["editor"][key]=op.value(key,Json());
+  for(const auto*key:{"available","session","request","state","sequence","token","binding_valid","receipt_state","reprobe_protocol","config_conflict","save_review_protocol","save_retain_protocol","save_review_required","save_review_sequence","save_review_confirmable","save_review","save_review_result"})value["editor"][key]=op.value(key,Json());
   return value;
  }
  bool fresh()const{return data_.value("fresh",false)&&Clock::now()-observed_<std::chrono::seconds(2);}
@@ -121,6 +121,8 @@ public:
   if(!fresh())return refuse("Probe action requires fresh status; maximum age_ms=2000.");
   const auto command=flow_.act(data_,action,step);
   if(command.empty())return refuse(flow_.message());
+  // Re-probe runs a new preparation; its Stop is a new request.
+  if(action=="REPROBE"){stop_request_=Json();stop_message_.clear();}
   return enqueue(command);
  }
  // Runtime calls this only while the editor is visible. Reuse a successful
@@ -146,7 +148,7 @@ public:
   Json actions=Json::object();
   // Ask a copy of the same controller used for dispatch. Rendering cannot
   // advance sequence state or enqueue a command.
-  for(const auto*action:{"JOG","ACCEPT","ABORT","SAVE","DISCARD","KEEP","REVIEW","ACK","RETAIN"}){
+  for(const auto*action:{"JOG","ACCEPT","ABORT","REPROBE","SAVE","DISCARD","KEEP","REVIEW","ACK","RETAIN"}){
    auto preview=flow_;
    const auto conflict=data_.value("probe_editor",Json::object()).value("config_conflict",Json());
    const auto review=conflict.is_object()?conflict.value("review",""):"";

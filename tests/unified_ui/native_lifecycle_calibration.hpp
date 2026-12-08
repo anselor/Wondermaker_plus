@@ -234,20 +234,36 @@ static void calibration_tests(Json&data,Http&http,Port&port){
               {"actions",{{"JOG",true},{"ACCEPT",true},{"ABORT",true},{"SAVE",false},{"DISCARD",false}}}};
   view.update(state);auto count=fake::nodes.size();auto*jog=text("-0.1")->parent;
   assert(text("Probe calibration")->parent->background_opacity==255);
-
-
-
-  for(const auto*name:{"CLOSE","ABORT","ACCEPT","DISCARD","SAVE"})assert(text(name)->parent->y==0);
+  {auto*panel=text("Probe calibration")->parent;assert(panel->x==90&&panel->y==110&&panel->w==695&&panel->h==357);} // the tab pane
+  // Every action is a finger-sized target; the header actions take the
+  // ActionBar default size on their own row below the title and fit the pane.
+  for(const auto*name:{"CLOSE","ABORT","ACCEPT","DISCARD","SAVE","PAPER GUIDE","+1","+0.1","+0.005","-1","-0.01","-0.005"})
+   assert(text(name)->parent->h>=lv::theme::min_touch);
+  {auto*title=text("Probe calibration");int left=695;
+   for(const auto*name:{"CLOSE","ABORT","ACCEPT","DISCARD","SAVE"}){
+    auto*b=text(name)->parent;
+    assert(b->y==StockProbeEditor::header_y&&b->w==ActionBar::default_width&&b->h==ActionBar::default_height);
+    assert(b->x>=0&&b->x+b->w<=695&&title->y+title->h<=b->y&&b->y+b->h<=StockProbeEditor::rule_y);left=std::min(left,b->x);
+   }
+   assert(left>=8&&title->x+title->w<=695);
+   auto*guide_button=text("PAPER GUIDE")->parent;
+   assert(guide_button->y==StockProbeEditor::body_y&&guide_button->x+guide_button->w<=695);
+   auto*raise=text("+1")->parent,*lower=text("-1")->parent,*body=text("Paper")->parent->parent;
+   assert(body->y==StockProbeEditor::body_y&&body->y+body->h<=raise->y&&raise->y+raise->h<lower->y&&lower->y+lower->h<=357);
+   auto*paper=text("Paper")->parent;assert(paper->y+paper->h<=body->h);}
+  // Header and jog rows are ActionBars: unavailable actions are disabled and muted.
+  assert((text("SAVE")->parent->state&128)&&text("SAVE")->text_color==lv::theme::muted&&text("SAVE")->font_address==MyriadPro_Bold_20);
+  assert(!(text("ACCEPT")->parent->state&128)&&text("ACCEPT")->text_color==lv::theme::text&&!(jog->state&128)&&jog->w>=lv::theme::min_touch);
   view.update(state);state["editor"]["z_position"]=1.4;view.update(state);
   state["editor"]["z_position"]=4.5018749949008825;view.update(state);
   assert(text("Adjust Z until paper drags lightly, then ACCEPT.\nZ: 4.502 mm"));
   assert(!text("1. Prepare")&&!text("Status: editing"));
   assert(fake::nodes.size()==count&&text("-0.1")->parent==jog&&actions.empty());
-  auto*guide=text("WHERE THE PAPER GOES")->parent;
+  auto*guide=text("PAPER GUIDE")->parent;
   auto*diagram=text("Paper")->parent;
   assert(diagram->flags&1);
   fake::send(guide,7);assert(text("HIDE GUIDE")&&!(diagram->flags&1)&&actions.empty());
-  fake::send(guide,7);assert(text("WHERE THE PAPER GOES")&&(diagram->flags&1)&&actions.empty());
+  fake::send(guide,7);assert(text("PAPER GUIDE")&&(diagram->flags&1)&&actions.empty());
   fake::send(jog,7);assert(actions==std::vector<std::string>{"JOG:-0.1"});
   fake::send(text("SAVE")->parent,7);assert(actions.size()==1);
   page->flags|=1;fake::send(jog,7);assert(actions.size()==1);page->flags&=~1U;
@@ -275,7 +291,7 @@ static void calibration_tests(Json&data,Http&http,Port&port){
   fake::Node*review_body=nullptr;
   for(auto&n:fake::nodes)if(n->live&&n->text.find("Recorded offset: 1.5 mm")!=std::string::npos)review_body=n.get();
   assert(review_body&&review_body->parent->flags&16&&review_body->parent->dir==12);
-  assert(review_body->parent->y==52&&review_body->parent->h==page->h-64);
+  assert(review_body->parent->y==StockProbeEditor::body_y&&review_body->parent->h==357-StockProbeEditor::body_y-12); // the tab pane's height
 
   review_body->parent->scroll=73;state["editor"]["error"]=std::string(512,'x');view.update(state);
   assert(review_body->parent->scroll==73&&fake::nodes.size()==count);
@@ -310,9 +326,75 @@ static void calibration_tests(Json&data,Http&http,Port&port){
   state["editor"]["state"]="aborted";state["actions"]={{"START",true}};view.update(state);
   assert(text("START")&&starts==1);fake::del(page);
  }
+ // Paper Z: Re-probe sends one command per tap and waits for its receipt; the
+ // gap above measured contact follows contact_gap; a refused jog shows Klipper's error once.
+ {
+  struct ProbeHttp:wmp_openace::HttpPort{
+   std::mutex m;std::vector<std::string> scripts;
+   std::string get(const std::string&)override{assert(false);return {};}
+   std::string post(const std::string&path,const std::string&body)override{
+    assert(path=="/printer/gcode/script");std::lock_guard<std::mutex>lock(m);
+    scripts.push_back(Json::parse(body).at("script").get<std::string>());return R"({"result":"ok"})";
+   }
+   std::vector<std::string> sent(){std::lock_guard<std::mutex>lock(m);return scripts;}
+  } http,stop;
+  ProbeEditorWorker worker(http,&stop);
+  StockProbeEditor view;auto*page=fake::make(fake::screen);
+  const auto settle=[&]{const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+   while(worker.result()["delivery_pending"].get<bool>()&&std::chrono::steady_clock::now()<end)std::this_thread::yield();
+   assert(worker.result()["delivery_pending"]==false);};
+  view.submit=[&](const std::string&a,const std::string&z){worker.act(a,z);settle();view.update(worker.result());};
+  view.created(page);
+  auto text=[&](const std::string&value){for(auto&n:fake::nodes)if(n->live&&n->text==value)for(auto*p=n->parent;p;p=p->parent)if(p==page)return n.get();return static_cast<fake::Node*>(nullptr);};
+  auto occurrences=[&](const std::string&part){std::size_t found=0;
+   for(auto&n:fake::nodes){
+    bool shown=false;for(auto*p=n->parent;n->live&&p&&!shown;p=p->parent)shown=p==page;
+    if(shown)for(auto at=n->text.find(part);at!=std::string::npos;at=n->text.find(part,at+1))++found;
+   }
+   return found;};
+  const std::string session(32,'a'),request(32,'b'),token(32,'c'),next(32,'d');
+  Json raw={{"protocol",1},{"session",session},{"request",""},{"state","idle"},{"error",""},{"sequence",-1},
+            {"binding_valid",true},{"stop_protocol",1},{"reprobe_protocol",1},{"z_position",nullptr}};
+  auto feed=[&]{
+   const Json d={{"fresh",true},{"owner","standalone"},{"calibration_session",session},{"command_generation",0},
+                 {"probe_editor",probe_editor_status(raw,session,true)}};
+   worker.observe(d);view.update(worker.result());};
+  feed();assert(worker.begin(request,true));settle();assert(http.sent().size()==1);
+  raw["request"]=request;raw["sequence"]=0;raw["state"]="editing";raw["token"]=token;raw["receipt_state"]="editing";
+  raw["z_position"]=0.245;raw["contact_gap"]=0.145;feed();
+  assert(occurrences("Gap above contact: 0.145 mm")==1&&text("RE-PROBE")&&!text("DISCARD"));
+  assert(text("RE-PROBE")->parent->y==StockProbeEditor::header_y&&text("RE-PROBE")->parent->h==ActionBar::default_height&&text("RE-PROBE")->parent->w==ActionBar::default_width);
+  raw["z_position"]=0.195;raw["contact_gap"]=0.095;feed();
+  assert(occurrences("Gap above contact: 0.095 mm")==1&&occurrences("Gap above contact")==1);
+  auto*reprobe=text("RE-PROBE")->parent;
+  fake::send(reprobe,7);auto sent=http.sent();
+  assert(sent.size()==2&&sent.back().find("SEQ=1 ACTION=REPROBE TOKEN="+token)!=std::string::npos);
+  fake::send(reprobe,7);assert(http.sent().size()==2); // no receipt yet: the second tap sends nothing
+  raw["sequence"]=1;raw["state"]="aborting";feed();fake::send(reprobe,7);assert(http.sent().size()==2);
+  raw["state"]="preparing";raw.erase("token");raw.erase("receipt_state");raw["z_position"]=nullptr;raw.erase("contact_gap");feed();
+  assert(occurrences("Gap above contact")==0&&text("STOP")&&!text("RE-PROBE"));
+  assert(worker.result()["actions"]["STOP"]==true&&worker.result()["actions"]["REPROBE"]==false);
+  raw["state"]="editing";raw["token"]=next;raw["receipt_state"]="editing";raw["z_position"]=1.0;raw["contact_gap"]=nullptr;feed();
+  assert(worker.result()["pending"]==false&&occurrences("Gap above contact")==0&&text("RE-PROBE"));
+  auto*jog=text("-1")->parent;fake::send(jog,7);sent=http.sent();
+  assert(sent.size()==3&&sent.back().find("SEQ=2 ACTION=JOG TOKEN="+next+" Z=-1")!=std::string::npos);
+  fake::send(text("RE-PROBE")->parent,7);assert(http.sent().size()==3); // disabled while the jog is pending
+  raw["state"]="jogging";feed();assert(!text("RE-PROBE"));fake::send(reprobe,7);assert(http.sent().size()==3);
+  const std::string refused="This move would go past measured contact. Use a smaller step or re-probe.";
+  raw["state"]="editing";raw["sequence"]=2;raw["action_refused"]=true;raw["error"]=refused;raw["contact_gap"]=0.5;feed();
+  assert(occurrences(refused)==1&&occurrences("Gap above contact: 0.500 mm")==1);
+  fake::send(text("RE-PROBE")->parent,7);sent=http.sent();
+  assert(sent.size()==4&&sent.back().find("SEQ=3 ACTION=REPROBE TOKEN="+next)!=std::string::npos);
+  // Without reprobe_protocol the slot stays a disabled DISCARD.
+  raw["sequence"]=3;raw["action_refused"]=false;raw["error"]="";raw.erase("reprobe_protocol");feed();
+  assert(text("DISCARD")&&!text("RE-PROBE")&&worker.result()["actions"]["REPROBE"]==false);
+  fake::send(text("DISCARD")->parent,7);assert(http.sent().size()==4&&stop.sent().empty());
+  fake::del(page);
+ }
  // Identification stages retain nodes, use the agreed colors and block stale taps.
  {
   StockIdentification view;auto*page=fake::make(fake::screen);unsigned submits=0,backs=0;
+  page->y=55;page->h=425; // The stock page below the status bar.
   view.submit=[&]{++submits;};view.back=[&]{++backs;};view.created(page);
   auto text=[&](const std::string&value){for(auto&n:fake::nodes)if(n->live&&n->text==value)for(auto*p=n->parent;p;p=p->parent)if(p==page)return n.get();return static_cast<fake::Node*>(nullptr);};
   Json state={{"fresh",true},{"identification",{{"steps",Json::array({{{"label","Prepare printer"},{"state","complete"}},{{"label","Identify Head 1"},{"state","active"}},{{"label","Dock head"},{"state","pending"}}})}}}};
@@ -322,13 +404,13 @@ static void calibration_tests(Json&data,Http&http,Port&port){
   assert(!text("3. Dock head")&&!text("Dock head"));
   assert(text("Extruder Setup")->parent->background_opacity==255);
   assert(text("Extruder Setup")->parent->y==55&&text("Extruder Setup")->parent->background_color==0xff3c3f41U);
-  assert(text("START")->text_color==0xffffffffU&&text("BACK")->text_color==0xffffffffU);
+  assert(text("START")->text_color==lv::theme::muted&&(text("START")->parent->state&128)&&text("BACK")->text_color==lv::theme::text);
   auto count=fake::nodes.size();view.update(state,"Identifying heads",false,false);assert(fake::nodes.size()==count);
   fake::send(text("START")->parent,7);assert(submits==0);
   view.update(state,"Complete",true,true);fake::send(text("RESTART")->parent,7);assert(submits==1);
   page->flags|=1;fake::send(text("RESTART")->parent,7);assert(submits==1);page->flags&=~1U;
   state["fresh"]=false;view.update(state,"Status unavailable",false,false);
-  assert(text("Identify Head 1")->text_color==0xffffffffU);
+  assert(text("Identify Head 1")->text_color==lv::theme::text);
   fake::send(text("START")->parent,7);assert(submits==1);
   fake::send(text("BACK")->parent,7);assert(backs==1);
   view.update(state,"Awaiting restart",false,false,false);assert(text("BACK")->parent->flags&1);
@@ -607,6 +689,46 @@ static void guide_calibration_tests(Json&data){
   view.created(nullptr);assert(stock_ok->opacity==255&&(stock_ok->flags&2)&&!(stock_ok->flags&1));
   fake::del(page);
  }
+ // PID and bed mesh save-restart: the vendor worker can return after the
+ // reconnect. Once the body reports the saved result, the header action is
+ // DONE on every update and BACK never returns.
+ for(const auto*kind:{"pid","mesh"}){
+  StockCalibrationStatus view;auto*page=fake::make(fake::screen);
+  auto*card=fake::make(page);card->w=695;card->h=357;
+  auto*factory_title=static_cast<fake::Node*>(fake::make_label(card));
+  const std::string session(32,'a'),next(32,'b'),request(32,'c');
+  view.created(page,false,factory_title);view.begin(session,request);
+  bool final_seen=false;
+  auto check=[&](const Json&state){
+   view.update(state);
+   bool final_text=false;std::vector<std::string> actions;
+   for(const auto&n:fake::nodes){
+    bool under=false;
+    for(auto*p=n->parent;n->live&&p;p=p->parent)if(p==page){under=true;break;}
+    if(!under)continue;
+    if(n->text.find("Calibration settings saved.")!=std::string::npos||n->text.find("Klipper... Done.")!=std::string::npos)final_text=true;
+    if(n->text=="DONE"||n->text=="BACK"||n->text=="CANCEL")actions.push_back(n->text);
+   }
+   final_seen=final_seen||final_text;
+   if(final_text)assert(actions==std::vector<std::string>{"DONE"});
+   if(final_seen)assert(std::find(actions.begin(),actions.end(),"BACK")==actions.end());
+  };
+  Json attempt={{"protocol",1},{"session",session},{"request",request},{"state","complete"},{"error",""}};
+  if(std::string(kind)=="pid")attempt["checkpoints"]=Json::array({{{"type","pid:extruder"},{"state","saved"},{"sequence",0},{"sha256",std::string(64,'a')}}});
+  Json state={{"fresh",true},{"calibration_session",session},{"calibration_failed",""},{"maintenance_worker_returned",false},
+   {"calibration_attempt",calibration_attempt_result(attempt)}};
+  check(state);
+  state["maintenance_save_requested"]=true;
+  state["calibration_save_result"]={{"protocol",1},{"session",session},{"request",request},{"state","pending"},{"error",""}};
+  check(state);state["calibration_save_result"]["state"]="saved";check(state);
+  state["fresh"]=false;state["maintenance_save_requested"]=false;check(state); // Klipper restarting
+  state={{"fresh",true},{"calibration_session",next},{"calibration_failed",""},{"maintenance_worker_returned",false},
+   {"calibration_attempt",Json::object()},{"calibration_save_result",calibration_save_result(
+    Json{{"protocol",1},{"state","unconfirmed"},{"session",""},{"request",""},{"error",""}})}};
+  check(state);check(state);assert(final_seen);
+  state["maintenance_worker_returned"]=true;check(state);check(state);
+  fake::del(page);
+ }
  // The vendor OK shown after the panel opened stays hidden under it, and a
  // user's stop that left the axes unhomed reads as a plain stop.
  {
@@ -623,6 +745,9 @@ static void guide_calibration_tests(Json&data){
   view.update(state);
   auto*result=find("Calibration stopped.");
   assert(result&&result->text=="Calibration stopped. Home the axes before the next run."&&find("DONE"));
+  // Over the vendor card the panel is an untitled, transparent FormPage.
+  auto*panel=find("DONE")->parent->parent;
+  assert(panel->parent==card&&panel->background_opacity==0&&panel->x==0&&panel->y==0&&panel->children.front()->h==1);
   stock_ok->flags&=~1U; // the vendor worker returned and showed OK
   view.update(state);assert((stock_ok->flags&1)&&find("DONE"));
   state["calibration_attempt"]["cancel_cleanup"]["error"]="Coupling fault unresolved; automatic park skipped";view.update(state);
@@ -634,14 +759,22 @@ static void guide_calibration_tests(Json&data){
  // stock success ticks by dismissal. DONE only navigates; it sends no commands.
  {
   StockCalibrationStatus view;auto*page=fake::make(fake::screen);unsigned backs=0;
+  page->y=55;page->h=425; // The stock page below the status bar; no content panel object.
   view.back=[&]{++backs;};view.created(page);
   auto text=[&](const std::string&prefix){for(auto&n:fake::nodes)if(n->live&&n->text.find(prefix)==0)for(auto*p=n->parent;p;p=p->parent)if(p==page)return n.get();return static_cast<fake::Node*>(nullptr);};
   Json state={{"fresh",true},{"calibration_session","cal-one"},{"calibration_failed",""}};
   view.update(state);assert(page->children.empty());
   state["calibration_failed"]="PID failed";view.update(state);
   assert(text("Calibration stopped.")&&text("DONE"));auto*panel=page->children.front();
-  assert(panel->background_opacity==255&&panel->x==90&&panel->y==55&&panel->w==700&&panel->h==415
+  assert(panel->background_opacity==255&&panel->x==90&&panel->y==55&&panel->w==695&&panel->h==357
     &&panel->background_color==0xff3c3f43U);
+  // The panel is a FormPage: white Regular 22 title, rule at y 40 and the
+  // action a 120x40 ActionBar target at the right of the header.
+  auto*panel_title=panel->children.front();
+  assert(panel_title->text=="Calibration"&&panel_title->text_color==0xffffffffU&&panel_title->font_address==MyriadPro_Bold_24
+    &&panel_title->x==12&&panel_title->y==8&&panel_title->w==695-160&&panel_title->h==30);
+  assert(panel->children[1]->h==1&&panel->children[1]->y==40&&panel->children[1]->w==695-24&&panel->children[1]->background_color==0xff606060U);
+  auto*done=text("DONE")->parent;assert(done->parent==panel&&done->w==120&&done->h==40&&done->x==695-12-120&&done->y==0);
   auto count=fake::nodes.size();view.update(state);assert(fake::nodes.size()==count);
   fake::send(text("DONE")->parent,7);assert(backs==1&&text("Calibration stopped."));
   state["fresh"]=false;state["calibration_failed"]="";view.update(state);assert(text("Calibration stopped."));
@@ -911,4 +1044,56 @@ static void calibration_reopen_tests(){
  page->y=0;view.created(page,false,vendor());view.begin(session,request);
  view.update(state);assert(find(page,"CANCEL"));
  fake::del(page);
+}
+// Maintenance Extruder Offsets cancelled while homing, then started again.
+// The backend publishes park "held" for a calibration stopped under openACE
+// ownership (wmp_calibration_cleanup.py). Once that cleanup is complete, a new
+// START is admitted in Rapid and in Accurate mode (Prepare, then CONFIRM);
+// until then it is held.
+static void cancelled_calibration_restarts_after_held_cleanup(const Json&data){
+ for(const bool accurate:{false,true}){
+  struct CancelHttp:wmp_openace::HttpPort{
+   std::atomic<unsigned>calls{0};
+   std::string get(const std::string&)override{assert(false);return {};}
+   std::string post(const std::string&path,const std::string&)override{
+    assert(path=="/printer/wmp/calibration/cancel");calls.fetch_add(1);return R"({"result":{"state":"requested"}})";
+   }
+  } cancel;
+  ScrubRun t(data,1,{{0,0,0,1}},4);t.r.enable_calibration_cancel(cancel);
+  t.ready["calibration_cancel_protocol"]=2;t.ready["calibration_attempt"]=Json::object();t.status();
+  // Rapid START; the worker sends its G28 and Cancel is pressed while homing.
+  fake::send(t.start,7);assert(ScrubRun::delegated()==1&&t.r.stock_calibration_reserved());
+  const auto first=t.request();
+  t.r.run_stock_calibration_worker([&]{
+   wmp_openace::forward_stock_command(offset_home,"G28");
+   assert(t.r.request_calibration_cancel());
+   assert(test_wait([&]{return cancel.calls.load()!=0;}));
+  });
+  assert(!t.r.stock_calibration_reserved()&&ScrubRun::sent().size()==1);
+  Json attempt={{"protocol",1},{"session",std::string(32,'a')},{"request",first},{"operation","calibration"},
+   {"state","failed"},{"error","Calibration cancellation requested; stopped after G28"},{"cancel_requested",true},
+   {"cancel_phase","after G28"},{"executed",true},{"next",1},
+   {"cancel_cleanup",{{"state","running"},{"offsets","not_needed"},{"park","not_attempted"},{"error",""}}}};
+  t.ready["calibration_attempt"]=calibration_attempt_result(attempt);t.status();t.r.gui_step();
+  // Cleanup not yet confirmed: START is held.
+  fake::send(t.start,7);
+  assert(ScrubRun::delegated()==1&&!t.panel()&&t.request()==first);
+  assert(t.r.stock_maintenance_reason()=="Waiting for calibration cancellation to be confirmed.");
+  t.r.gui_step();RuntimeReceiptTest::close_maintenance_notice(t.r);t.r.leave_stock_calibration();
+  attempt["cancel_cleanup"]={{"state","complete"},{"offsets","not_needed"},{"park","held"},{"error",""}};
+  t.ready["calibration_attempt"]=calibration_attempt_result(attempt);t.status();t.r.gui_step();
+  assert(t.r.stock_maintenance_reason().empty());
+  if(!accurate){
+   fake::send(t.start,7);
+   assert(ScrubRun::delegated()==2&&t.r.stock_calibration_reserved()&&t.request()!=first);
+   continue;
+  }
+  // BACK, Accurate mode, START: Prepare is offered, CONFIRM admits the run.
+  RuntimeReceiptTest::scrub_vendor(t.r,0,{{0,0,0,1}},4);
+  fake::send(t.start,7);
+  assert(ScrubRun::delegated()==1&&t.label("How will the nozzles be cleaned?"));
+  t.tap("CONFIRM");t.r.gui_step();
+  assert(ScrubRun::delegated()==2&&t.r.stock_calibration_reserved()&&t.request()!=first);
+  assert(RuntimeReceiptTest::scrub_rapid(t.r)==1&&t.state()==ScrubState::StockChecks);
+ }
 }

@@ -143,13 +143,22 @@ def material_family(identity):
     return re.split(r"[\s-]+", name, maxsplit=1)[0]
 
 
+def purge_base_type(identity):
+    """The material test of openACE purge-rule v2 (PURGE-04): upper case, split
+    on whitespace and '+', first word; empty or "Unknown" is no material."""
+    name = (identity or {}).get("material")
+    words = name.upper().replace("+", " ").split() if isinstance(name, str) else []
+    return None if not words or words[0] == "UNKNOWN" else words[0]
+
+
 def cross_family_purge(identity, previous):
-    # Unknown residue cannot establish that a same-family purge is sufficient.
-    incoming = material_family(identity)
+    # Same test as openACE so hand-fed and openACE loads purge alike. Unknown
+    # residue cannot establish that a same-material purge is sufficient.
+    incoming = purge_base_type(identity)
     if not incoming or not previous or previous.get("unknown_residue"):
         return True
     residual = previous.get("materials", [])
-    return not residual or any(material_family(old) != incoming for old in residual)
+    return not residual or any(purge_base_type(old) != incoming for old in residual)
 
 
 def transition_temperature(identity, previous, default_target):
@@ -191,6 +200,50 @@ def transition_temperature(identity, previous, default_target):
     return target, ("Material transition: %g C within the shared %g–%g C range." % (target, low, high)) + defaults_note + unknown_note
 
 
+
+
+# Cool-down purge after a hotter, unrelated residue (owner spec 2026-11-30):
+# purge at the hot start, then set the new material's top temperature and keep
+# extruding small chunks until the nozzle is near it, then finish there.
+COOL_DOWN_PURGE = {'hot_mm': 45., 'chunk_mm': 5., 'feedrate': 180., 'within': 5.,
+                   'max_mm': 100., 'final_mm': 18.}
+
+
+def material_transition(identity, previous, default_target):
+    """Load temperature and optional cool-down purge for the nozzle's residue.
+
+    Same family or unknown history: transition_temperature, unchanged.
+    Different family with overlapping ranges: the middle of the overlap.
+    No overlap: start at the hotter material's lowest temperature; when that is
+    above the new material's range, cool to its highest while purging.
+    """
+    if previous is None or not cross_family_purge(identity, previous) or not previous.get("materials"):
+        target, note = transition_temperature(identity, previous, default_target)
+        return {"target": target, "note": note, "ramp": None}
+    try:
+        new_low, new_high, _ = material_temperature_range(identity)
+        old = [material_temperature_range(item)[:2] for item in previous["materials"]]
+    except (KeyError, ValueError):
+        target, note = transition_temperature(identity, previous, default_target)
+        return {"target": target, "note": note, "ramp": None}
+    unknown_note = " Additional previous residue is unknown." if previous.get("unknown_residue") else ""
+    names = ", ".join(sorted({str(item.get("material", "")) for item in previous["materials"]}))
+    low = max([new_low] + [r[0] for r in old])
+    high = min([new_high] + [r[1] for r in old])
+    if low <= high:
+        target = int(round((low + high) / 2.))
+        return {"target": target, "ramp": None,
+                "note": "Changing from %s: loading at %g C, the middle of the shared %g–%g C range."
+                        % (names, target, low, high) + unknown_note}
+    if low <= new_high:
+        # The incoming material is the hotter one: its own lowest temperature
+        # also melts the old residue.
+        return {"target": low, "ramp": None,
+                "note": "Changing from %s: loading at %g C." % (names, low) + unknown_note}
+    ramp = dict(COOL_DOWN_PURGE, to=new_high)
+    return {"target": low, "ramp": ramp,
+            "note": ("Changing from %s: purging at %g C, then cooling to %g C while still purging."
+                     % (names, low, new_high)) + unknown_note}
 
 
 class FilamentCancelled(Exception):

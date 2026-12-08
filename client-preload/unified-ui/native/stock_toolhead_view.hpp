@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "wmp_openace_labels.hpp"
-#include "button_caption.hpp"
+#include "ui/filament_tile.hpp"
+#include "ui/control_set.hpp"
 #include "ui/temp_field.hpp"
 #include "ui/head_tabs.hpp"
 #include "ui/jog_pad.hpp"
 #include "stock_api.hpp"
-#include "filament_appearance.hpp"
-#include "stock_dialog_backdrop.hpp"
 #include "../model.hpp"
-#include <list>
-#include <map>
 namespace wmp_ui { namespace native {
 // Missing Toolhead controls live directly inside the stock content object.
 // The stock page/card objects, navigation and refresh lifecycle remain owners.
@@ -18,9 +15,16 @@ class StockToolheadView {
 public:
  std::function<void(const std::string&)> action;
  std::function<void(unsigned)> select_head;
+ // A plain refusal for the hint line ("Edit A1 on the Filament tab.").
+ std::function<void(const std::string&)> refused;
+ StockToolheadView(){controls_.pressed=[this](const std::string&id){pressed(id);};}
+ StockToolheadView(const StockToolheadView&)=delete;
+ StockToolheadView&operator=(const StockToolheadView&)=delete;
  bool edit_allowed()const{return edit_allowed_;}
  void head_count(unsigned count){head_count_=count;}
- void mount(void*content){if(content_!=content){content_=content;objects_.clear();}}
+ void mount(void*content){if(controls_.content()!=content){tile_tree_.clear();tile_=nullptr;}controls_.mount(content);}
+ // Layout of the Filament content (670 x 340): tile column, Retract/Extrude.
+ static constexpr int tile_y=86,tile_w=180,tile_h=128,feed_w=138,feed_h=92;
  static std::string mounting_for(const Json&data,unsigned head){
   if(!data.value("fresh",false))return "Attachment unknown";
   unsigned count=0;std::string mounting;
@@ -42,69 +46,44 @@ public:
   }
   return Json::object();
  }
- void update(const Json&data,unsigned head,int step,int /*target*/,int width,int height){
-  if(!content_)return;
-  HeadTabs::build(*this,head_count_,head,width,[&data](unsigned i){return mounting_for(data,i)=="Mounted";});
-  const int right=width-146;
-  const int middle=right-220;
+ void update(const Json&data,unsigned head,int step,int /*target*/,int width,int /*height*/){
+  if(!controls_.content())return;
+  HeadTabs::build(controls_,head_count_,head,width,[&data](unsigned i){return mounting_for(data,i)=="Mounted";});
+  // Columns: filament tile and its buttons (12..192), step/temperature/
+  // nozzle (208..), Retract/Extrude (feed_w wide at the right).
+  const int right=width-12-feed_w;
+  const int middle=right-8-208;
   const bool filament_held=filament_service_blocked(data);
-  JogPad::step_row(*this,step,208,80,middle,filament_held,filament_service_summary(data));
+  JogPad::step_row(controls_,step,208,tile_y,middle,filament_held,filament_service_summary(data));
   Json selected;
   for(const auto&h:data.value("heads",Json::array()))if(h.value("id","")=="h"+std::to_string(head))selected=h;
   auto loaded=selected.is_object()?selected.value("loaded",Json::object()):Json::object();
-  auto identity=identity_for(data,head);
-  bool is_loaded=loaded.value("state","")=="loaded";
-  const bool is_empty=loaded.value("state","")=="empty";
-  const auto colour=identity_display_text(identity,"color","");
-  const bool colour_known=colour.size()==7&&colour[0]=='#'&&colour.substr(1).find_first_not_of("0123456789abcdefABCDEF")==std::string::npos;
-  label("empty-colour","",36,94,64,64);
-  auto*circle=objects_.at("empty-colour").first;
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_radius)(circle,32,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_border_width)(circle,2,0);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_border_color)(circle,0xff999999U,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(circle,0,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_text_align)(circle,1,0);
-  // Filament part-way in the tube shows its slot's colour in the swatch.
-  const bool in_transit=loaded.value("state","")=="in_transit";
-  const auto transit_colour=identity_display_text(loaded.value("transit_identity",Json::object()),"color","");
-  std::uint32_t transit_rgb=0;
-  const bool transit_known=in_transit&&transit_colour.size()==7&&transit_colour[0]=='#'&&
-   transit_colour.substr(1).find_first_not_of("0123456789abcdefABCDEF")==std::string::npos;
-  if(transit_known)transit_rgb=0xff000000U|std::uint32_t(std::stoul(transit_colour.substr(1),nullptr,16));
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(circle,transit_rgb,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(circle,transit_known?255:0,0);
-  visible("empty-colour",is_empty||(is_loaded&&!colour_known)||in_transit);
-  appearance_swatch(is_loaded&&colour_known?identity:Json::object());
-  label("unknown-colour","?",62,115,16,24);
-  visible("unknown-colour",is_loaded&&!colour_known);
-  // The original stock colour/material widgets display identity. Add only
-  // the missing brand and observed loaded state, without a covering button.
-  const auto brand=identity_display_text(identity,"brand","");
-  label("brand",is_loaded&&brand.empty()?"Unknown brand":brand,20,height-174,164,22);
-  std::string provenance=is_loaded?"Loaded":is_empty?(loaded.value("sensor_present",false)?"Inserted":"Empty"):"Filament unknown";
+  const bool is_loaded=loaded.value("state","")=="loaded";
   bool ace_managed=false;
-  for(const auto&source:data.value("sources",Json::array())){
+  for(const auto&source:data.value("sources",Json::array()))
    if(source.value("head","")=="h"+std::to_string(head)&&ace_source(source))ace_managed=true;
-   if(is_loaded&&source.value("id","")==loaded.value("source","")&&ace_source(source)){
-    std::string unit=source.value("unit","");
-    for(const auto&u:data.value("units",Json::array()))if(u.value("id","")==unit)unit=u.value("name",unit);
-    provenance=identity_display_text(source,"label",unit+" / "+ace_slot_title(source,source.value("slot",-1)));
-   }
+  filament_tile(data,head,loaded);
+  // An ACE-fed head's filament is edited on the Filament tab: a tap on its
+  // tile says so. The slot is the one loaded in the head (openACE's
+  // source_label first), else the head's assigned slot.
+  ace_refusal_.clear();
+  if(ace_managed){
+   auto slot=identity_display_text(loaded,"source_label","");
+   for(const auto&source:data.value("sources",Json::array()))
+    if(slot.empty()&&ace_source(source)&&source.value("id","")==loaded.value("source",""))slot=slot_name(data,source,false);
+   for(const auto&source:data.value("sources",Json::array()))
+    if(slot.empty()&&source.value("head","")=="h"+std::to_string(head)&&ace_source(source))slot=slot_name(data,source,false);
+   ace_refusal_="Edit "+(slot.empty()?std::string("this slot"):slot)+" on the Filament tab.";
   }
-  if(is_loaded)provenance=identity_display_text(loaded,"source_label",provenance);
-  const auto transit_slot=identity_display_text(loaded,"source_label","");
-  if(in_transit)provenance=transit_slot.empty()?"Filament part-way in the tube":transit_slot+" - part-way in the tube";
-  // Two lines fit between the brand line and Load/Unload.
-  if(in_transit)label("loaded-state",provenance,20,height-144,164,44);
-  else label("loaded-state",provenance,20,height-128,164,22);
-  button("load","Load",12,height-94,180,38);button("unload","Unload",12,height-94,180,38);
+  const int below=tile_y+tile_h+8;
+  button("load","Load",12,below,tile_w,48);button("unload","Unload",12,below,tile_w,48);
   // One of Load or Unload: Unload when filament is loaded or stuck in the
   // feed path, otherwise Load (a hand-inserted strand is loaded with Load).
   const bool corrective=loaded.value("state","")=="in_transit"&&!loaded.value("unload_review_source","").empty();
   const bool has_filament=is_loaded||corrective;
   visible("load",!has_filament&&!ace_managed);
   visible("unload",has_filament);
-  TempField::control(*this,selected,208,height-178,middle);
+  TempField::control(controls_,selected,208,tile_y+80,middle,48,48);
   const auto busy=data.value("tool_ui_busy",Json::object());
   const auto operation=data.value("filament_operation",Json::object()).value("state","");
   const auto tool_operation=data.value("toolhead_operation",Json::object()).value("state","");
@@ -112,8 +91,9 @@ public:
   enabled("load",!pending&&data.value("fresh",false));enabled("unload",!pending&&data.value("fresh",false));
   const bool this_head=busy.value("head","")=="h"+std::to_string(head);
   const auto busy_action=busy.value("action","");
-  button("edit-filament","\xef\x8c\x84",152,80,40,32); // Stock Montserrat edit symbol.
-  auto edit=objects_.at("edit-filament");
+  // Edit pencil, 48 x 48, in the tile's lower right corner. Stock Montserrat edit symbol.
+  button("edit-filament","\xef\x8c\x84",12+tile_w-52,tile_y+tile_h-52,48,48);
+  auto edit=controls_.widgets("edit-filament");
   stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(edit.second,reinterpret_cast<void*>(lv_font_montserrat_14),0);
   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_text_align)(edit.second,2,0);
   for(auto property:{lv_obj_set_style_bg_opa,lv_obj_set_style_border_width,lv_obj_set_style_outline_width})
@@ -122,8 +102,8 @@ public:
   visible("edit-filament",edit_allowed_);enabled("edit-filament",edit_allowed_);
   const bool queue_jog=this_head&&busy.value("queue_jog",false)&&!filament_held;
   const bool stoppable=!queue_jog&&this_head&&pending&&busy.value("can_stop_step",false);
-  JogPad::feed(*this,"retract",pending&&!queue_jog&&this_head&&busy_action=="retract"?(stoppable?"Stop retracting":"Retracting..."):JogPad::feed_caption("Retract",step),right,80,true);
-  JogPad::feed(*this,"extrude",pending&&!queue_jog&&this_head&&busy_action=="extrude"?(stoppable?"Stop extruding":"Extruding..."):JogPad::feed_caption("Extrude",step),right,height-130,false);
+  JogPad::feed(controls_,"retract",pending&&!queue_jog&&this_head&&busy_action=="retract"?(stoppable?"Stop retracting":"Retracting..."):JogPad::feed_caption("Retract",step),right,tile_y,true,feed_w,feed_h);
+  JogPad::feed(controls_,"extrude",pending&&!queue_jog&&this_head&&busy_action=="extrude"?(stoppable?"Stop extruding":"Extruding..."):JogPad::feed_caption("Extrude",step),right,tile_y+2*feed_h+56-feed_h,false,feed_w,feed_h);
   const bool ready=!pending&&data.value("fresh",false);
   const bool can_jog=(ready||(queue_jog&&data.value("fresh",false)))&&selected.is_object()&&selected.value("can_extrude",false)&&
    data.value("capabilities",Json::object()).value("step",false);
@@ -136,106 +116,91 @@ public:
   const bool live_jog=movement!=data.end()&&movement->is_object()&&movement->value("head","")=="h"+std::to_string(head)&&
    (movement->value("state","")=="running"||movement->value("state","")=="pending");
   const bool jogging=live_jog||(this_head&&pending&&(busy_action=="extrude"||busy_action=="retract"));
-  button("stop-jog","Stop",12,height-94,180,44);
+  button("stop-jog","Stop",12,below,tile_w,48);
   visible("stop-jog",jogging);enabled("stop-jog",true);
   if(jogging){visible("load",false);visible("unload",false);}
   const bool in_progress=pending&&this_head&&(busy_action=="load"||busy_action=="unload"||busy_action=="take"||busy_action=="dock");
-  button("view-operation","Progress",336,height-44,108,38);visible("view-operation",in_progress||busy.value("reviewable",false));
+  // Progress sits between Retract and Extrude.
+  button("view-operation","Progress",right,tile_y+feed_h+4,feed_w,48);visible("view-operation",in_progress||busy.value("reviewable",false));
   const auto mounting=mounting_for(data,head);
-  button("take-dock",mounting=="Mounted"?"Dock":mounting=="Not mounted"||mounting=="No head mounted"?"Mount":"Mount state unknown",12,height-44,180,38);
+  button("take-dock",mounting=="Mounted"?"Dock":mounting=="Not mounted"||mounting=="No head mounted"?"Mount":"Mount state unknown",12,below+56,tile_w,48);
   const auto tool_state=data.value("toolhead_operation",Json::object()).value("state","");
   enabled("take-dock",take_allowed_=mode_of(data).toolhead_action(pending)&&mounting!="Attachment unknown"&&tool_state!="running"&&(data.value("job",Json::object()).value("state","")=="idle"||data.value("job",Json::object()).value("state","")=="complete"||(mode_of(data).openace()&&data.value("job",Json::object()).value("state","")=="paused"&&data.value("toolhead_paused_available",false))||paused_toolhead_action_available(data,"h"+std::to_string(head),mounting=="Mounted"?"dock":"take")));
   const auto nozzle=selected.is_object()?selected.value("nozzle",Json::object()):Json::object();
-  button("nozzle",nozzle.value("diameter","Unknown")+" / "+nozzle.value("material","Unknown")+(nozzle.value("apply_pending",false)?"\nApplies when idle":nozzle.value("restart_required",false)?"\nRestart required":""),208,height-104,middle,48);
-  for(auto property:{lv_obj_set_style_bg_opa,lv_obj_set_style_border_width,lv_obj_set_style_outline_width})stock_function<void(*)(void*,int,unsigned)>(property)(objects_.at("nozzle").first,0,0);
+  button("nozzle",nozzle.value("diameter","Unknown")+" / "+nozzle.value("material","Unknown")+(nozzle.value("apply_pending",false)?"\nApplies when idle":nozzle.value("restart_required",false)?"\nRestart required":""),208,tile_y+160,middle,48);
   enabled("nozzle",nozzle_allowed_=mode_of(data).nozzle_edit(pending));
  }
 private:
- friend struct TempField;friend struct HeadTabs;friend struct JogPad;
- struct Binding{StockToolheadView*owner;void*object;void*content;std::string id;};
- std::list<Binding>bindings_;std::map<std::string,std::pair<void*,void*>>objects_;void*content_=nullptr;unsigned head_count_=4;
+ ControlSet controls_;KeyedTree tile_tree_;void*tile_=nullptr;unsigned head_count_=4;std::string ace_refusal_;
  bool edit_allowed_=false,take_allowed_=false,nozzle_allowed_=false;
- std::map<std::string,bool> enabled_;
- // Use the vendor's selected/unselected styles, including its colour and
- // border treatment, rather than decorating selection with mock-only text.
- void selection(const std::string&id,bool selected){
-  auto*object=objects_.at(id).first;
-  for(auto style:{std::uintptr_t(0x463c908),std::uintptr_t(0x463c918)})
-   stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_remove_style)(object,reinterpret_cast<void*>(style),0);
-  stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(object,reinterpret_cast<void*>(selected?0x463c918:0x463c908),0);
- }
- std::pair<void*,void*> widgets(const std::string&id)const{return objects_.at(id);}
- void text_colour(const std::string&id,std::uint32_t rgb){lv::colour(objects_.at(id).second,rgb);}
- // Gradient, co-extrusion and translucent filament: the same appearance
- // tiles as the Home and Filament cards, in a round mask over the stock
- // colour circle (64 x 64 at 36,94). Hidden for plain colours.
- void*swatch_=nullptr;std::string swatch_key_;
- void appearance_swatch(const Json&identity){
-  const auto tiles=filament_appearance_tiles(identity,64,64);
-  if(tiles.empty()){if(stock_object_valid(swatch_))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(swatch_,1);return;}
-  const auto key=Json{{"identity",identity}}.dump();
-  if(!stock_object_valid(swatch_)||stock_function<void*(*)(void*)>(lv_obj_get_parent)(swatch_)!=content_){
-   swatch_=stock_function<void*(*)(void*)>(lv_obj_create)(content_);if(!swatch_)return;
-   stock_dialog_backdrop(swatch_);stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(swatch_,2);
-   stock_object_place(swatch_,36,94,64,64);clip_appearance(swatch_,32);swatch_key_.clear();
+ // The selected head's filament as a Filament-tab tile: an ACE-fed head
+ // shows its slot ("A1") left and the circled head number right; a hand-fed
+ // head shows the circled number as its title. Brand and material below,
+ // then the state when the fill does not say it ("Empty", "Inserted",
+ // "State unknown", "In the tube"). A tap on the tile edits the
+ // filament, as the pencil does.
+ void filament_tile(const Json&data,unsigned head,const Json&loaded){
+  const auto state=loaded.value("state","");
+  const bool is_loaded=state=="loaded",is_empty=state=="empty",in_transit=state=="in_transit";
+  const auto identity=is_loaded?identity_for(data,head):in_transit?loaded.value("transit_identity",Json::object()):Json::object();
+  const bool known=TileArt::known_colour(identity);
+  std::string slot;
+  for(const auto&source:data.value("sources",Json::array())){
+   if(!ace_source(source))continue;
+   if((is_loaded||in_transit)&&source.value("id","")==loaded.value("source",""))slot=slot_name(data,source,true);
   }
-  stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(swatch_,1);
-  if(key==swatch_key_)return;
-  swatch_key_=key;stock_function<void(*)(void*)>(lv_obj_clean)(swatch_);
-  for(const auto&t:tiles){
-   auto*tile=stock_function<void*(*)(void*)>(lv_obj_create)(swatch_);if(!tile)return;
-   stock_dialog_backdrop(tile);stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(tile,2);
-   stock_object_place(tile,t.x,t.y,t.w,t.h);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(tile,t.colour,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(tile,255,0);
+  slot=identity_display_text(loaded,"source_label",slot);
+  std::string status=is_empty?(loaded.value("sensor_present",false)?"Inserted":"Empty"):is_loaded?"":in_transit?"In the tube":"State unknown";
+  if(is_loaded&&identity.empty())status="";
+  const std::uint32_t fill=is_empty||(!is_loaded&&!in_transit)?TileArt::empty_fill:known?TileArt::identity_rgb(identity):TileArt::unknown_fill;
+  tile_tree_.begin_frame();
+  auto*t=TileArt::box(tile_tree_,controls_.content(),"tile",12,tile_y,tile_w,tile_h,fill,6,true);clip_appearance(t,6);
+  if(t!=tile_){tile_=t;lv::on_event<StockToolheadView,&StockToolheadView::tile_clicked>(t,lv::event_clicked,this);}
+  const auto ink=TileArt::ink_on(TileArt::mean_rgb(TileArt::tiles(tile_tree_,t,"tiles",known?identity:Json::object(),0,0,tile_w,tile_h,0),fill));
+  const int icon=TileArt::head_icon_size;
+  if(slot.empty())TileArt::head_icon(tile_tree_,t,"title",int(head),8,2,TileArt::light(ink));
+  else{
+   const bool short_id=slot.size()<=3;
+   TileArt::label(tile_tree_,t,"slot",slot,8,short_id?7:10,tile_w-16-icon-4,short_id?25:20,short_id?MyriadPro_Bold_20:MyriadPro_Regular_16,ink);
+   TileArt::head_icon(tile_tree_,t,"head",int(head),tile_w-8-icon,2,TileArt::light(ink));
   }
+  const auto brand=identity_display_text(identity,"brand","");
+  const auto material=identity_display_text(identity,"material","");
+  const auto detail=is_loaded&&brand.empty()&&material.empty()?std::string("Unknown filament"):brand.empty()?material:material.empty()?brand:brand+" "+material;
+  TileArt::label(tile_tree_,t,"detail",detail,8,42,tile_w-16,20,MyriadPro_Regular_16,ink);
+  TileArt::label(tile_tree_,t,"state",status,8,64,tile_w-16-52,20,MyriadPro_Regular_16,ink);
+  tile_tree_.retire([this](void*o){if(o==tile_)tile_=nullptr;});
  }
- void visible(const std::string&id,bool show){auto it=objects_.find(id);if(it!=objects_.end())stock_function<void(*)(void*,unsigned)>(show?lv_obj_clear_flag:lv_obj_add_flag)(it->second.first,1);}
- void enabled(const std::string&id,bool enable){enabled_[id]=enable;auto it=objects_.find(id);if(it!=objects_.end())stock_function<void(*)(void*,unsigned)>(enable?lv_obj_clear_state:lv_obj_add_state)(it->second.first,128);}
- void control(const std::string&id,const std::string&text,int x,int y,int w,int h,bool clickable){
-  auto it=objects_.find(id);
-  if(it==objects_.end()){
-   void*object=clickable?stock_function<void*(*)(void*)>(lv_btn_create)(content_):stock_function<void*(*)(void*)>(lv_label_create)(content_);
-   if(!object)return;
-   void*caption=object;
-   if(clickable){
-    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(object,reinterpret_cast<void*>(0x463c8e8),0);
-    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(object,reinterpret_cast<void*>(0x463c8f8),0x20);
-    caption=stock_function<void*(*)(void*)>(lv_label_create)(object);
-   }
-   stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(caption,reinterpret_cast<void*>(MyriadPro_Regular_16),0);stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(caption,lv::theme::text,0);
-   bindings_.push_back({this,object,content_,id});auto*b=&bindings_.back();
-   stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(object,&event,0,b);
-   it=objects_.emplace(id,std::make_pair(object,caption)).first;
+ // openACE's label ("A1"), else the unit's display name and slot as the
+ // Filament tray names it ("ACE A / Slot 3", "ACE 1 / Slot 3"); never the
+ // unit id. Unit not listed: the slot alone on the tile ("Slot 3"), nothing
+ // for the hint (which then says "this slot").
+ static std::string slot_name(const Json&data,const Json&source,bool tile){
+  const auto label=identity_display_text(source,"label","");
+  if(!label.empty())return label;
+  const auto unit=ace_unit_name(data.value("units",Json::array()),source.value("unit",""));
+  const auto slot=ace_slot_title(source,source.value("slot",-1));
+  return !unit.empty()?unit+" / "+slot:tile?slot:"";
+ }
+ void tile_clicked(void*e){
+  if(lv::event_target(e)!=tile_||lv::has_hidden_flag(tile_))return;
+  if(!edit_allowed_&&!ace_refusal_.empty()){if(refused&&lv::on_active_screen(controls_.content()))refused(ace_refusal_);return;}
+  pressed("edit-filament");
+ }
+ void visible(const std::string&id,bool show){controls_.visible(id,show);}
+ void enabled(const std::string&id,bool enable){controls_.enabled(id,enable);}
+ void button(const std::string&id,const std::string&t,int x,int y,int w,int h){controls_.button(id,t,x,y,w,h);}
+ void label(const std::string&id,const std::string&t,int x,int y,int w,int h){controls_.label(id,t,x,y,w,h);}
+ // Clicks on enabled, shown controls of the mounted content.
+ void pressed(const std::string&id){
+  if(id=="take-dock"&&!take_allowed_)return;
+  if(id=="nozzle"&&!nozzle_allowed_)return;
+  if(id=="edit-filament"){
+   if(!edit_allowed_)return;
+   if(!lv::on_active_screen(controls_.content()))return;
   }
-  auto*object=it->second.first;auto*caption=it->second.second;
-  stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(object,w,h);
-  stock_function<void(*)(void*,int,int,int)>(lv_obj_align)(object,1,x,y);
-  stock_function<void(*)(void*,const char*)>(lv_label_set_text)(caption,text.c_str());
-  if(clickable)center_button_caption(object,caption,text);
- }
- void button(const std::string&id,const std::string&t,int x,int y,int w,int h){control(id,t,x,y,w,h,true);}
- void label(const std::string&id,const std::string&t,int x,int y,int w,int h){control(id,t,x,y,w,h,false);}
- static void event(void*e)noexcept{
-  try{auto*b=static_cast<Binding*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(!b)return;auto*owner=b->owner;
-   int code=stock_function<int(*)(void*)>(lv_event_get_code)(e);
-   if(code==33){
-    auto it=owner->objects_.find(b->id);if(it!=owner->objects_.end()&&it->second.first==b->object)owner->objects_.erase(it);
-    for(auto it=owner->bindings_.begin();it!=owner->bindings_.end();++it)if(&*it==b){owner->bindings_.erase(it);break;}
-   }else if(code==7&&owner->content_==b->content){
-
-    if(owner->enabled_.count(b->id)&&!owner->enabled_.at(b->id))return;
-    if(stock_function<bool(*)(void*,unsigned)>(lv_obj_has_flag)(b->object,1))return;
-    if(b->id=="take-dock"&&!owner->take_allowed_)return;
-    if(b->id=="nozzle"&&!owner->nozzle_allowed_)return;
-    if(b->id=="edit-filament"){
-     if(!owner->edit_allowed_)return;
-     if(!lv::on_active_screen(b->content))return;
-    }
-    if(b->id.compare(0,5,"head:")==0){if(owner->select_head)owner->select_head(unsigned(std::stoul(b->id.substr(5))));}
-    else if(owner->action)owner->action(b->id);
-   }
-  }catch(...){}
+  if(id.compare(0,5,"head:")==0){if(select_head)select_head(unsigned(std::stoul(id.substr(5))));}
+  else if(action)action(id);
  }
 };
 }}

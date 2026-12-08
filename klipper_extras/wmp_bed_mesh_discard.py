@@ -79,12 +79,24 @@ class BedMeshDiscard:
     def cmd_WMP_DISCARD_BED_MESH(self, gcmd):
         profile = gcmd.get('PROFILE', 'default')
         parts = self._parts()
+        if parts is not None and profile == 'default':
+            # Maintenance Bed Leveling saves the same new mesh as default and as
+            # bed_<C>: discarding it drops both pending profiles.
+            for section in sorted(parts[0].status_save_pending):
+                name = section[len('bed_mesh '):] if section.startswith('bed_mesh bed_') else ''
+                if name[4:].isdigit() and self._pending(parts[0], 'default'):
+                    self._discard(gcmd, name, quiet=True)
+        self._discard(gcmd, profile)
+
+    def _discard(self, gcmd, profile, quiet=False):
+        parts = self._parts()
         if parts is None:
             raise gcmd.error(UNAVAILABLE)
         config, bed_mesh, pmgr, module = parts
         section = 'bed_mesh ' + profile
         if not self._pending(config, profile):
-            gcmd.respond_info(NOTHING)
+            if not quiet:
+                gcmd.respond_info(NOTHING)
             return
         busy = self.busy_reason()
         if busy:
@@ -106,7 +118,8 @@ class BedMeshDiscard:
             # The pending values equal printer.cfg: only the queue entry goes.
             config.status_save_pending = pending
             config.save_config_pending = bool(pending)
-            gcmd.respond_info(ALREADY_SAVED)
+            if not quiet:
+                gcmd.respond_info(ALREADY_SAVED)
             return
         # Commit: autosave section, pending items, in-memory profile, active mesh.
         autosave = config.autosave.fileconfig
@@ -134,4 +147,5 @@ class BedMeshDiscard:
             message = 'Discarded the new bed mesh; the saved mesh is active again.'
         else:
             message = 'Discarded the new bed mesh; the saved mesh is restored.'
-        gcmd.respond_info(message)
+        if not quiet:
+            gcmd.respond_info(message)

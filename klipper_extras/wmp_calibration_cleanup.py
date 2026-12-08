@@ -257,7 +257,7 @@ class CalibrationCleanup:
 
     def _clear_owned_mesh_progress(self, command, attempt):
         """Clear G29's runtime marker when its normal trailing command is skipped."""
-        if (command != 'G29' or attempt is None
+        if (not re.fullmatch(r'G29(?: BED=[0-9]{2,3})?', command) or attempt is None
                 or attempt is not self._current_attempt
                 or attempt is not self.executing or not self.active
                 or (self.printer.lookup_object('AFC', None) is not None

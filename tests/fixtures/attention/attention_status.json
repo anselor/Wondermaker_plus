@@ -1,0 +1,13 @@
+{
+  "inactive": {"active": false, "owners": [], "waits": [], "shake": true},
+  "filament_h2": {"active": true, "owners": ["filament:h2"], "waits": ["filament:h2"], "shake": true},
+  "acked": {"active": false, "owners": [], "waits": ["filament:h2"], "shake": true},
+  "filament_h2_and_pause": {"active": true, "owners": ["filament:h2", "pause"], "waits": ["filament:h2", "pause"], "shake": true},
+  "scrub_shake_off": {"active": true, "owners": ["scrub"], "waits": ["scrub"], "shake": false},
+  "malformed": {"active": "yes", "owners": "pause", "waits": null, "shake": 1},
+  "insert_timeout": {
+    "id": "wm-1-1-7", "session": "attention-session", "head": "h2", "action": "load", "state": "failed",
+    "reason": "insert_timeout", "retry": {"head": "h2", "action": "load", "source": null},
+    "message": "No filament detected at Head 3 in 3 minutes. Insert it and press Load again."
+  }
+}

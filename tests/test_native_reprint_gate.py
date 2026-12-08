@@ -123,6 +123,8 @@ struct RuntimeReceiptTest {
  static void verify(Runtime&r,const std::string&path,std::uint64_t generation){
   assert(r.selected_file_==path&&r.pending_preview_==path);
   assert(r.preview_generation_==generation&&r.native_preview_session_);
+  // Re-print asks App for the last print's mapping, once.
+  assert(r.app_.reprint_pending()&&r.reprint_path_.empty());
  }
 };
 StockTextKeyboardState&test_text_keyboard_state(){static StockTextKeyboardState state;return state;}

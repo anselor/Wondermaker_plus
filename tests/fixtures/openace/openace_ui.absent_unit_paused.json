@@ -1,0 +1,256 @@
+{
+  "attention": {
+    "code": "unit_disconnected",
+    "detail": "unit ace0 is not connected",
+    "head": "h1",
+    "message": "ACE A is disconnected. Check its USB cable and its power, then press Resume once it is plugged back in.",
+    "resume": false,
+    "source": "ace0:1",
+    "tool": 1
+  },
+  "busy": null,
+  "config_revision": 7,
+  "editor_revision": 12,
+  "features": [
+    "jog",
+    "unit_remove_unmap",
+    "feed_unit",
+    "job_resuming",
+    "labels",
+    "adopt_unit",
+    "slot_position",
+    "tip_profiles",
+    "step_message",
+    "start_hold"
+  ],
+  "heads": [
+    {
+      "can": [],
+      "color": "",
+      "feed": "unit",
+      "id": "h0",
+      "last_through": null,
+      "material": "",
+      "name": "",
+      "sensor": false,
+      "source": null,
+      "source_label": null,
+      "state": "empty",
+      "temp": 0,
+      "tip_profile": null,
+      "vendor": ""
+    },
+    {
+      "can": [
+        "load",
+        "unload"
+      ],
+      "color": "",
+      "feed": "unit",
+      "id": "h1",
+      "last_through": null,
+      "material": "",
+      "name": "",
+      "sensor": false,
+      "source": "ace0:1",
+      "source_label": "A2",
+      "state": "in_transit",
+      "temp": 0,
+      "tip_profile": null,
+      "vendor": ""
+    },
+    {
+      "can": [],
+      "color": "",
+      "feed": "unit",
+      "id": "h2",
+      "last_through": null,
+      "material": "",
+      "name": "",
+      "sensor": false,
+      "source": null,
+      "source_label": null,
+      "state": "empty",
+      "temp": 0,
+      "tip_profile": null,
+      "vendor": ""
+    },
+    {
+      "can": [],
+      "color": "",
+      "feed": "unit",
+      "id": "h3",
+      "last_through": null,
+      "material": "",
+      "name": "",
+      "sensor": false,
+      "source": null,
+      "source_label": null,
+      "state": "empty",
+      "temp": 0,
+      "tip_profile": null,
+      "vendor": ""
+    }
+  ],
+  "job": {
+    "active": true,
+    "paused_tool": 1,
+    "resuming": null,
+    "tools": {
+      "1": {
+        "head": "h1",
+        "source": "ace0:1"
+      }
+    }
+  },
+  "revision": 31,
+  "schema": 1,
+  "session": "286379",
+  "tools": {
+    "0": {
+      "blocked": "unit_disconnected",
+      "head": "h0",
+      "source": "ace0:0"
+    },
+    "1": {
+      "blocked": "unit_disconnected",
+      "head": "h1",
+      "source": "ace0:1"
+    },
+    "2": {
+      "blocked": "unit_disconnected",
+      "head": "h2",
+      "source": "ace0:2"
+    },
+    "3": {
+      "blocked": "unit_disconnected",
+      "head": "h3",
+      "source": "ace0:3"
+    }
+  },
+  "unclaimed_candidates": 2,
+  "units": [
+    {
+      "connected": false,
+      "dryer": false,
+      "id": "ace0",
+      "label": "A",
+      "name": "",
+      "slots": [
+        {
+          "color": "",
+          "head": "h0",
+          "index": 0,
+          "label": "A1",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": "h1",
+          "index": 1,
+          "label": "A2",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": "h2",
+          "index": 2,
+          "label": "A3",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": "h3",
+          "index": 3,
+          "label": "A4",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        }
+      ]
+    },
+    {
+      "connected": false,
+      "dryer": false,
+      "id": "ace1",
+      "label": "B",
+      "name": "Dry box",
+      "slots": [
+        {
+          "color": "",
+          "head": null,
+          "index": 0,
+          "label": "B1",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 1,
+          "label": "B2",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 2,
+          "label": "B3",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        },
+        {
+          "color": "",
+          "head": null,
+          "index": 3,
+          "label": "B4",
+          "material": "",
+          "name": "",
+          "position": "rest",
+          "present": null,
+          "temp": 0,
+          "tip_profile": null,
+          "vendor": ""
+        }
+      ]
+    }
+  ]
+}

@@ -92,6 +92,66 @@ void keyed_tree_test(){
  assert(retired.size()==1&&!static_cast<fake::Node*>(retired[0])->live&&title->live&&tree.size()==1&&page->children.size()==1);
  fake::del(page);
 }
+// KeyedControls: stock-styled keyed controls, reused across frames.
+void keyed_controls_test(){
+ auto*page=fake::make(fake::screen);KeyedTree tree;
+ const auto frame=[&](bool enabled,const std::string&options){
+  tree.begin_frame();
+  auto*panel=static_cast<fake::Node*>(KeyedControls::panel(tree,page,12,40,200,150,"unit"));
+  auto*button=static_cast<fake::Node*>(KeyedControls::button(tree,panel,"edit","Edit",8,4,112,32));
+  auto*action=static_cast<fake::Node*>(KeyedControls::header_action(tree,page,"save","SAVE",500,100,enabled));
+  auto*rule=static_cast<fake::Node*>(KeyedControls::rule(tree,page,12,34,600,lv::theme::rule));
+  auto*choice=static_cast<fake::Node*>(KeyedControls::head_dropdown(tree,page,"slot:a",12,134,150,!enabled));
+  KeyedControls::options(tree,choice,options,1);
+  tree.retire();
+  return std::vector<fake::Node*>{panel,button,action,rule,choice};
+ };
+ const auto first=frame(true,"Head 1\nHead 2");
+ auto*panel=first[0];auto*button=first[1];auto*action=first[2];auto*rule=first[3];auto*choice=first[4];
+ assert(panel->x==12&&panel->y==40&&panel->w==200&&panel->h==150&&panel->styles.size()==1&&!(panel->flags&16));
+ assert(button->kind=="button"&&button->w==112&&button->h==32&&button->styles.size()==2&&button->children[0]->text=="Edit"&&button->children[0]->text_alignment==2);
+ auto*caption=action->children[0];
+ assert(action->y==0&&action->h==34&&caption->text=="SAVE"&&caption->text_alignment==2&&caption->font_address==lv::theme::font_action&&!(action->state&128));
+ assert(rule->h==1&&rule->w==600&&rule->background_color==lv::theme::rule);
+ assert(choice->kind=="dropdown"&&choice->h==42&&choice->border_width==0&&choice->options=="Head 1\nHead 2"&&choice->selected==1);
+ const auto allocations=fake::nodes.size();const auto writes=fake::text_writes;
+ choice->open=true;
+ assert(frame(true,"Head 1\nHead 2")==first&&fake::nodes.size()==allocations&&fake::text_writes==writes&&button->styles.size()==2&&choice->open);
+ const auto second=frame(false,"Head 1\nHead 2\nHead 3");
+ assert(second==first&&(action->state&128)&&caption->text_color==lv::theme::muted&&choice->border_width==3&&!choice->open&&choice->options=="Head 1\nHead 2\nHead 3");
+ auto*pane=static_cast<fake::Node*>(KeyedControls::scroll_pane(page));assert(pane&&pane->dir==12&&pane->parent==page);
+ // text_label: width set, height never set, so layout gives it every line;
+ // the same key moves the same label.
+ const auto note=[&](const std::string&text,int y){
+  tree.begin_frame();auto*p=static_cast<fake::Node*>(KeyedControls::text_label(tree,pane,"notice",text,12,y,200,lv_font_montserrat_14));
+  tree.retire();fake::update(pane);return p;
+ };
+ auto*notice=note("One\nTwo\nThree",300);
+ assert(notice->is_label&&notice->x==12&&notice->y==300&&notice->w==200&&notice->width_fixed&&!notice->height_fixed);
+ assert(notice->label_long_mode==0&&notice->font_address==lv_font_montserrat_14&&notice->h==3*MyriadPro_Regular_16_line_height);
+ assert(note("One",350)==notice&&notice->y==350&&notice->h==MyriadPro_Regular_16_line_height);
+ fake::del(page);
+}
+// KeyedWidgets: plain objects of each kind, one per (parent, key), retired by
+// the tree when a frame no longer requests them.
+void keyed_widgets_test(){
+ auto*page=fake::make(fake::screen);KeyedTree tree;
+ const auto frame=[&](bool image){
+  tree.begin_frame();
+  auto*button=static_cast<fake::Node*>(KeyedWidgets::button(tree,page,"row"));
+  auto*caption=static_cast<fake::Node*>(KeyedWidgets::label(tree,button,"caption"));
+  auto*box=static_cast<fake::Node*>(KeyedWidgets::box(tree,page,"box"));
+  fake::Node*picture=image?static_cast<fake::Node*>(KeyedWidgets::image(tree,page,"image")):nullptr;
+  tree.retire();return std::vector<fake::Node*>{button,caption,box,picture};
+ };
+ const auto first=frame(true);
+ assert(first[0]->kind=="button"&&first[1]->is_label&&first[1]->parent==first[0]&&first[2]->parent==page&&first[3]->kind=="image");
+ const auto allocations=fake::nodes.size();
+ const auto second=frame(false);
+ assert(second[0]==first[0]&&second[1]==first[1]&&second[2]==first[2]&&fake::nodes.size()==allocations);
+ assert(!first[3]->live&&tree.size()==3&&page->children.size()==2);
+ fake::del(page);
+}
 // TempField: one temperature text format and the Tools nozzle control.
 void temp_field_test(){
  assert(TempField::value(187,250)=="187 / 250 C"&&TempField::value(28,0,TempField::Unit::degrees_c)=="28 / 0 \xc2\xb0""C");
@@ -105,6 +165,13 @@ void temp_field_test(){
  TempField::control(host,Json(),208,302,300);
  assert((host.calls==std::vector<std::string>{"label actual Nozzle temperature 208,302 300x22","button target ? / 0 C 208,326 256x40","button off X 470,326 38x40"}));
  assert(!host.on.at("target")&&host.on.at("off"));
+ // Stepper: caption, 48x48 "-" and "+", value between; ends at `right`.
+ assert(TempField::degrees(55)=="55 \xc2\xb0""C"&&TempField::stepped(55,5,40,115)==60&&TempField::stepped(42,-5,40,115)==40&&TempField::stepped(113,5,40,115)==115);
+ host.calls.clear();TempField::stepper(host,"bed","Bed temperature",40,40,115,677,13,128,12);
+ assert((host.calls==std::vector<std::string>{"label bed:caption Bed temperature 365,12 128x20","button bed:down - 501,13 48x48",
+  "label bed:value 40 \xc2\xb0""C 553,23 72x28","button bed:up + 629,13 48x48"}));
+ assert(!host.on.at("bed:down")&&host.on.at("bed:up"));
+ TempField::stepper(host,"bed","Bed temperature",115,40,115,677,13,128,12);assert(host.on.at("bed:down")&&!host.on.at("bed:up"));
 }
 // NoticeBar: a message replaces the fallback until cleared or live state moves on.
 void notice_bar_test(){
@@ -124,10 +191,14 @@ void head_tabs_jog_pad_test(){
   void button(const std::string&id,const std::string&t,int x,int y,int w,int h){label(id,t,x,y,w,h);}
   void selection(const std::string&id,bool value){selected[id]=value;}
   void visible(const std::string&id,bool value){shown[id]=value;}
-  void text_colour(const std::string&id,std::uint32_t rgb){colours[id]=rgb;}} tabs;
+  void text_colour(const std::string&id,std::uint32_t rgb){colours[id]=rgb;}
+  std::map<std::string,std::string> icons;
+  void icon(const std::string&id,const std::string&path,int size,std::uint32_t rgb){icons[id]=path+" "+std::to_string(size);colours[id]=rgb;}} tabs;
+ // 48 px chips with the stock circled head numbers; a mounted head's number is accent coloured.
  HeadTabs::build(tabs,4,2,800,[](unsigned i){return i==1;});
- assert((tabs.calls==std::vector<std::string>{"head:0 Head 1 12,32 186x40","head:1 Head 2 206,32 186x40","head:2 Head 3 400,32 186x40","head:3 Head 4 594,32 186x40"}));
- assert(tabs.selected.at("head:2")&&!tabs.selected.at("head:0")&&tabs.colours.at("head:1")==lv::theme::accent&&tabs.colours.at("head:3")==lv::theme::text);
+ assert((tabs.calls==std::vector<std::string>{"head:0  12,30 186x48","head:1  206,30 186x48","head:2  400,30 186x48","head:3  594,30 186x48"}));
+ assert(tabs.icons.at("head:2")=="/home/t13dp/TM_T1/access/screen_filament_number_icon_3_re.bin 35");
+ assert(tabs.selected.at("head:2")&&!tabs.selected.at("head:0")&&tabs.colours.at("head:1")==lv::theme::accent&&tabs.colours.at("head:3")==0);
  Host pad;JogPad::step_row(pad,25,208,80,320,false,"");
  assert((pad.calls==std::vector<std::string>{"distance Distance (mm) 208,80 320x24","filament-service  208,80 320x64",
   "step:1 1 208,104 74x52","step:10 10 288,104 74x52","step:25 25 368,104 74x52","step:50 50 448,104 74x52"}));
@@ -206,9 +277,9 @@ void procedure_view_test(){
  Procedure p;p.title="Load filament - Head 2";p.view={{"steps",Json::array({{{"label","Heat nozzle"},{"state","running"}}})}};
  view.update(p);assert(caption("Load filament - Head 2")&&caption("STOP"));
  auto*stop=caption("STOP")->parent;assert(stop->w==128&&stop->h==48&&stop->x==800-8-128);
- fake::send(stop,7);assert(events==std::vector<std::string>{"stop"}&&caption("STOPPING...")); // The press shows at once.
- p.state=ProcedureState::stopping;view.update(p);assert(caption("STOPPING...")&&(caption("STOPPING...")->parent->state&128));
- fake::send(caption("STOPPING...")->parent,7);assert(events.size()==1); // Disabled.
+ fake::send(stop,7);assert(events==std::vector<std::string>{"stop"}&&caption("STOPPING")); // The press shows at once.
+ p.state=ProcedureState::stopping;view.update(p);assert(caption("STOPPING")&&(caption("STOPPING")->parent->state&128));
+ fake::send(caption("STOPPING")->parent,7);assert(events.size()==1); // Disabled.
  p.state=ProcedureState::held;view.update(p);fake::send(caption("STOP NOW")->parent,7);assert(events.back()=="stop-now");
  p.state=ProcedureState::running;p.stoppable=false;view.update(p);assert(!caption("STOP")); // Not stoppable: no STOP.
  p.state=ProcedureState::failed;p.recoverable=true;p.message="The load did not finish.";view.update(p);
@@ -226,6 +297,17 @@ void procedure_view_test(){
  assert(confirm&&confirm->w==116&&confirm->h==64&&confirm->x==800-116&&confirm->children[0]->y==(40-confirm->children[0]->h)/2);
  fake::clean(parent);bar.forget();assert(!bar.button("confirm"));
  bar.set({ActionBar::Action("confirm","CONFIRM")});assert(bar.button("confirm")&&bar.button("confirm")!=confirm);
+ fake::del(parent);
+ // Per-action widths lay out right to left with the bar's spacing; a caption
+ // box sets the caption font and a fixed inset box.
+ parent=fake::make(fake::screen);ActionBar sized;sized.attach(parent,788,0,128,34,8,0);
+ sized.caption_box(MyriadPro_Bold_20,4,2,4,26);
+ sized.set({ActionBar::Action("begin","LOAD"),ActionBar::Action("stop","STOP",true,true,112),ActionBar::Action("close","CLOSE",true,false,104)});
+ auto*begin=static_cast<fake::Node*>(sized.button("begin")),*halt=static_cast<fake::Node*>(sized.button("stop"));
+ assert(begin->x==660&&begin->w==128&&halt->x==540&&halt->w==112&&!sized.button("close"));
+ auto*label=halt->children[0];assert(label->x==4&&label->y==2&&label->w==104&&label->h==26&&label->font_address==MyriadPro_Bold_20);
+ sized.set({ActionBar::Action("begin","LOAD"),ActionBar::Action("stop","STOP",true,true,112),ActionBar::Action("close","CLOSE",true,true,104)});
+ assert(sized.button("close")&&static_cast<fake::Node*>(sized.button("close"))->x==428);
  fake::del(parent);
 }
 // FormPage: header actions, rows, dirty tracking and the notice line
@@ -272,12 +354,34 @@ void form_page_test(){
  fake::send(row,7);assert(events.back()=="field:file-1");
  auto*body=row->parent;form.clear_rows();assert(body->live&&body->children.empty());
  form.close();assert(!form.active()&&deletions==1);fake::del(page);
+ // Transparent, untitled, with a scrollable body and a wrapping coloured note.
+ page=fake::make(fake::screen);layout=FormLayout();layout.body=true;layout.opaque=false;layout.title=false;layout.body_scrollable=true;
+ assert(form.open(page,0,0,670,340,layout)&&!form.title_label()&&form.rule());
+ auto*root=static_cast<fake::Node*>(form.root());assert(root->background_opacity==0&&root->children.size()==2);
+ body=static_cast<fake::Node*>(form.rows_parent());assert((body->flags&16)&&body->dir==12);
+ auto*note=static_cast<fake::Node*>(form.add(FieldRow::note("summary","Long text",8,0,600,-1).wrapping().text_colour(0xffffffffU)));
+ assert(note->w==600&&note->label_long_mode==0&&note->text_color==0xffffffffU&&note->text=="Long text");
+ form.close();fake::del(page);
+ // Default header: the page title font (PageShell's) and Bold 20 action captions.
+ page=fake::make(fake::screen);layout=FormLayout();
+ assert(form.open(page,0,0,670,340,layout));form.actions({{"back","BACK"}});
+ assert(static_cast<fake::Node*>(form.title_label())->font_address==lv::theme::font_title&&static_cast<fake::Node*>(form.title_label())->h>=MyriadPro_Bold_24_line_height);
+ assert(static_cast<fake::Node*>(form.action_button("back"))->children[0]->font_address==lv::theme::font_action);
+ form.close();fake::del(page);
+ // A title in its own colour.
+ page=fake::make(fake::screen);layout=FormLayout();layout.title_colour=0xffffffffU;layout.title_font=MyriadPro_Regular_22;
+ assert(form.open(page,0,0,670,340,layout));
+ assert(static_cast<fake::Node*>(form.title_label())->text_color==0xffffffffU&&static_cast<fake::Node*>(form.title_label())->font_address==MyriadPro_Regular_22);
+ form.close();fake::del(page);
 }
 // StockHomeStatus: header actions are an ActionBar (180x40, primary
 // rightmost); the prominent STOP is the centred red button.
 void home_status_actions_test(){
  StockHomeStatus status;std::vector<std::string> events;
  assert(status.show(fake::sys));
+ // The card is a PageShell root: opaque card colour over the whole surface, no title or body.
+ auto*card=fake::sys->children.back();
+ assert(card->background_color==lv::theme::card&&card->background_opacity==255&&card->w==800&&card->h==480&&(card->flags&2));
  auto*cancel=static_cast<fake::Node*>(status.header_action("primary"));
  assert(cancel&&cancel->children[0]->text=="CANCEL"&&!status.header_action("secondary"));
  status.prompt("Raise bed for clearance","Bed raised 25 mm.","HOME Z",[&]{events.push_back("home");},
@@ -301,6 +405,8 @@ void home_status_actions_test(){
  auto*closing=static_cast<fake::Node*>(status.header_action("primary"));
  assert(closing&&(closing->state&128));fake::send(closing,7);assert(events.size()==3);
  status.close();assert(!status.visible());
+ // Deleting the parent's children ends the view; close() is then safe.
+ assert(status.show(fake::sys));fake::del(fake::sys->children.back());assert(!status.visible());status.close();
 }
 
 static void widget_tests(){
@@ -330,41 +436,81 @@ static void widget_tests(){
   picker.chosen=[&](const std::string&colour){selected=colour;++picks;};
   picker.cancelled=[&](){++cancels;};
   std::set<std::string>colours;
-  for(unsigned i=0;i<60;++i){
+  for(unsigned i=0;i<kFilamentSolidColourCount;++i){
    std::uint32_t rgb=0;assert(stock_rgb(filament_solid_colour(i),rgb));
    assert(colours.insert(filament_solid_colour(i)).second);
    assert(picker.show(page,filament_solid_colour(i)));
    auto*modal=static_cast<fake::Node*>(picker.modal());
    std::vector<fake::Node*>swatches;
    for(auto*child:modal->children)if(child->background_color==rgb&&child->y==288)swatches.push_back(child);
-   unsigned shades=0;for(auto*child:modal->children)if(child->y==288)++shades;assert(shades==6);
+   unsigned shades=0;for(auto*child:modal->children)if(child->y==288)++shades;assert(shades==7);
    assert(swatches.size()==1);auto*swatch=swatches.front();
-   assert(swatch->w>=90&&swatch->h>=48&&swatch->x>=0&&swatch->y>=60&&swatch->x+swatch->w<=page->w&&swatch->y+swatch->h<=page->h);
+   assert(swatch->w>=lv::theme::min_touch&&swatch->h>=48&&swatch->x>=0&&swatch->y>=60&&swatch->x+swatch->w<=page->w&&swatch->y+swatch->h<=page->h);
    page->flags|=1;fake::send(swatch,7);assert(picks==i);page->flags&=~1U;
    fake::send(swatch,7);assert(picks==i+1&&selected==filament_solid_colour(i)&&!picker.modal());
   }
-  assert(!filament_solid_colour(60));
+  assert(kFilamentSolidColourCount==70&&!filament_solid_colour(70));
   assert(picker.show(page,"#ffffff"));
   auto*families=static_cast<fake::Node*>(picker.modal());fake::Node*blue_family=nullptr;
   for(auto*child:families->children)for(auto*label:child->children)if(label->text=="Blue")blue_family=child;
-  assert(blue_family);fake::send(blue_family,7);assert(picks==60&&picker.modal());
+  assert(blue_family);fake::send(blue_family,7);assert(picks==70&&picker.modal());
   fake::Node*blue=nullptr;for(auto*child:families->children)if(child->y==288&&child->background_color==0xff009cdeU)blue=child;
-  assert(blue&&blue->w>=90&&blue->h>=48);
-  fake::Node*violet_family=nullptr,*pink_family=nullptr;unsigned family_count=0;
+  assert(blue&&blue->w>=lv::theme::min_touch&&blue->h>=48);
+  fake::Node*violet_family=nullptr,*pink_family=nullptr,*teal_family=nullptr;unsigned family_count=0;
   for(auto*child:families->children)if(child->y==104||child->y==174){
    ++family_count;assert(child->w>=110&&child->h>=60);
-   for(auto*caption:child->children){if(caption->text=="Violet")violet_family=child;if(caption->text=="Pink /\nmagenta")pink_family=child;}
+   for(auto*caption:child->children){if(caption->text=="Violet")violet_family=child;if(caption->text=="Pink /\nmagenta")pink_family=child;if(caption->text=="Teal /\ncyan")teal_family=child;}
   }
-  assert(family_count==10&&violet_family&&pink_family);
-  fake::send(violet_family,7);assert(picks==60);
+  assert(family_count==10&&violet_family&&pink_family&&teal_family);
+  fake::send(violet_family,7);assert(picks==70);
   for(auto*child:families->children)if(child->y==288)assert(child->background_color!=0xffe10098U);
-  fake::send(pink_family,7);assert(picks==60);bool magenta=false;
+  fake::send(pink_family,7);assert(picks==70);bool magenta=false;
   for(auto*child:families->children)if(child->y==288&&child->background_color==0xffe10098U)magenta=true;
   assert(magenta);picker.close();
 
+  // Pure primaries and secondaries, and the stock black, are offered in their own family,
+  // and fit finger-sized on the 800 px screen.
+  {
+   struct Pure{const char*colour;const char*family;};
+   const Pure pure[]={{"#ff0000","Red"},{"#00ff00","Green"},{"#0000ff","Blue"},{"#ffff00","Yellow"},
+    {"#00ffff","Teal / cyan"},{"#ff00ff","Pink / magenta"},{"#0c0809","Neutral"}};
+   assert(SolidColourPicker::family_of(kFilamentSolidColourCount-1)==9);
+   for(unsigned i=0;i<kFilamentSolidColourCount;++i)assert(std::string(filament_solid_colour(i))!="#000000");
+   // Neighbouring shades differ visibly (CIE76 delta E of at least 11.5) and
+   // each family runs light to dark.
+   auto lab=[](const char*hex){
+    std::uint32_t rgb=0;assert(stock_rgb(hex,rgb));
+    auto lin=[](double c){c/=255.0;return c>0.04045?std::pow((c+0.055)/1.055,2.4):c/12.92;};
+    const double r=lin((rgb>>16)&255),g=lin((rgb>>8)&255),b=lin(rgb&255);
+    auto f=[](double t){return t>0.008856?std::cbrt(t):7.787*t+16.0/116.0;};
+    const double x=f((0.4124*r+0.3576*g+0.1805*b)/0.95047),y=f(0.2126*r+0.7152*g+0.0722*b),z=f((0.0193*r+0.1192*g+0.9505*b)/1.08883);
+    return std::array<double,3>{{116*y-16,500*(x-y),200*(y-z)}};
+   };
+   for(unsigned f=0;f<10;++f)for(unsigned i=f*kFilamentSolidShades;i+1<(f+1)*kFilamentSolidShades;++i){
+    const auto a=lab(filament_solid_colour(i)),b=lab(filament_solid_colour(i+1));
+    assert(std::sqrt((a[0]-b[0])*(a[0]-b[0])+(a[1]-b[1])*(a[1]-b[1])+(a[2]-b[2])*(a[2]-b[2]))>=11.5);
+    assert(a[0]+0.5>=b[0]);
+   }
+   auto*wide=fake::make(fake::screen);wide->w=800;wide->h=480;
+   for(const auto&p:pure){
+    unsigned index=kFilamentSolidColourCount;
+    for(unsigned i=0;i<kFilamentSolidColourCount;++i)if(std::string(filament_solid_colour(i))==p.colour)index=i;
+    assert(index<kFilamentSolidColourCount);
+    assert(std::string(SolidColourPicker::family_label(SolidColourPicker::family_of(index)))==p.family);
+    std::uint32_t rgb=0;assert(stock_rgb(p.colour,rgb));
+    assert(picker.show(wide,p.colour));auto*shown=static_cast<fake::Node*>(picker.modal());
+    fake::Node*swatch=nullptr;std::string title;
+    for(auto*child:shown->children){if(child->y==288&&child->background_color==rgb)swatch=child;if(child->y==246)title=child->text;}
+    assert(swatch&&swatch->w>=lv::theme::min_touch&&swatch->h>=lv::theme::min_touch&&swatch->x+swatch->w<=wide->w);
+    assert(title=="Choose a shade · "+std::string(p.family));
+    picker.close();
+   }
+   fake::del(wide);
+  }
+
   assert(picker.show(page,"#123456"));auto*modal=static_cast<fake::Node*>(picker.modal());
   fake::Node*cancel=nullptr;for(auto*child:modal->children)for(auto*label:child->children)if(label->text=="CANCEL")cancel=child;
-  assert(cancel&&cancel->background_opacity==0&&cancel->border_width==0);fake::send(cancel,7);assert(cancels==1&&picks==60&&!picker.modal());
+  assert(cancel&&cancel->background_opacity==0&&cancel->border_width==0);fake::send(cancel,7);assert(cancels==1&&picks==70&&!picker.modal());
   assert(picker.show(page,"#ffffff"));fake::del(page);assert(!picker.modal());
  }
 

@@ -131,6 +131,9 @@ class PausedService:
             return {"available": True, "origin": context, "head": origin["head"],
                     "serviced": bool(origin.get("serviced")),
                     "wipe_completed": bool(origin.get("ready")),
+                    "filament_change": bool(origin.get("filament_change")),
+                    "declared_filament": origin.get("declared_filament"),
+                    "declaration_note": origin.get("declaration_note", ""),
                     "filament_required": sorted(set(origin.get("filament_required", [])) | {origin["head"]})}
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             return {"available": False, "reason": str(error)}

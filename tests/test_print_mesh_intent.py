@@ -51,7 +51,7 @@ def test_other_pending_settings_skip_save_without_losing_edits(guarded_config):
     v.material.cmd_SAVE_PRINT_MESH(command)
     assert not v.material._print_mesh_persisted
     assert 'pending config sections' in messages[0]
-    assert 'Printing can continue' in messages[0]
+    assert 'Printing continues' in messages[0]
     assert v.path.read_bytes() == before and v.config.status_save_pending == pending
     assert not v.restarts
 
@@ -90,7 +90,7 @@ def test_skipped_mesh_cannot_commit_recovery(guarded_config):
     v.material.cmd_RECOVERY_JOB_COMMIT(command)
     assert v.material._pending_recovery_submission is None
     assert v.material._deposition_envelope is None
-    assert 'Power-loss recovery unavailable' in messages[-1]
+    assert 'This print will not be saved for continuing later' in messages[-1]
 
 
 def test_failed_directory_sync_never_leaves_config_missing(guarded_config, monkeypatch):
@@ -119,7 +119,7 @@ def test_unreadable_current_config_skips_optional_mesh_save(guarded_config):
     v.material.cmd_SAVE_PRINT_MESH(command)
     assert v.path.read_bytes() == before
     assert not v.material._print_mesh_persisted
-    assert 'missing.cfg' in messages[0] and 'Printing can continue' in messages[0]
+    assert 'missing.cfg' in messages[0] and 'Printing continues' in messages[0]
 
 
 def test_print_mesh_save_refuses_existing_positive_probe_offset(guarded_config):

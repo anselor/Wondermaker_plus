@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define WMP_NATIVE_TEST 1
-#include "native/stock_progress_panel.hpp"
+#include "native/ui/progress_panel.hpp"
 #include "native/bootstrap.cpp"
 #include "native/loopback_http.hpp"
 #include "filament_service_fixture.hpp"
@@ -18,8 +18,19 @@
 #include "native/stock_ace_filaments.hpp"
 #include "native/confirm_dialog.hpp"
 #include "native/ui/slot_card.hpp"
+#include "native/ui/keyed_controls.hpp"
+#include "native/ui/keyed_widgets.hpp"
 #include "native/ui/page_shell.hpp"
 #include "native/ui/form_page.hpp"
+#include "native/ui/text_block.hpp"
+#include "native/ui/figure.hpp"
+#include "native/ui/picture.hpp"
+#include "native/ui/settings_row.hpp"
+#include "native/ui/control_set.hpp"
+#include "native/ui/appearance_mask.hpp"
+#include "native/ui/layer_popup.hpp"
+#include "native/ui/surface.hpp"
+#include "native/ui/decorations.hpp"
 #include "native/stock_probe_editor.hpp"
 #include "native/setup_completion.hpp"
 #include <cstdlib>
@@ -49,6 +60,7 @@ struct RuntimeReceiptTest {
  }
  static void publish(Runtime&r,const Json&data){r.status_.edit()=data;r.status_.advance();r.status_.received(r.ui_.now_ms());}
  static bool activity_shown(const Runtime&r){return r.openace_activity_.active();}
+ static void deliver_standalone(Runtime&r,wmp_openace::HttpPort&h){r.standalone_.deliver_stop(h);}
  static void update_running(Runtime&r,const Json&data){r.update_running_now(data);}
  static bool calibration_cancel(Runtime&r){return r.request_calibration_cancel();}
  static const RunningNow&running(const Runtime&r){return r.running_now_;}
@@ -67,6 +79,16 @@ struct RuntimeReceiptTest {
  static Json usb_result(Runtime&r){return r.usb_worker_->result(r.usb_origin_);}
  static void usb_tick(Runtime&r){r.update_usb_preview();}
  static Json ace_source(Runtime&r){return r.stock_filament_.ace_controls().selected_source();}
+ static bool preload_open(const Runtime&r){return r.preload_.open();}
+ // The settings backend observes status on the worker thread in production.
+ static void settings_observe(Runtime&r,Json data){r.filament_settings_.observe(data);}
+ static bool preload_progress(const Runtime&r){return r.preload_.progress_shown();}
+ static void preload_colour(Runtime&r,const std::string&id,const std::string&colour){r.stock_filament_.ace_controls().colour_draft(id,colour);}
+ static void discard_draft(Runtime&r){r.stock_filament_.ace_controls().discard_drafts();}
+ static bool draft_changed(Runtime&r){return r.stock_filament_.ace_controls().draft_changed();}
+ static std::string edit_receipt(const Runtime&r){return r.stock_edit_receipt_;}
+ static bool pause_prompt(const Runtime&r){return r.pause_prompt_.active();}
+ static void pause_load(Runtime&r,unsigned head){r.pause_prompt_.review(head);}
  static void ace_colour_draft(Runtime&r,const Json&data,const std::string&id){
   assert(r.stock_identity_.begin_source(data,id,"color"));r.stock_ace_edit_=true;r.stock_material_owned_=true;r.stock_edit_field_="color";
  }
@@ -155,8 +177,21 @@ struct RuntimeReceiptTest {
  static std::uint64_t publication(Runtime&r){return r.status_.publication();}
  static Json status(Runtime&r){return *r.stock_snapshot();}
  static bool heater_off(Runtime&r,unsigned head){return r.send_physical_off(head);}
+ static std::string off_message(Runtime&r){std::lock_guard<std::mutex>lock(r.mutex_);return r.off_message_;}
+ static void set_off_message(Runtime&r,const std::string&value){std::lock_guard<std::mutex>lock(r.mutex_);r.off_message_=value;}
+ static std::string tool_notice(const Runtime&r){return r.stock_filament_.message_text();}
+ static Receipt ace_submit(Runtime&r,const Json&raw,const Request&request){r.backend_.update(raw,"rev",true);return r.backend_.submit(request);}
+ static Receipt ace_held(Runtime&r,const std::string&command){return r.backend_.held(command);}
+ static Receipt settings_submit(Runtime&r,const Request&request){return r.filament_settings_.submit(request);}
+ static bool dryer(Runtime&r){return r.stock_filament_.ace_controls().dryer_submit("ace0",true,50,60);}
  static void pending_app(Runtime&r,const Json&data){r.app_.update(data);const_cast<Json&>(r.app_.operation())={{"id","previous-start"},{"action","start_print"},{"owner","standalone"},{"session",data.value("session","")},{"state","pending"}};}
+ static void prior_operation(Runtime&r,const Json&data,const std::string&state,bool delivery){
+  r.app_.update(data);auto&op=const_cast<Json&>(r.app_.operation());
+  op={{"id","previous-start"},{"action","start_print"},{"owner",data.value("owner","")},{"session",data.value("session","")},{"state",state}};
+  if(delivery)op["delivery_pending"]=true;
+ }
  static Json app_operation(Runtime&r){return r.app_.operation();}
+ static bool app_reprint(const Runtime&r){return r.app_.reprint_pending();}
  static Json app_preview(Runtime&r){return r.app_.preview_state();}
  static void preview_back(Runtime&r){r.stock_preview_.close();r.update_stock_preview();}
  static Receipt queue_temperature(Runtime&r){auto s=*r.stock_snapshot();return r.standalone_.submit({"temperature",s.at("revision"),"standalone",{{"head","h0"},{"target",200}}});}
@@ -164,6 +199,9 @@ struct RuntimeReceiptTest {
  static std::string tool_receipt(const Runtime&r){return r.tool_receipt_;}
  static void update_tool(Runtime&r){r.update_tool_view();}
  static void deliver_tool(Runtime&r,wmp_openace::HttpPort&wire){r.standalone_.deliver(wire);}
+ static Receipt filament_retry(Runtime&r,const Json&offer){return r.filament_procedure_.retry(offer);}
+ static void standalone_observe(Runtime&r,Json data){r.standalone_.observe(data);}
+ static bool send_setting(Runtime&r,const std::string&script){return r.diagnostics_.send(script);}
  static void draft_nozzle(Runtime&r,void*page,const Json&data){r.nozzle_editor_.update(data);assert(r.nozzle_editor_.show(page,0));}
  static void close_nozzle(Runtime&r){r.nozzle_editor_.close();}
  static void terminal_cancel(Runtime&r,void*page){assert(r.cancel_progress_.open(page,{{"id","done"},{"kind","print_cancel"},{"state","complete"},{"fresh",true},{"receipt",{{"state","complete"}}}}));}
@@ -247,6 +285,7 @@ struct Http : wmp_openace::HttpPort {
 #include "progress_ui_contract.hpp"
 #include "screen_header_contract.hpp"
 #include "nozzle_scrub_lifecycle.hpp"
+#include "native_lifecycle_bed_temperature.hpp"
 static int subscription_replay(int port,const std::string&mode,const char* capture){
  const bool preview=mode=="preview",paired=mode!="standalone"&&!preview,discovery_test=mode=="candidates"||mode=="replacements";
  const bool modern_adoption=mode=="modern-adoption";
@@ -327,7 +366,7 @@ static int subscription_replay(int port,const std::string&mode,const char* captu
    const auto&expected=management.at("add_candidates");
    assert(data.at("candidates").size()==expected.size());
    if(!expected.empty())assert(data.at("candidates").at(0).at("context")==expected.at(0).at("expect_context"));
-   if(mode=="replacements")assert(data.at("units").at(0).at("accept_context")==management.at("units").at("ace0").at("accept_context"));
+   if(mode=="replacements")assert(!data.at("units").at(0).contains("accept_context"));
   }
   if(mode=="producer"&&data.value("fresh",false)){
    for(const auto&source:data.at("sources"))if(source.at("id")=="ace0:0")colours.insert(source.at("identity").at("color").get<std::string>());
@@ -367,15 +406,31 @@ template<class Done,class Step>static bool test_wait(Done done,Step step){
  return true;
 }
 template<class Done>static bool test_wait(Done done){return test_wait(done,[]{std::this_thread::yield();});}
+#include "native_lifecycle_surface.hpp"
 #include "native_lifecycle_components.hpp"
+#include "native_lifecycle_ui_controls.hpp"
+#include "native_lifecycle_overlays.hpp"
 #include "native_lifecycle_preview.hpp"
+#include "native_lifecycle_print_setup.hpp"
 #include "native_lifecycle_home.hpp"
 #include "native_lifecycle_calibration.hpp"
 #include "native_lifecycle_recovery.hpp"
 #include "native_lifecycle_filament.hpp"
 #include "native_lifecycle_ace.hpp"
+#include "native_lifecycle_ace_identity.hpp"
+#include "native_lifecycle_editor_scroll.hpp"
+#include "native_lifecycle_hold.hpp"
+#include "native_lifecycle_prep_activity.hpp"
+#include "native_lifecycle_preload.hpp"
+#include "native_lifecycle_attention.hpp"
+#include "native_lifecycle_openace_done.hpp"
+#include "native_lifecycle_coverage.hpp"
 int main(int argc,char**argv){
+ surface_tests();
+ surface_component_test();
  keyed_tree_test();
+ keyed_controls_test();
+ keyed_widgets_test();
  temp_field_test();
  notice_bar_test();
  head_tabs_jog_pad_test();
@@ -383,8 +438,18 @@ int main(int argc,char**argv){
  procedure_view_test();
  page_shell_test();
  form_page_test();
+ action_bar_font_test();progress_scroll_hint_test();
+ text_block_test();
+ figure_test();
+ picture_test();
+ settings_row_test();
+ control_set_test();
+ appearance_mask_test();
+ decorations_test();
  home_status_actions_test();
  running_now_view_test();
+ overlay_tests();
+ surface_rule_table_test();
  for(int end:{-107,107}){
   int previous=0,updates=0;
   for(int ms=0;ms<=1013;++ms){
@@ -399,19 +464,33 @@ int main(int argc,char**argv){
  if((argc==4||argc==5)&&std::string(argv[1])=="--subscription")return subscription_replay(std::stoi(argv[2]),argv[3],argc==5?argv[4]:nullptr);
  if(argc==4&&std::string(argv[1])=="--header-fit")return screen_header_contract(argv[2],argv[3]);
  if(argc==3&&std::string(argv[1])=="--progress-fit")return progress_ui_contract(argv[2]);
+ if(argc==2&&std::string(argv[1])=="--bed-temperature-fit")return bed_temperature_fit();
  widget_tests();
  assert(argc==3);std::ifstream input(argv[1]);Json data;input>>data;data["capabilities"]["save_identity"]=true;data["capabilities"]["save_unit"]=true;StubBackend backend;
  Json preview_fixture;
  preview_page_tests(argv,data,preview_fixture);
  Port port;Http http;std::ifstream raw_input(argv[2]);raw_input>>http.ace;
  preview_runtime_tests(data,http,port,preview_fixture);
+ print_setup_tests(http,port,preview_fixture);
  fake::Node*retained=nullptr;
  home_tests(data,http,port,retained);
  calibration_tests(data,http,port);
+ bed_temperature_tests(data);
+ bed_temperature_after_result_back(data);
+ klipper_error_text_test();
  nozzle_scrub_lifecycle(data);
+ cancelled_calibration_restarts_after_held_cleanup(data);
  guide_calibration_tests(data);
  calibration_reopen_tests();
  recovery_tests(argv,data,http,port);
  filament_tool_tests(data,http,port,retained);
  ace_unit_tests(argv,data,backend,http,port);
+ ace_identity_tests(argv);
+ editor_scroll_tests(data);
+ hold_lend_tests();
+ prep_activity_tests(argv,port);
+ preload_tests(argv,port);
+ attention_tests(argv,port);
+ openace_done_recover_tests(argv);
+ coverage_tests(argv,port);
 }

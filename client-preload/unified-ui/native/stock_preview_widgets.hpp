@@ -62,6 +62,23 @@ public:
   if(!start||!cancel||required.count(start)||required.count(cancel))return false;
   w.start=start;w.cancel=cancel;w.thumbnail=find_thumbnail(w.content);return true;
  }
+ // draw_preview creates each option as lv_btn + lv_img (option_icons) +
+ // lv_label (0x537f54, kept in a stack local). Return the option's only
+ // label child, or null when the tree does not have exactly one.
+ static void*option_label(const StockPreviewWidgets&w,unsigned i){
+  if(i>=3||!stock_object_valid(w.options[i]))return nullptr;
+  void*found=nullptr;
+  const auto count=stock_function<unsigned(*)(void*)>(lv_obj_get_child_cnt)(w.options[i]);
+  if(count>8)return nullptr;
+  for(unsigned c=0;c<count;++c){
+   auto*child=stock_function<void*(*)(void*,int)>(lv_obj_get_child)(w.options[i],int(c));
+   if(!stock_object_valid(child)||child==w.option_icons[i])continue;
+   if(!stock_function<bool(*)(void*,const void*)>(lv_obj_check_type)(child,reinterpret_cast<const void*>(lv_label_class)))continue;
+   if(found)return nullptr;
+   found=child;
+  }
+  return found;
+ }
  // The constructor keeps the image local (0x537b3c), not in a global.
  // Identify only the unique image inside its direct 149x149 content panel.
  // Geometry alone is insufficient: require image class, exact ancestry and

@@ -126,6 +126,38 @@ class PickupChecks:
         raise error
 
 
+    def cmd_SETTLE_DOCK_RELEASE(self, gcmd):
+        """Observation only, before the stock _CHECK_T_SEQUENCE reads docked<N>.
+
+        M400 finishes motion, not delivery of the toolboard's switch report.
+        Wait up to 0.5 s for docked<N> to clear; never raise, write or move.
+        The stock check that follows still decides.
+        """
+        head = gcmd.get_int("HEAD", minval=0, maxval=3)
+        printer = self.material.printer
+        reactor = printer.get_reactor()
+        def read(name, field):
+            try:
+                return printer.lookup_object(name).get_status(reactor.monotonic()).get(field)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return None
+        def stopped():
+            gcode = printer.lookup_object("gcode", None)
+            return printer.is_shutdown() or getattr(gcode, "quick_stop_flag", False)
+        saved = read("save_variables", "variables") or {}
+        if saved.get("fail_flag", 0) != 0 or saved.get("is_nozzle_setting", 0):
+            return
+        name = "filament_switch_sensor docked%d" % head
+        start = reactor.monotonic()
+        initial = observed = read(name, "filament_detected")
+        while observed is True and reactor.monotonic() - start < .5 - 1e-9 and not stopped():
+            reactor.pause(min(start + .5, reactor.monotonic() + .05))
+            if stopped():
+                break
+            observed = read(name, "filament_detected")
+        logging.info("Pickup dock release settle head=%d initial=%r final=%r elapsed=%.3fs",
+                     head, initial, observed, reactor.monotonic() - start)
+
     def _pickup_sensors(self):
         now = self.material.printer.get_reactor().monotonic()
         def read(name, field):

@@ -133,9 +133,6 @@ inline Json inspect_file_tools(const std::string&root,const std::string&file,con
   return cached;
  }
  std::set<unsigned>tools;std::string line;bool comment=false,overflow=false;
- std::string header_comment;unsigned line_number=0;
- Json header_tools=Json::array();
- const std::string filament_header="; filament:";
  auto add_tool=[&](const std::string&index){
   if(index.empty()||index.size()>2||index.find_first_not_of("0123456789")!=std::string::npos||
      (index.size()>1&&index.front()=='0')||unsigned(std::stoi(index))>max_tool)
@@ -143,24 +140,6 @@ inline Json inspect_file_tools(const std::string&root,const std::string&file,con
   tools.insert(unsigned(std::stoi(index)));
  };
  auto consume=[&]{
-  ++line_number;
-  if(header_comment.size()<256&&header_comment.compare(0,filament_header.size(),filament_header)==0){
-   Json declared=Json::array();
-   std::size_t start=filament_header.size();
-   for(;;){
-    const auto comma=header_comment.find(',',start);
-    auto token=header_comment.substr(start,comma==std::string::npos?comma:comma-start);
-    const auto first=token.find_first_not_of(" \t\r"),last=token.find_last_not_of(" \t\r");
-    if(first==std::string::npos){declared=Json::array();break;}
-    token=token.substr(first,last-first+1);
-    if(token.size()>2||token.find_first_not_of("0123456789")!=std::string::npos){declared=Json::array();break;}
-    declared.push_back(std::stoi(token));
-    if(comma==std::string::npos)break;
-    start=comma+1;
-   }
-   header_tools=std::move(declared);
-  }
-  header_comment.clear();
   auto first=line.find_first_not_of(" \t\r");if(first==std::string::npos){line.clear();return;}
   auto text=line.substr(first);for(char&c:text)if(c>='a'&&c<='z')c=char(c-'a'+'A');
   auto end=text.find_first_of(" \t\r");auto command=text.substr(0,end);
@@ -185,11 +164,8 @@ inline Json inspect_file_tools(const std::string&root,const std::string&file,con
  {
  char buffer[65536];for(;;){if(!current())throw std::runtime_error("Preview selection changed");auto count=::fread(buffer,1,sizeof(buffer),stream.get());
   for(std::size_t i=0;i<count;++i){const char c=buffer[i];if(c=='\n'){consume();comment=overflow=false;}
-   else if(!comment&&(c==';'||c=='#')){
-    comment=true;
-    if(line_number<64&&line.find_first_not_of(" \t\r")==std::string::npos)header_comment+=c;
-   }else if(!comment){if(line.size()<4096)line+=c;else overflow=true;}
-   else if(!header_comment.empty()&&header_comment.size()<256)header_comment+=c;}
+   else if(!comment&&(c==';'||c=='#'))comment=true;
+   else if(!comment){if(line.size()<4096)line+=c;else overflow=true;}}
   if(count<sizeof(buffer)){if(::ferror(stream.get()))throw std::runtime_error("Print file read failed");break;}
  }
  consume();
@@ -209,8 +185,6 @@ inline Json inspect_file_tools(const std::string&root,const std::string&file,con
  if(tools.empty())throw NoExplicitPreviewTool();
  result["wmp_used_tools"]=indices;
  if(manual_swap)result["wmp_manual_swap"]=true;
- auto sorted_header=header_tools;std::sort(sorted_header.begin(),sorted_header.end());
- if(sorted_header==indices)result["wmp_preset_tools"]=std::move(header_tools);
  return result;
 }
 // Keep preset details only when they describe this same file revision.

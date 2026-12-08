@@ -181,9 +181,8 @@ int main() {
  calibrate_shows_each_heads_readings();
  readings_ignore_heads_outside_the_run();
  remeasure_resets_a_heads_row();
- touch_stops_attention_once();
+ attention_lasts_until_the_prompt_ends();
  recheck_shows_each_heads_readings();
- door_opening_stops_attention();
- door_open_before_the_signal_keeps_it_on();
+ doors_leave_attention_to_klipper();
  return_prompt_and_recheck_signal_stops_and_returns();
 }

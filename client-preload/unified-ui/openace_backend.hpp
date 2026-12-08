@@ -14,22 +14,24 @@ namespace wmp_ui {
 class OpenAceBackend : public Backend {
 public:
  explicit OpenAceBackend(wmp_openace::UiChannel& channel):channel_(channel){}
+ // Sees each built command before it is queued. A receipt with a state is
+ // returned instead of queueing it (openACE start-up hold).
+ std::function<Receipt(const std::string&command)> held;
  void update(Json raw, std::string revision, bool fresh) {raw_=std::move(raw);revision_=std::move(revision);fresh_=fresh;}
  const Json&mapping_request()const{return mapping_request_;}
  std::string unavailable(const std::string& action)const override {
   if(!fresh_)return "Fresh openACE status is required: status marked stale.";
   if(!raw_.is_object())return "openACE status object is unavailable.";
   if(!raw_.contains("session_id"))return "openACE status has no session_id.";
-  if(raw_.contains("editor")&&(action=="save_identity"||action=="save_unit"||action=="adopt"||action=="accept_replacement"))
+  if(raw_.contains("editor")&&(action=="save_identity"||action=="save_unit"||action=="adopt"))
    return raw_.at("editor").value("write_fence",Json())==Json(1)?"":"Editor writes are unavailable.";
-  if(action=="save_identity"||action=="adopt"||action=="save_unit"||action=="accept_replacement"){
+  if(action=="save_identity"||action=="adopt"||action=="save_unit"){
    const auto management=raw_.value("management",Json::object());
    if(!wmp_openace::management_capability(management,"version"))return "Installed openACE management interface is unsupported.";
    if(action=="adopt"&&!wmp_openace::management_capability(management,"unit_add_expect_context"))return "Installed openACE does not support adoption from the screen.";
-   if(action=="accept_replacement"&&!wmp_openace::management_capability(management,"unit_accept_expect_context"))return "Installed openACE does not support replacement acceptance from the screen.";
    if(action=="save_identity"&&!wmp_openace::management_capability(management,"identity_settings"))return "Installed openACE does not expose editable filament metadata.";
   }
-  if(action=="save_identity"||action=="adopt"||action=="adopt_atomic"||action=="save_unit"||action=="accept_replacement"||action=="save_assignments"||action=="refresh_assignments"||action=="remove_unit")return "";
+  if(action=="save_identity"||action=="adopt"||action=="adopt_atomic"||action=="save_unit"||action=="save_assignments"||action=="refresh_assignments"||action=="remove_unit")return "";
   return "The unified "+action+" adapter is not implemented yet.";
  }
  Receipt submit(const Request&r)override {
@@ -46,13 +48,13 @@ public:
     request={{"action","tool_map_apply"},{"edit",edit},{"session",r.arguments.at("helper_session")},
      {"id",mapping_prefix_+std::to_string(++mapping_serial_)},{"candidate",candidate},
      {"editor_revision",editor.at("revision")}};
-   }else if(raw_.contains("editor")&&(r.action=="save_identity"||r.action=="save_unit"||r.action=="adopt"||r.action=="accept_replacement")){
+   }else if(raw_.contains("editor")&&(r.action=="save_identity"||r.action=="save_unit"||r.action=="adopt")){
     const auto&editor=raw_.at("editor");
     request={{"editor_fence",{{"session",editor.at("session")},{"revision",editor.at("revision")}}}};
-    if(r.action=="adopt"||r.action=="accept_replacement"){
-     request["action"]=r.action=="adopt"?"unit_add":"unit_accept";
+    if(r.action=="adopt"){
+     request["action"]="unit_add";
      request["unit"]=r.arguments.at("logical_name");
-     if(r.action=="adopt")request["context"]=r.arguments.at("context");
+     request["context"]=r.arguments.at("context");
     }else if(r.action=="save_identity"){
      const auto&draft=r.arguments.at("draft");
      request["action"]="set_filament";
@@ -76,7 +78,6 @@ public:
      request["action"]="unit_rename";request["unit"]=unit;request["name"]=draft.at("name");
     }
    }else if(r.action=="adopt")request={{"action","unit_add"},{"unit",r.arguments.at("logical_name")},{"context",r.arguments.at("context")}};
-   else if(r.action=="accept_replacement")request={{"action","unit_accept"},{"unit",r.arguments.at("logical_name")},{"context",r.arguments.at("context")}};
    else if(r.action=="remove_unit")request={{"action","unit_remove"},{"unmap",true},{"unit",r.arguments.at("unit")}};
    else if(r.action=="refresh_assignments"){
     const auto&record=r.arguments.at("record");
@@ -134,6 +135,7 @@ public:
     request={{"action","unit_rename"},{"unit",uid},{"name",draft.at("name")}};
    }
    auto command=wmp_openace::management_command(raw_,request);
+   if(held){auto routed=held(command);if(!routed.state.empty())return routed;}
    channel_.set_management_open(true);
    auto ticket=channel_.enqueue_management(request,command,raw_.at("session_id").get<std::int64_t>());
    if(!ticket)return {"","refused","Command queue busy; nothing was sent."};

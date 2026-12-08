@@ -94,4 +94,8 @@ def test_coupling_region_changes_only_invocation_bookkeeping(name, previous):
     body = parser.get('gcode_macro ' + name, 'gcode')
     pattern = r'(?m)^[ \t]*\{% if printer\.wm_material is defined and printer\.openace is not defined and printer\.AFC is not defined %\}\n[ \t]*_WMP_COUPLING_(?:BEGIN|END)[^\n]*\n[ \t]*\{% endif %\}\n?'
     original, count = re.subn(pattern, '', body)
+    # The dock release settle (stock route with openACE) is observation only.
+    settle = r'(?m)^[ \t]*\{% if printer\.wm_material is defined and printer\.AFC is not defined and printer\.openace is defined and not printer\.wm_material\.physical_head_service\|default\(false\) %\}\n[ \t]*_WMP_SETTLE_DOCK_RELEASE HEAD=\{target_tool\}\n[ \t]*\{% endif %\}\n?'
+    original, settled = re.subn(settle, '', original)
+    assert settled == (1 if name == '_LOCK_TOOL' else 0)
     assert count == 2 and analysis.macro_digest(original) == previous

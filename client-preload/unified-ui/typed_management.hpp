@@ -8,6 +8,9 @@
 #undef management_command
 namespace wmp_openace {
 inline std::string management_command(const json&status,const json&request) {
+ // A different ACE is a new unit (openACE unit-is-its-UID): no command takes it
+ // into an existing unit, so the sealed OPENACE_UNIT_ACCEPT form is never built.
+ if(request.value("action","")=="unit_accept")throw std::runtime_error("A different ACE is added as a new ACE.");
  if(request.value("action","")=="unit_remove"&&request.value("unmap",false)){
   if(status.value("unit_remove_unmap",json())!=json(true))throw std::runtime_error("This openACE version does not support removing assigned units.");
   const auto unit=exact_text(request,"unit");

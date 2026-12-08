@@ -19,15 +19,18 @@ inline bool Runtime::prepare_usb_preview(const std::string&path){
  return true;
 }
 inline bool Runtime::prepare_stock_preview(const std::string&path,bool leveling,bool timelapse,bool available){
+ const bool reprint=path==reprint_path_;reprint_path_.clear();
  if(!preview_path(path))return false;
- const auto old=app_.operation();if(!mode_of(*stock_snapshot()).standalone()&&(old.value("state","")=="pending"||old.value("delivery_pending",false)))return false;
+ // Setup opens even while an earlier operation is unresolved; App keeps
+ // Start disabled until it settles.
+ const auto old=app_.operation();
  usb_preview_.close();
  native_previous_operation_=old.value("id","");
  stock_preview_.close();close();temperature_keypad_.close();text_keyboard_.close();filament_procedure_.close();filament_refusal_notice_.close();stock_picker_.close();
  {std::lock_guard<std::mutex>lock(mutex_);selected_file_=path;++preview_generation_;selected_options_={{"leveling",leveling},{"timelapse",timelapse},{"available",available}};}
  preview_details_needed_.store(true);
  native_preview_session_=true;pending_preview_=path;pending_options_={{"leveling",leveling},{"timelapse",timelapse},{"available",available}};
- app_.print_options(leveling,timelapse,available);app_.loading_preview(path);return true;
+ app_.print_options(leveling,timelapse,available);app_.loading_preview(path,reprint);return true;
 }
 inline bool Runtime::stock_preview_created(const StockPreviewWidgets&widgets,const std::string&white){
  if(!native_preview_session_)return false;
@@ -81,16 +84,16 @@ inline void Runtime::refresh_preview(const std::string&selected,std::uint64_t ge
    if(!manual_presets)error=e.what();
   }catch(const std::exception&e){error=std::string(e.what())+". Review or reslice this file, then reopen it.";}
  }
+ // openACE: every two-digit body tool is kept; a tool past openACE's tool
+ // count gets its own row reason (openace_tool_rows).
  if(inspect_ace&&error.empty())try{
   if(root.empty())throw std::runtime_error("G-code directory unavailable");
-  auto inspected=inspect_file_tools(root,selected,[this,selected,generation]{std::lock_guard<std::mutex>lock(mutex_);return selected==selected_file_&&generation==preview_generation_;},inspected_metadata_,31);
+  auto inspected=inspect_file_tools(root,selected,[this,selected,generation]{std::lock_guard<std::mutex>lock(mutex_);return selected==selected_file_&&generation==preview_generation_;},inspected_metadata_,99);
   const auto modified=metadata.value("modified",Json());
   if(metadata.value("size",Json())!=inspected.at("size")||!modified.is_number()||
      std::abs(modified.get<double>()-inspected.at("modified").get<double>())>0.000001)
    throw std::runtime_error("Print file changed before tool inspection");
-  metadata.erase("wmp_preset_tools");
   metadata["wmp_used_tools"]=inspected.at("wmp_used_tools");
-  if(inspected.contains("wmp_preset_tools"))metadata["wmp_preset_tools"]=inspected.at("wmp_preset_tools");
   inspected_metadata_=std::move(inspected);
  }catch(const std::exception&e){error=std::string(e.what())+". Review this file before printing.";}
  if(error.empty()&&metadata.is_object()){

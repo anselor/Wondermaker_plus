@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "stock_api.hpp"
-#include "button_caption.hpp"
-#include "stock_progress_panel.hpp"
+#include "ui/progress_panel.hpp"
 #include "plr_progress_steps.hpp"
-#include "stock_dialog_backdrop.hpp"
+#include "ui/form_page.hpp"
+#include "ui/page_shell.hpp"
 #include "ui/procedure_view.hpp"
 #include "ui/temp_field.hpp"
 #include "../model.hpp"
@@ -16,56 +16,29 @@
 namespace wmp_ui { namespace native {
 // GUI-thread only. Status updates retain every widget and the scroll position.
 // Closing this view never stops or repeats an operation.
-// The full page puts CLOSE, REVIEW and STOP (left to right) on a header
-// ActionBar; the compact dialog keeps its larger buttons at the card bottom.
-// Both show the same three slots; captions change with the state.
+// The full page is a FormPage with CLOSE, REVIEW and STOP (left to right) on
+// its header ActionBar. The compact dialog is a FormPage card centred on a
+// transparent PageShell that blocks the stock page; its bar holds larger
+// buttons at the card bottom (REVIEW, CLOSE, STOP left to right). Both show
+// the same three slots; captions change with the state.
 class StockRecoveryProgress {
  struct Slot{std::string caption;bool shown,enabled;Slot(std::string c="",bool s=true,bool e=true):caption(std::move(c)),shown(s),enabled(e){}};
  enum{close_slot,review_slot,stop_slot};
  Slot slots_[3];
- StockProgressPanel progress_;ActionBar actions_;
- void*root_=nullptr,*screen_=nullptr,*stop_=nullptr,*review_=nullptr,*summary_=nullptr,*close_=nullptr,*title_=nullptr;
- bool compact_=false;int dialog_x_=0,dialog_y_=0,dialog_h_=0;
+ StockProgressPanel progress_;
+ // The page (full) or the card (compact); the compact card's blocker.
+ FormPage form_;PageShell blocker_;
+ void*screen_=nullptr,*summary_=nullptr;
+ bool compact_=false;
  Json result_=Json::object();std::string id_;bool cancel_mode_=false,externally_deleted_=false,rendered_=false;
- static void colour(void*p,std::uint32_t c){stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,c,0);}
- void*label(void*parent,const std::string&s,int x,int y,int w,int h){
-  auto*l=stock_function<void*(*)(void*)>(lv_label_create)(parent);lv::text(l,s);
-  // Negative height requests wrapping with the label's native content height,
-  // not a literal negative LVGL size (which collapses the status summary).
-  if(h<0){stock_function<void(*)(void*,int)>(lv_obj_set_width)(l,w);stock_function<void(*)(void*,int,int,int)>(lv_obj_align)(l,1,x,y);}
-  else lv::place_aligned(l,x,y,w,h);
-  // Overlay parents can inherit the stock theme's dark foreground. Give all
-  // captions/status text a readable default; stage states override it below.
-  colour(l,lv::theme::text);
-  stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(l,reinterpret_cast<void*>(compact_?MyriadPro_Regular_22:MyriadPro_Regular_16),0);return l;
- }
- void center_caption(void*button,void*label,const std::string&value){
-  center_button_caption(button,label,value);
-  stock_function<void(*)(void*,int,int)>(lv_obj_set_size)(label,148,40);
-  stock_function<void(*)(void*,int,int,int)>(lv_obj_align)(label,1,6,8);
- }
- // A compact dialog button at the bottom of the card.
- void*button(const char*s,int x){auto*b=stock_function<void*(*)(void*)>(lv_obj_create)(root_);stock_dialog_backdrop(b);lv::place_aligned(b,dialog_x_+x,dialog_y_+dialog_h_-72,160,56);
-  auto*l=label(b,s,0,0,160,56);center_caption(b,l,s);
-  stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(l,reinterpret_cast<void*>(MyriadPro_Bold_24),0);
-  lv::on_event<StockRecoveryProgress,&StockRecoveryProgress::compact_pressed>(b,7,this);return b;
- }
  void render(){
-  if(!compact_){
-   std::vector<ActionBar::Action> actions;
-   const char*ids[]={"stop","review","close"};const int order[]={stop_slot,review_slot,close_slot};
-   for(int i=0;i<3;++i){const auto&s=slots_[order[i]];actions.push_back(ActionBar::Action(ids[i],s.caption,s.enabled,s.shown));}
-   actions_.set(actions);return;
-  }
-  void*buttons[]={close_,review_,stop_};
-  for(int i=0;i<3;++i){
-   auto*b=buttons[i];if(!stock_object_valid(b))continue;const auto&s=slots_[i];
-   auto*caption=stock_function<void*(*)(void*,int)>(lv_obj_get_child)(b,0);
-   lv::text(caption,s.caption);center_caption(b,caption,s.caption);
-   colour(caption,s.enabled?lv::theme::text:lv::theme::muted);
-   lv::hidden(b,!s.shown);
-   stock_function<void(*)(void*,unsigned)>(s.enabled?lv_obj_clear_state:lv_obj_add_state)(b,128);
-  }
+  // Rightmost first: STOP, REVIEW, CLOSE on the header; STOP, CLOSE, REVIEW
+  // along the compact card's bottom edge.
+  static const char*const ids[]={"close","review","stop"}; // by slot
+  const int full[]={stop_slot,review_slot,close_slot},compact[]={stop_slot,close_slot,review_slot};
+  std::vector<ActionBar::Action> actions;
+  for(int i=0;i<3;++i){const int slot=compact_?compact[i]:full[i];const auto&s=slots_[slot];actions.push_back(ActionBar::Action(ids[slot],s.caption,s.enabled,s.shown));}
+  form_.actions(actions);
  }
  bool can_stop()const{const auto state=result_.value("receipt",Json::object()).value("state","");
   if(cancel_mode_)return result_.value("stop_pullback_now",false)&&!result_.contains("stop");
@@ -111,7 +84,7 @@ class StockRecoveryProgress {
   const auto action=resolution.value("request",Json::object()).value("action","");
   const bool verified=cancel_verified(), actionable=can_confirm()&&!verified;
   const bool stop_now=can_stop();
-  lv::text(title_,"Cancel print");
+  form_.title("Cancel print");
   slots_[close_slot]=Slot(verified?"DONE":"CLOSE",true,!result_.value("clear_pending",false));
   slots_[review_slot]=Slot("",false);
   slots_[stop_slot]=Slot(stop_now?"STOP NOW":action=="discard_saved_job"?"DISCARD":"FINISH",actionable||stop_now,actionable||stop_now);
@@ -152,41 +125,49 @@ public:
  std::function<void()>show_retirement_result;
  std::function<bool(const std::string&)>confirm_retirement;
  std::function<bool(const std::string&)>review_resolution,confirm_resolution;
- bool active()const{return stock_object_valid(root_);}
+ bool active()const{return form_.active();}
  bool take_external_deletion(){const bool deleted=externally_deleted_;externally_deleted_=false;return deleted;}
  bool tracks(const std::string&id)const{return active()&&id_==id;}
- void close(){progress_.close();rendered_=false;externally_deleted_=false;actions_.clear();auto*p=root_;root_=screen_=stop_=review_=summary_=close_=title_=nullptr;id_.clear();if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);}
+ void close(){progress_.close();rendered_=false;externally_deleted_=false;screen_=summary_=nullptr;id_.clear();form_.close();blocker_.close();}
  bool open(void*parent,const Json&result){
   close();if(!stock_object_valid(parent)||result.value("id","").empty())return false;
-  const int full_w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent),full_h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
+  // A print Stop result covers the tab pane; power-loss recovery (Continue
+  // at boot, held recovery, retirement) is an alert over the full screen.
+  cancel_mode_=result.value("kind","")=="print_cancel";
+  const auto area=cancel_mode_?surface::tab_pane(parent):surface::full_screen(parent);
+  const int full_w=area.w,full_h=area.h;
   if(full_w<400||full_h<280)return false;
   compact_=result.value("retirement_mode",false);
   const int w=compact_?std::min(full_w-48,704):full_w,h=compact_?260:full_h;
-  dialog_x_=compact_?(full_w-w)/2:0;dialog_y_=compact_?(full_h-h)/2:0;dialog_h_=h;
-  cancel_mode_=result.value("kind","")=="print_cancel";
   screen_=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);id_=result.at("id");
-  root_=stock_function<void*(*)(void*)>(lv_obj_create)(parent);stock_dialog_backdrop(root_);lv::place_aligned(root_,0,0,full_w,full_h);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(root_,lv::theme::card,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(root_,compact_?0:255,0);
-  if(compact_){auto*card=stock_function<void*(*)(void*)>(lv_obj_create)(root_);stock_dialog_backdrop(card);
-   lv::place_aligned(card,dialog_x_,dialog_y_,w,h);
-   stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(card,lv::theme::card,0);
-   stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(card,255,0);
+  FormLayout layout;layout.background=lv::theme::card;layout.top_layers=true;
+  layout.title_y=8;layout.rule_x=12;layout.rule_y=48;layout.rule_colour=0xff606060U;
+  layout.body=true;layout.body_scrollable=true;layout.action_caption_h=0;
+  if(compact_){
+   // A transparent blocker over the parent with the card centred on it; the
+   // card's buttons sit 16 px above its bottom edge.
+   PageShell::Layout blocker;blocker.opaque=blocker.title=blocker.rule=blocker.body=false;
+   if(!blocker_.open(area,blocker)){close();return false;}
+   layout.title_x=16;layout.title_reserve=16;layout.title_h=36;layout.title_font=lv::theme::font_title;
+   layout.body_x=16;layout.body_y=64;layout.body_bottom=80;
+   layout.bar_inset=20;layout.bar_y=h-72;layout.action_w=160;layout.action_h=56;layout.action_gap=20;
+   if(!form_.open(blocker_.root(),(full_w-w)/2,(full_h-h)/2,w,h,layout)){close();return false;}
+   form_.action_bar().caption_box(MyriadPro_Bold_24,6,8,6,40);
+  }else{
+   // Three header actions leave 240 px for the title.
+   layout.title_x=12;layout.title_reserve=418;layout.title_h=32;layout.title_font=lv::theme::font_title;
+   layout.body_x=8;layout.body_y=56;layout.body_bottom=8;
+   layout.bar_inset=6;layout.bar_y=0;layout.action_w=ActionBar::default_width;layout.action_h=ActionBar::default_height;layout.action_gap=ActionBar::gap;
+   if(!form_.open(area,layout)){close();return false;}
   }
-  if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(root_,&deleted,33,this)){close();return false;}
-  title_=label(root_,"",dialog_x_+(compact_?16:12),dialog_y_+8,compact_?w-32:w-430,compact_?36:32);
-  if(compact_){close_=button("CLOSE",w-360);review_=button("REVIEW",result.value("saved_print_offer",false)?std::max(0,w-540):w-232);stop_=button("STOP",w-180);}
-  else {actions_.attach(root_,w-6,dialog_y_);actions_.pressed=[this](const std::string&id){press(id);};}
-  auto*rule=stock_function<void*(*)(void*)>(lv_obj_create)(root_);stock_dialog_backdrop(rule);lv::place_aligned(rule,dialog_x_+12,dialog_y_+48,w-24,1);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(rule,0xff606060U,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(rule,255,0);
-  auto*body=stock_function<void*(*)(void*)>(lv_obj_create)(root_);stock_dialog_backdrop(body);lv::place_aligned(body,dialog_x_+(compact_?16:8),dialog_y_+(compact_?64:56),w-(compact_?32:16),compact_?h-144:h-64);
-  stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(body,16);stock_function<void(*)(void*,int)>(lv_obj_set_scroll_dir)(body,12);
-  summary_=label(body,"",8,0,w-(compact_?64:48),-1);stock_function<void(*)(void*,int)>(lv_label_set_long_mode)(summary_,0);
+  form_.action=[this](const std::string&id){press(id);};
+  form_.deleted=[this]{externally_deleted_=true;screen_=summary_=nullptr;id_.clear();};
+  summary_=form_.add(FieldRow::note("summary","",8,0,w-(compact_?64:48),-1,compact_?MyriadPro_Regular_22:MyriadPro_Regular_16).wrapping());
+  if(!summary_){close();return false;}
   // Stock popup dismissal hides this shared overlay before handing off.
   // Reveal it only after our opaque managed panel has been constructed.
   stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(parent,1);
-  if(!compact_)progress_.attach(body,0,0,w-16,h-64);
+  if(!compact_)progress_.attach(form_.rows_parent(),0,0,w-16,h-64);
   update(result);return true;
  }
  void update(const Json&result){
@@ -199,7 +180,7 @@ public:
   if(rendered_&&result==result_)return;
   rendered_=true;result_=result;const auto resolution=result.value("resolution",Json::object());
   if(result.value("saved_print_offer",false)){
-   lv::text(title_,"Saved print");
+   form_.title("Saved print");
    lv::text(summary_,result.value("message",""));
    const auto fresh=result.value("fresh",false);
    const auto can_continue=fresh&&result.value("can_continue",false);
@@ -213,7 +194,7 @@ public:
   const bool retiring=result.value("retirement_mode",false);const auto retire_action=retirement_action();
   const bool recovery_refused=retiring&&result.value("state","")=="refused"
    &&result.value("retirement",Json::object()).value("state","")!="complete";
-  lv::text(title_,retiring&&!recovery_refused?"Discard PLR":cancel_mode_?"Cancel print":"Power Loss Recovery (PLR)");
+  form_.title(retiring&&!recovery_refused?"Discard saved print":cancel_mode_?"Cancel print":"Saved print");
   const bool refused_selection=!retiring&&result.value("state","")=="refused"&&result.value("receipt",Json::object()).empty();
   const bool cancelled_early=!retiring&&result.value("state","")=="cancelled"&&result.value("before_execution",false);
   const char*close_text=cancelled_early?"DONE":refused_selection?"BACK":retiring&&!recovery_refused&&retire_action=="DISCARD"?"CANCEL":"CLOSE";
@@ -237,8 +218,8 @@ public:
   // Keep it visible while live observations recover; action gates above stay fresh.
   if(cancelled_early)summary="Recovery cancelled before preparation; nothing moved or heated.";
   else if(retiring&&phase=="complete")summary="Saved print discarded.";
-  else if(!retiring&&phase=="complete")summary="PLR complete.";
-  else if(!retiring&&phase=="abandoned")summary="Saved PLR discarded.";
+  else if(!retiring&&phase=="complete")summary="Recovery complete.";
+  else if(!retiring&&phase=="abandoned")summary="Saved print discarded.";
   else if(!result.value("fresh",false))summary="Waiting for printer status...";
   else if(retiring){
    if(phase=="complete")summary="Saved print discarded.";
@@ -246,18 +227,18 @@ public:
    else if(failed)summary="Could not confirm the saved print was discarded.";
    else summary="Checking saved print...";
   }else{
-   if(phase=="complete")summary="PLR complete.";
-   else if(phase=="abandoned")summary="Saved PLR discarded.";
+   if(phase=="complete")summary="Recovery complete.";
+   else if(phase=="abandoned")summary="Saved print discarded.";
    else if(phase=="printing")summary="Print resumed.";
    else if(phase=="paused")summary="Print paused.";
-   else if(refused_selection)summary="PLR could not start.";
-   else if(failed)summary="PLR stopped.";
+   else if(refused_selection)summary="Recovery could not start.";
+   else if(failed)summary="Recovery stopped.";
    else summary="Power Loss Recovery in progress...";
   }
   if(recovery_refused){
-   summary="PLR could not start.";
+   summary="Recovery could not start.";
    const auto reason=result.value("message","");if(!reason.empty())summary+="\n"+reason;
-   if(phase=="reviewed")summary+="\nDISCARD removes this saved PLR; CLOSE keeps it.";
+   if(phase=="reviewed")summary+="\nDISCARD removes this saved print; CLOSE keeps it.";
   }
   if(failed&&result.value("fresh",false)&&!recovery_refused){
    const auto message=retiring?retirement.value("message",result.value("message","")):result.value("message","");
@@ -271,13 +252,13 @@ public:
   if(!retiring&&!resolution_choice("reconcile").empty())
    summary+="\nUSE SAVED keeps the newer checkpoint without resuming the print.";
   if(!retiring&&!resolution_choice("abandon").empty())
-   summary+="\nDISCARD removes the saved PLR.";
+   summary+="\nDISCARD removes the saved print.";
   const auto receipt=result.value("receipt",Json::object());auto stages=Json::array();
   if(retiring){
    const auto phase=retirement.value("state","");
    const bool reviewed=retirement.contains("request")||retirement.contains("receipt"),done=phase=="complete";
    stages.push_back({{"name","Checking saved print..."},{"state",reviewed?"complete":phase=="reviewing"?"running":"future"}});
-   stages.push_back({{"name","Discard saved PLR"},{"state",done?"complete":phase=="pending"?"running":"future"}});
+   stages.push_back({{"name","Discard saved print"},{"state",done?"complete":phase=="pending"?"running":"future"}});
    stages.push_back({{"name","Verify archived result"},{"state",done?"complete":phase=="unknown"?"running":"future"}});
   }else if(!cancel_mode_&&!cancelled_early){
    const bool reviewed=!receipt.empty()||result.contains("review");
@@ -325,12 +306,6 @@ public:
 
  }
 private:
- static void deleted(void*e)noexcept{auto*o=static_cast<StockRecoveryProgress*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));
-  if(o&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==o->root_){o->externally_deleted_=true;o->root_=o->screen_=o->stop_=o->review_=o->summary_=o->close_=o->title_=nullptr;o->id_.clear();}}
- void compact_pressed(void*e){
-  auto*target=stock_function<void*(*)(void*)>(lv_event_get_target)(e);
-  press(target==stop_?"stop":target==review_?"review":"close");
- }
  void press(const std::string&id){
   if(!active())return;
   if(screen_!=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr)){close();return;}
@@ -373,7 +348,7 @@ private:
   }
   if(cancel_mode_&&id=="review")return;
   if(id=="review"){
-   if(can_reconcile()&&review_resolution&&review_resolution("reconcile")){next["resolution"]={{"state","reviewing"},{"message","Checking PLR checkpoint"}};update(next);}return;
+   if(can_reconcile()&&review_resolution&&review_resolution("reconcile")){next["resolution"]={{"state","reviewing"},{"message","Checking the saved print"}};update(next);}return;
   }
   if(id=="stop"&&cancel_mode_&&can_stop()&&stop&&stop()){
    next["stop"]="queued";update(next);return;
@@ -383,7 +358,7 @@ private:
    if(confirm_resolution&&confirm_resolution(next["resolution"].value("id",""))){next["resolution"]["state"]="pending";update(next);}return;
   }
   if(can_review()){
-   if(review_resolution&&review_resolution(cancel_mode_?"resolve":"abandon")){next["resolution"]={{"state","reviewing"},{"message",cancel_mode_?"Reviewing cancellation cleanup":"Discarding saved PLR"}};update(next);}return;
+   if(review_resolution&&review_resolution(cancel_mode_?"resolve":"abandon")){next["resolution"]={{"state","reviewing"},{"message",cancel_mode_?"Reviewing cancellation cleanup":"Discarding saved print"}};update(next);}return;
   }
   if(can_stop()&&stop&&stop()){next["stop"]="queued";update(next);}
  }

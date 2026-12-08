@@ -88,15 +88,17 @@ inline void Runtime::save_ace_identity(){
   if(common||appearance||recipe)++it;else it=fields.erase(it);
  }
  const auto receipt=stock_identity_.choose_fields(data,fields,standalone?static_cast<Backend&>(filament_settings_):static_cast<Backend&>(backend_));
- const bool load_after_save=view.loading();
+ // A preload page moves on after its save (runtime_preload.hpp); it is not a Load.
+ const bool preload=view.preload_page().on;
+ const bool load_after_save=view.loading()&&!preload;
  stock_ace_edit_=true;
  stock_edit_operation_={{"id",receipt.id},{"state",receipt.state},{"message",receipt.message},{"owner",data.value("owner","")},{"session",data.value("session","")},{"action","save_identity"},{"arguments",{{"draft",stock_identity_.draft()}}}};
- stock_edit_operation_["load_after_save"]=load_after_save;
+ stock_edit_operation_["load_after_save"]=load_after_save;stock_edit_operation_["preload_after_save"]=preload;
  stock_edit_operation_["load_context"]={{"job",data.value("job",Json::object())},{"paused_filament",data.value("paused_filament",Json::object())}};
  stock_edit_receipt_=receipt.id;view.colour_result(source.value("id",""),receipt.message);view.identity_pending(receipt.state=="pending"||receipt.state=="unknown");stock_filament_.message(receipt.message);
 }
 inline void Runtime::open_solid_colour(const std::string&colour){
- if(!solid_colour_.show(stock_filament_.page(),colour)){
+ if(!solid_colour_.show(surface::tab_pane(stock_filament_.page()),colour)){
   stock_identity_.cancel();stock_filament_.message("Colour picker could not be opened.");return;
  }
  stock_picker_opened(solid_colour_.modal());
@@ -241,10 +243,10 @@ inline Receipt Runtime::submit_adoption(const Json&candidate,const Json&context)
  for(const auto*key:{"owner","session","revision"})if(data.value(key,"").empty()||data.value(key,"")!=context.value(key,""))return {"","refused","Adoption context "+std::string(key)+" is missing or changed."};
  if(data.value("openace_editor_revision",Json())!=context.value("openace_editor_revision",Json()))return {"","refused","Editor data changed; reopen the review."};
  const auto action=candidate.value("action",std::string("adopt"));
- if(action!="adopt"&&action!="accept_replacement")return {"","refused","Unsupported unit action."};
+ if(action!="adopt")return {"","refused","Unsupported unit action."};
  if(!data.value("fresh",false)||!mode_of(data).openace()||!AceUnitPreview::idle(data)||!data.value("capabilities",Json::object()).value(action,false))return {"","refused","Unit setup requires fresh idle openACE status and backend support."};
- bool observed=action=="accept_replacement"&&AceAdoption::replacement_candidate(data,candidate.value("logical_name",""))==candidate;
- if(action=="adopt")for(const auto&c:data.value("candidates",Json::array()))if(c==candidate)observed=true;
+ bool observed=false;
+ for(const auto&c:data.value("candidates",Json::array()))if(c==candidate)observed=true;
  if(!observed)return {"","refused","This discovery changed; reopen adoption."};
  backend_.update(raw,data.value("revision",""),true);
  return backend_.submit({action,data.value("revision",""),"openace",candidate});
@@ -337,11 +339,12 @@ inline void Runtime::update_stock_edit(const Json&snapshot){
    // A Load's form step continues once the save is accepted, even when the
    // published identity is normalised differently from the draft; a plain
    // edit waits for its readback.
-   if(!matched.is_object()&&stock_edit_operation_.value("load_after_save",false))
+   if(!matched.is_object()&&(stock_edit_operation_.value("load_after_save",false)||stock_edit_operation_.value("preload_after_save",false)))
     for(const auto&source:data.value("sources",Json::array()))if(source.value("id","")==draft.value("id",""))matched=source;
    if(!matched.is_object())return;
    stock_filament_.ace_controls().identity_pending(false);
    stock_filament_.ace_controls().colour_saved(data,matched);
+   if(stock_edit_operation_.value("preload_after_save",false)){stock_edit_operation_["preload_after_save"]=false;preload_saved_=stock_edit_receipt_;}
    if(stock_edit_operation_.value("load_after_save",false)){
     stock_edit_operation_["load_after_save"]=false;stock_edit_receipt_.clear();
     stock_filament_.ace_controls().discard_drafts();

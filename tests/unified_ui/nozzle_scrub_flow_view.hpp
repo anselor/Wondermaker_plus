@@ -154,114 +154,54 @@ void scrub_with_attention(NozzleScrubFlow& flow, Snapshot& s) {
  assert(drain(flow) == std::vector<std::string>({"_WMP_SCRUB_HEAT T=1", "_WMP_SCRUB_ATTENTION VALUE=1"}));
 }
 
-void touch_stops_attention_once() {
+// A touch only acks the shared alert (attention_signal.hpp): the flow keeps
+// the signal on while the person is still awaited, so Klipper can alert again.
+// VALUE=0 goes when the waiting state ends: CONFIRM or a cancel.
+void attention_lasts_until_the_prompt_ends() {
  NozzleScrubFlow flow;
  Snapshot s;
  scrub_with_attention(flow, s);
- // A touch from before the signal started does not stop it.
- flow.touched(9.5);
- assert(drain(flow).empty());
- flow.touched(12);
- assert(drain(flow) == kAttentionOff);
- // The state is unchanged and the signal is not requested again in it.
- flow.touched(13);
- flow.observe(s.json(), 14);
+ for (double t : {11.0, 12.0, 13.0}) flow.observe(s.json(), t);
  assert(view(flow).state == ScrubState::Scrub && drain(flow).empty() && flow.hold());
- // CONFIRM still works and sends no second release.
+ // CONFIRM ends the prompt: one release, then the next head.
  assert(!flow.confirm(15));
- assert(drain(flow) == std::vector<std::string>({"_WMP_SCRUB_COOL T=0", "_WMP_SCRUB_HEAD T=1"}));
- // The next Scrub entry requests it again.
+ assert(drain(flow) == std::vector<std::string>({"_WMP_SCRUB_ATTENTION VALUE=0", "_WMP_SCRUB_COOL T=0", "_WMP_SCRUB_HEAD T=1"}));
+ // The next Scrub entry requests it again; going unattended to Cooled keeps it on.
  heat(flow, s, 1, 160, 20);
  assert(view(flow).state == ScrubState::Scrub && drain(flow) == kAttentionOn);
- flow.touched(21);
- assert(drain(flow) == kAttentionOff);
- // So does Cooled after a touch in Scrub.
  flow.observe(s.json(), 20 + 600);
  assert(view(flow).state == ScrubState::Cooled);
- assert(drain(flow) == std::vector<std::string>({"_WMP_SCRUB_COOL", "_WMP_SCRUB_ATTENTION VALUE=1"}));
- // A touch in Cooled stops it; CONFIRM then sends no second release.
- flow.touched(621);
- assert(drain(flow) == kAttentionOff);
+ assert(drain(flow) == std::vector<std::string>({"_WMP_SCRUB_COOL"}));
+ // CONFIRM in Cooled ends that prompt.
  assert(!flow.confirm(622));
- assert(drain(flow) == std::vector<std::string>({"_WMP_SCRUB_HEAT T=1"}));
- // Without the signal on a touch sends nothing.
- flow.touched(623);
- assert(drain(flow).empty());
+ assert(drain(flow) == std::vector<std::string>({"_WMP_SCRUB_ATTENTION VALUE=0", "_WMP_SCRUB_HEAT T=1"}));
+ // A cancel ends it too, before END.
+ NozzleScrubFlow cancelled;
+ Snapshot c;
+ scrub_with_attention(cancelled, c);
+ cancelled.cancel(12);
+ const auto sent = drain(cancelled);
+ assert(!sent.empty() && sent.front() == kAttentionOff[0] && sent.back() == "_WMP_SCRUB_END");
+ assert(std::count(sent.begin(), sent.end(), kAttentionOff[0]) == 1);
 }
 
-void door_opening_stops_attention() {
+// Klipper (wmp_attention) ends the alert on any door edge; the flow sends
+// nothing for doors, fresh or stale, and keeps its own signal state.
+void doors_leave_attention_to_klipper() {
  NozzleScrubFlow flow;
  Snapshot s;
  scrub_with_attention(flow, s);
  flow.observe(s.json(), 11);
  assert(drain(flow).empty());
- // Door 2 opens.
+ for (int doors : {2, 3, 0, -1, 1}) {
+  s.doors = doors;
+  flow.observe(s.json(), 12);
+  assert(drain(flow).empty() && view(flow).state == ScrubState::Scrub);
+ }
+ s.fresh = false;
  s.doors = 2;
- flow.observe(s.json(), 12);
- assert(drain(flow) == kAttentionOff && view(flow).state == ScrubState::Scrub);
- // Further door changes send nothing more.
- s.doors = 3;
  flow.observe(s.json(), 13);
- s.doors = 0;
- flow.observe(s.json(), 14);
  assert(drain(flow).empty());
- // Stale status is not evidence of a door: the opening counts once fresh.
- NozzleScrubFlow stale;
- Snapshot t;
- scrub_with_attention(stale, t);
- t.doors = 1;
- t.fresh = false;
- stale.observe(t.json(), 11);
- assert(drain(stale).empty());
- t.fresh = true;
- stale.observe(t.json(), 12);
- assert(drain(stale) == kAttentionOff);
- // An unknown door state in between keeps the last known state.
- NozzleScrubFlow unknown;
- Snapshot u;
- scrub_with_attention(unknown, u);
- u.doors = -1;
- unknown.observe(u.json(), 11);
- assert(drain(unknown).empty());
- u.doors = 1;
- unknown.observe(u.json(), 12);
- assert(drain(unknown) == kAttentionOff);
-}
-
-void door_open_before_the_signal_keeps_it_on() {
- NozzleScrubFlow flow;
- Snapshot s;
- s.doors = 1;
- scrub_with_attention(flow, s);
- flow.observe(s.json(), 11);
- assert(drain(flow).empty());
- // Closing the door changes nothing; opening it again stops the signal.
- s.doors = 0;
- flow.observe(s.json(), 12);
- assert(drain(flow).empty());
- s.doors = 1;
- flow.observe(s.json(), 13);
- assert(drain(flow) == kAttentionOff);
- // The other door opening while the first stays open counts as well.
- NozzleScrubFlow other;
- Snapshot t;
- t.doors = 1;
- scrub_with_attention(other, t);
- t.doors = 3;
- other.observe(t.json(), 11);
- assert(drain(other) == kAttentionOff);
- // The door that opens in the status that also starts the signal is not an
- // opening after it.
- NozzleScrubFlow same;
- Snapshot u;
- start(same, u, 2, false);
- drain(same);
- u.doors = 1;
- heat(same, u, 0, 160, 10);
- assert(view(same).state == ScrubState::Scrub);
- assert(drain(same) == std::vector<std::string>({"_WMP_SCRUB_HEAT T=1", "_WMP_SCRUB_ATTENTION VALUE=1"}));
- same.observe(u.json(), 11);
- assert(drain(same).empty());
 }
 
 void return_prompt_and_recheck_signal_stops_and_returns() {
@@ -269,11 +209,9 @@ void return_prompt_and_recheck_signal_stops_and_returns() {
  Snapshot s;
  start(prompt, s, 2, true, 5);
  assert(view(prompt).state == ScrubState::ReturnPrompt && drain(prompt) == kAttentionOn);
- prompt.touched(6);
- assert(drain(prompt) == kAttentionOff && view(prompt).state == ScrubState::ReturnPrompt);
  assert(!prompt.confirm(7));
- assert(drain(prompt) == std::vector<std::string>({"_WMP_SCRUB_HEAD T=0"}));
- // Re-check: stopped by a door, requested again on the next Re-check entry.
+ assert(drain(prompt) == std::vector<std::string>({"_WMP_SCRUB_ATTENTION VALUE=0", "_WMP_SCRUB_HEAD T=0"}));
+ // Re-check: released when the prompt ends, requested again on the next entry.
  NozzleScrubFlow flow;
  Snapshot r;
  first_pass(flow, r);
@@ -281,14 +219,17 @@ void return_prompt_and_recheck_signal_stops_and_returns() {
  assert(view(flow).state == ScrubState::Recheck && drain(flow) == kAttentionOn);
  r.doors = 1;
  flow.observe(r.json(), 12);
- assert(drain(flow) == kAttentionOff && view(flow).state == ScrubState::Recheck);
+ assert(drain(flow).empty() && view(flow).state == ScrubState::Recheck);
  const auto sent = clean_again(flow, r, {1}, 20);
- assert(std::count(sent.begin(), sent.end(), kAttentionOff[0]) == 1 && std::count(sent.begin(), sent.end(), kAttentionOn[0]) == 1);
+ // Released leaving Recheck, requested in Scrub, released leaving it.
+ assert(sent.front() == kAttentionOff[0]);
+ assert(std::count(sent.begin(), sent.end(), kAttentionOff[0]) == 2 && std::count(sent.begin(), sent.end(), kAttentionOn[0]) == 1);
  r.flagged = {1};
  measure(flow, r, 1, 30);
  assert(view(flow).state == ScrubState::Recheck && drain(flow) == kAttentionOn);
- flow.touched(32);
- assert(drain(flow) == kAttentionOff);
+ flow.cancel(32);
+ const auto ended = drain(flow);
+ assert(!ended.empty() && ended.front() == kAttentionOff[0]);
 }
 
 void recheck_shows_each_heads_readings() {
@@ -302,21 +243,21 @@ void recheck_shows_each_heads_readings() {
  // The texts and options are unchanged.
  const auto v = view(flow);
  assert(v.heading == "Head 2 may not be clean" && v.option_title[0] == "Clean again" && v.option_title[1] == "Save anyway");
- // Two heads: one line of two rows above the options.
+ // Two heads: one line of two rows (the choices are header actions).
  NozzleScrubFlow two;
  Snapshot t;
  t.touch_heads = Json::array({reading(0, 6, 0.05, true), reading(1, 6, 0.01)});
  first_pass(two, t, 2);
  at_park(two, t, {0});
  assert_rows(two, {{ScrubMark::Flagged, "0.050 mm"}, {ScrubMark::Passed, "0.010 mm"}});
- assert(native::nozzle_scrub_panel_view(view(two))["choices_height"] == 36 + 216);
+ assert(native::nozzle_scrub_panel_view(view(two))["choices_height"] == 36);
  // Three heads: two lines.
  NozzleScrubFlow three;
  Snapshot u;
  u.touch_heads = Json::array({reading(0, 6, 0.01), reading(1, 6, 0.01), reading(2, 6, 0.05, true)});
  first_pass(three, u, 3);
  at_park(three, u, {2});
- assert(view(three).rows.size() == 3 && native::nozzle_scrub_panel_view(view(three))["choices_height"] == 72 + 216);
+ assert(view(three).rows.size() == 3 && native::nozzle_scrub_panel_view(view(three))["choices_height"] == 72);
  // Prepare has no rows.
  NozzleScrubFlow prepare;
  prepare.open(4, false, kSession);
@@ -329,7 +270,7 @@ void panel_view_for_every_state() {
  const Json on_head_2 = Json::array({step("Prepare", "complete"), step("Head 1", "complete"), step("Head 2", "running"), step("Calibrate", "pending")});
  // heading, value, instruction and note are separate panel fields.
  const auto shows = [&](const Json& steps, const char* heading, const std::string& instruction, const char* note, const char* value = nullptr) {
-  Json expected = {{"title", title}, {"title_width", 540}, {"steps", steps}, {"steps_width", 200}, {"decisions", false},
+  Json expected = {{"title", title}, {"title_width", 430}, {"steps", steps}, {"steps_width", 180}, {"decisions", false},
                    {"heading", heading}, {"instruction", instruction}, {"note", note}};
   if (value) expected["value"] = value;
   return expected;

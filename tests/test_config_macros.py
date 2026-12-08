@@ -69,6 +69,8 @@ class HeaterModel:
                   'toolhead': {'extruder': 'extruder3', 'axis_minimum': {'y': -10}, 'axis_maximum': {'y': 350, 'z': 330}},
                   'print_stats': {'state': 'printing'},
                   'configfile': {'settings': {'idle_timeout': {'timeout': 600}}},
+                  # A sliced file with one labelled object: the print area to measure.
+                  'exclude_object': {'objects': [{'name': 'part', 'polygon': [[100, 100], [120, 120]]}]},
                   'pause_resume': {'is_paused': False},
                   'heater_bed': {'temperature': 60}, 'fan': {'speed': 0.5},
                   'fan_generic auxiliary_fan': {'speed': 0}, 'gcode_move': {'position': {'z': 20}}}
@@ -245,7 +247,9 @@ def test_vendor_wait_limits_do_not_persist_into_next_heating_wait(cooled_tempera
     assert not readings and len(pauses) == 2
 
 
-@pytest.mark.parametrize('adaptive,expected', [('1','BED_MESH_CALIBRATE PROFILE=wmp_print ADAPTIVE=1'), ('0','BED_MESH_CALIBRATE PROFILE=wmp_print')])
+# Owner decision 2026-12-05: a print start never probes the whole bed, so a
+# slicer ADAPTIVE=0 still measures only the print area.
+@pytest.mark.parametrize('adaptive,expected', [('1','BED_MESH_CALIBRATE PROFILE=wmp_print ADAPTIVE=1'), ('0','BED_MESH_CALIBRATE PROFILE=wmp_print ADAPTIVE=1')])
 def test_start_print_respects_string_adaptive_parameter(adaptive,expected):
     m = HeaterModel(ROOT / 'config/live')
     m.p['configfile']['settings']['printer'] = {'max_velocity':600,'max_accel':10000}
@@ -1618,3 +1622,33 @@ def test_filament_service_position_refuses_a_lane_outside_y_travel(lane):
         m.templates['_WMP_FILAMENT_SERVICE_POSITION'].render(
             printer=m.p, params={}, hop=5.0,
             action_raise_error=lambda message: (_ for _ in ()).throw(ValueError(message)))
+
+
+@pytest.mark.parametrize('ownership,line', [
+    ({'wm_material': {'preload': {'enabled': True}}}, '_WMP_PRELOAD_INSERT HEAD=1 NOTICE=1'),
+    ({'wm_material': {'preload': {'enabled': True}},
+      'openace': {'operation': None, 'heads': [{'id': 'h1', 'feed': 'unit'}]}}, '_WMP_PRELOAD_INSERT HEAD=1 NOTICE=0'),
+    ({'wm_material': {'preload': {'enabled': True},
+                      'filament_operation': {'head': 'h1', 'action': 'load', 'state': 'complete'}}},
+     '_WMP_PRELOAD_INSERT HEAD=1 NOTICE=0'),
+])
+def test_insert_notice_hands_the_insert_to_preload(ownership, line):
+    """AUTO-PRELOAD: WM+ grips or shows the same notice; the macro only passes on whether it may."""
+    from test_print_recovery import RecoveryModel
+    model = RecoveryModel()
+    messages = []
+    script = model.templates['_WMP_FILAMENT_INSERT_NOTICE'].render(
+        printer=ownership, params={'HEAD': '1'}, action_respond_info=lambda message: messages.append(message) or '')
+    commands = [text.strip() for text in script.splitlines() if text.strip() and not text.strip().startswith('#')]
+    assert commands == [line] and messages == []
+
+
+def test_insert_notice_without_preload_enabled_keeps_the_notice():
+    from test_print_recovery import RecoveryModel
+    model = RecoveryModel()
+    messages = []
+    script = model.templates['_WMP_FILAMENT_INSERT_NOTICE'].render(
+        printer={'wm_material': {'preload': {'enabled': False}}}, params={'HEAD': '1'},
+        action_respond_info=lambda message: messages.append(message) or '')
+    assert '_WMP_PRELOAD_INSERT' not in script
+    assert messages == ['Head 2 has filament. Tap Load to feed it.']

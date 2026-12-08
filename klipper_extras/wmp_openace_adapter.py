@@ -75,21 +75,17 @@ def openace_screen_context(printer, *, idle_status=False):
         state = ui.get_status(now)
         if not isinstance(state, dict):
             raise ValueError('Invalid openACE screen context')
-        session, revision = state.get('session'), state.get('config_revision')
-        units, job = state.get('units'), state.get('job')
-        if (state.get('schema') != 1 or not isinstance(session, str) or not session
-                or len(session) > 19 or any(ch not in '0123456789' for ch in session)
-                or type(revision) is not int or revision < 0
-                or not isinstance(units, list) or len(units) > 128
-                or any(not isinstance(unit, dict) or not isinstance(unit.get('id'), str)
-                       or not unit['id'] or len(unit['id']) > 64 for unit in units)
-                or 'busy' not in state or state['busy'] is not None and not isinstance(state['busy'], dict)
-                or not isinstance(job, dict) or type(job.get('active')) is not bool):
-            raise ValueError('Invalid openACE screen context')
-        registration = dict(session=int(session), lifetime=session, config_revision=revision,
-                            units=[unit['id'] for unit in units])
-        idle = dict(session_id=int(session), config_revision=revision,
-                    operation=copy_status(state['busy']), job=dict(active=job['active']))
+        # openace_ui moves its revision whenever its content changes, so the
+        # derived context is reused across publications for the same objects.
+        revision = state.get('revision')
+        memo = getattr(cache_owner, '_openace_context_memo', None) if type(revision) is int else None
+        if (memo is not None and memo[1] == revision and len(memo[0]) == len(identities)
+                and all(a is b for a, b in zip(memo[0], identities))):
+            registration, idle = memo[2], memo[3]
+            memo = None  # already stored
+        else:
+            registration, idle = _derive_ui_context(state)
+            memo = (identities, revision) if type(revision) is int else ()
     else:
         a, b = (obj.get_status(now) for obj in objects)
         if (not isinstance(a, dict) or not isinstance(b, dict)
@@ -111,11 +107,41 @@ def openace_screen_context(printer, *, idle_status=False):
     if any(printer.lookup_object(name, None) is not obj for name, obj in
            zip(('openace',) + names, identities)):
         raise ValueError('openACE changed during screen observation')
+    if ui is not None and memo is not None and cache_owner is not None:
+        # Remember the derived pair until openace_ui moves its revision; a
+        # status without a revision is derived on every call.
+        cache_owner._openace_context_memo = memo + (registration, idle) if memo else None
+    if ui is not None:
+        # The memo and the observation cache share these objects and never
+        # hand them out; each caller gets its own copy to enrich.
+        if cache is not None:
+            cache[key] = (identities, registration, idle)
+        return copy_status(idle if idle_status else registration)
     if cache is not None:
         # Both display projections describe the same pair of producer reads.
         # Keep independent copies since some callers enrich their results.
         cache[key] = (identities, copy_status(registration), copy_status(idle))
     return idle if idle_status else registration
+
+
+def _derive_ui_context(state):
+    """Validate one openace_ui status and project the registration and idle views."""
+    session, revision = state.get('session'), state.get('config_revision')
+    units, job = state.get('units'), state.get('job')
+    if (state.get('schema') != 1 or not isinstance(session, str) or not session
+            or len(session) > 19 or any(ch not in '0123456789' for ch in session)
+            or type(revision) is not int or revision < 0
+            or not isinstance(units, list) or len(units) > 128
+            or any(not isinstance(unit, dict) or not isinstance(unit.get('id'), str)
+                   or not unit['id'] or len(unit['id']) > 64 for unit in units)
+            or 'busy' not in state or state['busy'] is not None and not isinstance(state['busy'], dict)
+            or not isinstance(job, dict) or type(job.get('active')) is not bool):
+        raise ValueError('Invalid openACE screen context')
+    registration = dict(session=int(session), lifetime=session, config_revision=revision,
+                        units=[unit['id'] for unit in units])
+    idle = dict(session_id=int(session), config_revision=revision,
+                operation=copy_status(state['busy']), job=dict(active=job['active']))
+    return registration, idle
 
 
 def pre_admission_filament_refusal(result):

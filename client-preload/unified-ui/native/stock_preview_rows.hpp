@@ -1,135 +1,84 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "stock_api.hpp"
-#include "button_caption.hpp"
 #include "stock_preview_widgets.hpp"
-#include "stock_palette.hpp"
-#include "ui/slot_card.hpp"
-#include "stock_dialog_backdrop.hpp"
+#include "ui/mapping_cards.hpp"
 #include "../model.hpp"
 #include <functional>
-#include <list>
+#include <set>
 namespace wmp_ui { namespace native {
-// Content extension inside the vendor's existing mapping panel. Reuse its
-// first four source/destination colour widgets; only extra rows and missing
-// material/destination captions are created. Surrounding preview stays stock.
+// Mapping cards inside the vendor's existing mapping panel (draw_preview:
+// 389 x 270 at (281,66) of the preview content, 387 x 268 inside). The stock
+// source/destination colour widgets stay hidden; MappingCards draws one card
+// per slicer tool. The surrounding preview stays stock.
 class StockPreviewRows {
- struct Binding{StockPreviewRows*owner;void*object;std::string row;unsigned generation;};
- struct Row{void*left=nullptr,*right=nullptr,*text=nullptr,*button=nullptr,*caption=nullptr;int slot=-1;std::vector<void*>tiles;void*mask=nullptr;};
- std::map<std::string,Row>rows_;
- std::list<Binding>bindings_;std::vector<void*>owned_;
- StockPreviewWidgets widgets_;void*panel_=nullptr;std::string white_,signature_;unsigned generation_=0;bool fresh_=false;
+ MappingCards cards_;
+ StockPreviewWidgets widgets_;void*panel_=nullptr;std::string signature_;bool fresh_=false;
 public:
  std::function<void(const std::string&)>select;
+ StockPreviewRows(){cards_.pressed=[this](const std::string&key,void*card){
+  if(!fresh_||!stock_object_valid(panel_)||!lv::on_active_screen(card)||!lv::inside(card,panel_)||!select)return;
+  select(key);
+ };}
  bool mount(const StockPreviewWidgets&w,const std::string&white){
   if(!stock_object_valid(w.content)||!stock_object_valid(w.sources[0])||white.empty())return false;
   auto*panel=parent(w.sources[0]);if(!stock_object_valid(panel)||panel==w.content||parent(panel)!=w.content)return false;
   std::set<void*>seen;
   for(unsigned i=0;i<4;++i)for(auto*p:{w.sources[i],w.destinations[i]})if(!stock_object_valid(p)||parent(p)!=panel||!seen.insert(p).second)return false;
   if(panel_==panel)return true;
-  if(!lv::on_event<StockPreviewRows,&StockPreviewRows::panel_deleted>(panel,33,this))return false;
-  clear();widgets_=w;panel_=panel;white_=white;
-  const std::string large="screen_filament_edit_color_re_0.bin";
-  if(white_.size()>=large.size()&&white_.compare(white_.size()-large.size(),large.size(),large)==0)
-   white_.replace(white_.size()-large.size(),large.size(),"screen_preview_color_0.bin");
-  signature_.clear();++generation_;
+  if(!lv::on_event<StockPreviewRows,&StockPreviewRows::panel_deleted>(panel,lv::event_delete,this))return false;
+  cards_.remove();widgets_=w;panel_=panel;signature_.clear();
   stock_function<void(*)(void*,int)>(lv_obj_set_scroll_dir)(panel_,12);
   stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(panel_,16);
   return true;
  }
+ // The card of a row (tests and the page's own checks).
+ void*card(const std::string&row)const{return cards_.card(row);}
  void update(const Json&state,int width){
   if(!stock_object_valid(panel_)||width<320)return;
   const auto rows=state.value("rows",Json::array());
   fresh_=state.value("fresh",false)&&state.value("editable",false);if(!rows.is_array()||rows.size()>32){fresh_=false;readiness();return;}
-  // Admission changes must not delete the widget under an active touch.
-  // Keep callbacks bound to the same row; they also recheck fresh_ on release.
-  auto key=rows.dump()+std::to_string(width);if(key==signature_){readiness();return;}
-  const auto scroll=stock_function<int(*)(void*)>(lv_obj_get_scroll_y)(panel_);
+  // Admission changes must not delete the widget under an active touch:
+  // an unchanged frame touches nothing; cards stay bound to their row id.
+  auto key=rows.dump()+state.value("heads",Json()).dump()+std::to_string(width);if(key==signature_){readiness();return;}
   std::set<std::string>ids;
   for(const auto&row:rows){const auto id=row.value("id","");if(id.empty()||!ids.insert(id).second){fresh_=false;readiness();return;}}
-  for(auto it=rows_.begin();it!=rows_.end();){if(!ids.count(it->first)){retire(it->second);it=rows_.erase(it);}else ++it;}
+  const auto scroll=stock_function<int(*)(void*)>(lv_obj_get_scroll_y)(panel_);
   signature_=key;
   const auto count=stock_function<unsigned(*)(void*)>(lv_obj_get_child_cnt)(panel_);
   for(unsigned i=0;i<count;++i){auto*p=stock_function<void*(*)(void*,int)>(lv_obj_get_child)(panel_,int(i));
-   if(std::find(owned_.begin(),owned_.end(),p)==owned_.end())stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(p,1);
+   if(!cards_.owns(p))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(p,1);
   }
-  int next_y=8;
-  for(std::size_t i=0;i<rows.size();++i){const auto&row=rows[i];const auto slice=row.value("sliced",Json::object());
-   const auto id=row.value("id","");auto&view=rows_[id];
-   if(!view.button){
-    for(int slot=0;slot<4;++slot){bool used=false;for(const auto&entry:rows_)if(entry.second.slot==slot)used=true;if(!used){view.slot=slot;break;}}
-    view.left=view.slot>=0?widgets_.sources[view.slot]:create(lv_img_create,panel_);
-    view.right=view.slot>=0?widgets_.destinations[view.slot]:create(lv_img_create,panel_);
-    view.text=create(lv_label_create,panel_);view.button=create(lv_btn_create,panel_);view.caption=create(lv_label_create,view.button);
-    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(view.button,reinterpret_cast<void*>(0x463c8e8),0);
-    stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_add_style)(view.button,reinterpret_cast<void*>(0x463c8f8),0x20);
-    for(auto address:{lv_obj_set_style_pad_top,lv_obj_set_style_pad_bottom,lv_obj_set_style_pad_left,lv_obj_set_style_pad_right})
-     stock_function<void(*)(void*,int,unsigned)>(address)(view.button,0,0);
-    bindings_.push_back({this,view.button,id,generation_});
-    if(!stock_function<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(view.button,&event,0,&bindings_.back())){bindings_.pop_back();fresh_=false;signature_.clear();throw std::runtime_error("Preview row binding failed");}
-   }
-   const int y=next_y;auto*left=view.left;auto*right=view.right;
-   const auto source=row.value("source",Json());const auto route=row.value("route",Json());
-   colour(left,identity_display_text(slice,"color","#888888"),8,y+2,view.slot>=0);
-   colour(right,source.is_object()?identity_display_text(source.value("identity",Json::object()),"color","#888888"):"#555555",width/2,y+2,false);
-   for(auto*tile:view.tiles)if(stock_object_valid(tile))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(tile,1);
-   // Verified stock preview asset: 50x50, nonzero alpha at [5,5]..[44,44].
-   const auto identity=source.is_object()?source.value("identity",Json::object()):Json::object();
-   if(view.mask&&stock_object_valid(view.mask))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(view.mask,1);
-   appearance_swatch(identity,5,5,40,40,
-    [&]{if(!view.mask)view.mask=create(lv_obj_create,right);return view.mask;},
-    [&](void*mask,std::size_t i){if(i==view.tiles.size())view.tiles.push_back(create(lv_obj_create,mask));return view.tiles[i];});
-   auto text="T"+id+": "+slice.value("material","Unknown");const auto brand=identity_display_text(slice,"brand","");if(!brand.empty())text+="\n"+brand;
-   const auto usage=filament_usage_text(slice);if(!usage.empty())text+="\n"+usage;
-   auto destination=route.is_object()?route.value("label","Choose source"):"Choose source";
-   // Give route components explicit lines; counting only newlines while LVGL
-   // wraps "Head 3 · External" allocates a one-line box and clips the source.
-   const std::string separator=" · ";std::size_t split=0;
-   while((split=destination.find(separator,split))!=std::string::npos){destination.replace(split,separator.size(),"\n");++split;}
-   if(route.is_object()&&!row.value("eligible",false))destination+="\nUnavailable";
-   const int caption_height=22*(1+int(std::count(destination.begin(),destination.end(),'\n')));
-   const int button_height=std::max(54,caption_height+8);
-   const int text_height=(!brand.empty()&&!usage.empty())?72:54;next_y+=std::max(text_height,button_height)+8;
-   label(view.text,text,64,y,width/2-72,text_height);
-   lv::place_aligned(view.button,width/2+56,y,width-width/2-64,button_height);
-   label(view.caption,destination,4,3,width-width/2-72,caption_height);
-   center_button_caption(view.button,view.caption,destination);
-  }
+  std::vector<MappingCards::Card>cards;
+  for(const auto&row:rows)cards.push_back(card_model(row,state.value("heads",Json::array())));
+  try{cards_.render(panel_,cards,width);}catch(...){fresh_=false;signature_.clear();throw;}
   readiness();
   stock_function<void(*)(void*,int,int)>(lv_obj_scroll_to_y)(panel_,scroll,0);
  }
-private:
- void readiness(){
-  for(const auto&binding:bindings_)if(binding.generation==generation_&&stock_object_valid(binding.object))
-   stock_function<void(*)(void*,unsigned)>(fresh_?lv_obj_clear_state:lv_obj_add_state)(binding.object,128);
- }
- static void*parent(void*p){return stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);}
- void retire(Row&r){
-  for(auto*tile:r.tiles){if(stock_object_valid(tile))stock_function<void(*)(void*)>(lv_obj_del)(tile);owned_.erase(std::remove(owned_.begin(),owned_.end(),tile),owned_.end());}
-  r.tiles.clear();
-  if(r.mask){if(stock_object_valid(r.mask))stock_function<void(*)(void*)>(lv_obj_del)(r.mask);owned_.erase(std::remove(owned_.begin(),owned_.end(),r.mask),owned_.end());r.mask=nullptr;}
-  if(r.slot>=0){for(auto*p:{r.left,r.right})if(stock_object_valid(p))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(p,1);}
-  for(auto*p:{r.caption,r.button,r.text,r.slot<0?r.left:nullptr,r.slot<0?r.right:nullptr})if(p){
-   if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);
-   owned_.erase(std::remove(owned_.begin(),owned_.end(),p),owned_.end());
+ // A preview_state() row as a card: file material, colour and usage; the
+ // chosen source's name, look and material; the route's head.
+ static MappingCards::Card card_model(const Json&row,const Json&heads){
+  MappingCards::Card c;const auto slice=row.value("sliced",Json::object());
+  c.key=row.value("id","");c.material=slice.value("material","Unknown");c.usage=TileArt::usage(slice);
+  c.colour=TileArt::identity_rgb(slice);c.note=slice.value("tool_note","");
+  const auto source=row.value("source",Json());const auto route=row.value("route",Json());
+  c.chosen=route.is_object();c.eligible=c.chosen&&row.value("eligible",false);
+  if(source.is_object()){
+   const auto loaded=TileArt::loaded_identity(source,heads);
+   c.source_identity=loaded.is_null()?source.value("identity",Json::object()):loaded;
+   c.source_known=TileArt::known_colour(c.source_identity);
+   // A hand-fed head is shown by its circled number on the head line.
+   c.source=source.value("kind","")=="external"?"":TileArt::source_name(source,source.value("slot",-1));
+   c.source_material=identity_display_text(c.source_identity,"material","Unknown");
   }
+  const auto head=route.is_object()?route.value("head",source.is_object()?source.value("head",""):""):"";
+  c.head=c.chosen?TileArt::head_index(head):-2;
+  if(c.head<0)c.head=-2;
+  return c;
  }
- void clear(){for(auto*p:owned_)if(stock_object_valid(p))stock_function<void(*)(void*)>(lv_obj_del)(p);owned_.clear();rows_.clear();}
- void*create(std::uintptr_t ctor,void*parent){auto*p=stock_function<void*(*)(void*)>(ctor)(parent);if(!p){fresh_=false;signature_.clear();throw std::runtime_error("Preview widget allocation failed");}owned_.push_back(p);return p;}
- void label(void*p,const std::string&text,int x,int y,int w,int h){lv::place_aligned(p,x,y,w,h);stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(p,reinterpret_cast<void*>(MyriadPro_Regular_16),0);stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_text_color)(p,lv::theme::text,0);stock_function<void(*)(void*,const char*)>(lv_label_set_text)(p,text.c_str());}
- void colour(void*p,const std::string&hex,int x,int y,bool image_button){
-  stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,1);stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(p,2);lv::place_aligned(p,x,y,50,50);
-  if(image_button)for(int state:{0,1})stock_function<void(*)(void*,int,const void*,const void*,const void*)>(lv_imgbtn_set_src)(p,state,nullptr,white_.c_str(),nullptr);
-  else stock_function<void(*)(void*,const void*)>(lv_img_set_src)(p,white_.c_str());
-  std::uint32_t rgb=0xff888888;stock_rgb(hex,rgb);stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_img_recolor)(p,rgb,0);stock_function<void(*)(void*,unsigned char,unsigned)>(lv_obj_set_style_img_recolor_opa)(p,255,0);
- }
- void panel_deleted(void*e){auto*o=this;if(o&&stock_function<void*(*)(void*)>(lv_event_get_target)(e)==o->panel_){o->panel_=nullptr;o->owned_.clear();o->rows_.clear();o->signature_.clear();o->fresh_=false;++o->generation_;}}
- static void event(void*e)noexcept{try{
-  auto*b=static_cast<Binding*>(stock_function<void*(*)(void*)>(lv_event_get_user_data)(e));if(!b)return;auto*o=b->owner;
-  const auto code=stock_function<int(*)(void*)>(lv_event_get_code)(e);
-  if(code==33){for(auto it=o->bindings_.begin();it!=o->bindings_.end();++it)if(&*it==b){o->bindings_.erase(it);break;}return;}
-  if(code!=7||b->generation!=o->generation_||!o->fresh_)return;
-  if(lv::on_active_screen(b->object)&&lv::inside(b->object,o->panel_)&&o->select)o->select(b->row);
- }catch(...){} }
+private:
+ void readiness(){cards_.enabled(fresh_);}
+ static void*parent(void*p){return stock_function<void*(*)(void*)>(lv_obj_get_parent)(p);}
+ void panel_deleted(void*e){if(lv::event_target(e)==panel_){panel_=nullptr;cards_.clear();signature_.clear();fresh_=false;}}
 };
 }}

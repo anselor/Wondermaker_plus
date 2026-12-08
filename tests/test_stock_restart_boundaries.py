@@ -122,21 +122,12 @@ def test_built_arm_shell_wrapper_return_and_forwarding(caller, command, suppress
         assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest, 'Rebuild candidate'
     assert hashlib.sha256(artifact.read_bytes()).hexdigest() == manifest['artifact']['sha256']
     cpu = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
-    with artifact.open('rb') as stream:
-        image = elf.ELFFile(stream)
-        segments = [s for s in image.iter_segments() if s['p_type'] == 'PT_LOAD']
-        end = max(s['p_vaddr'] + s['p_memsz'] for s in segments)
-        cpu.mem_map(0, (end + 4095) & ~4095)
-        for segment in segments:
-            cpu.mem_write(segment['p_vaddr'], segment.data())
-        symbols = image.get_section_by_name('.symtab')
-        entry = symbols.get_symbol_by_name('unified_shell')[0]['st_value']
-        storage = next(s['st_value'] for s in symbols.iter_symbols() if s.name.endswith('original_shellE'))
-        relocations = image.get_section_by_name('.rela.plt')
-        dynamic = image.get_section(relocations['sh_link'])
-        plt = image.get_section_by_name('.plt')['sh_addr']
-        imports = {plt + 32 + i * 16: dynamic.get_symbol(r['r_info_sym']).name
-                   for i, r in enumerate(relocations.iter_relocations())}
+    from arm_shared_object import SharedObject
+    library = SharedObject(cpu, artifact)
+    assert library.clear_of(caller, 0x5000000, 0x502ffff)
+    entry = library.symbol('unified_shell')
+    storage = library.symbol_ending('original_shellE')
+    imports = library.imports
     cpu.mem_map(0x5000000, 0x30000)
     cpu.mem_map(caller & ~4095, 4096)  # mapped return sentinel
     original, argument, buffer, result = 0x5000100, 0x5001000, 0x5001100, 0x5002000

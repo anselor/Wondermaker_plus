@@ -11,7 +11,7 @@ struct ManagementHttp : wmp_openace::HttpPort {
 int main(int argc,char**argv){
  assert(argc==2);std::ifstream input(argv[1]);Json raw;input>>raw;
  wmp_openace::UiChannel channel;OpenAceBackend backend(channel);backend.update(raw,"rev",true);
- for(const auto&entry:std::map<std::string,std::string>{{"unit_add_expect_context","adopt"},{"unit_accept_expect_context","accept_replacement"},{"identity_settings","save_identity"},{"version","save_unit"}}){
+ for(const auto&entry:std::map<std::string,std::string>{{"unit_add_expect_context","adopt"},{"identity_settings","save_identity"},{"version","save_unit"}}){
   auto unsupported=raw;unsupported["management"]["capabilities"].erase(entry.first);
   backend.update(unsupported,"rev",true);
   assert(!backend.unavailable(entry.second).empty());
@@ -80,14 +80,19 @@ int main(int argc,char**argv){
  auto context=std::string(64,'a');raw["management"]["capabilities"]["unit_add_expect_context"]=1;raw["management"]["add_candidates"]=Json::array({{{"expect_context",context},{"usb_serial","device-test"}}});backend.update(raw,"rev",true);
  Request adopt={"adopt","rev","openace",{{"logical_name","ace2"},{"context",context}}};assert(backend.submit(adopt).state=="pending");q=channel.take();assert(q.command.find("EXPECT_CONTEXT="+context)!=std::string::npos);channel.settle(q.ticket);
  adopt.arguments["context"]=std::string(64,'b');assert(backend.submit(adopt).state=="refused");backend.update(raw,"rev",false);assert(backend.submit(edit).state=="refused");
- // Replacement uses the existing observation-bound acceptance command.
+ // A different ACE is a new unit: no screen action or typed request sends
+ // OPENACE_UNIT_ACCEPT, even where a legacy producer still advertises it.
  raw["management"]["capabilities"]["unit_accept_expect_context"]=1;
  raw["management"]["units"]["ace1"]["accept_context"]=context;
  backend.update(raw,"rev",true);
  Request replacement={"accept_replacement","rev","openace",{{"logical_name","ace1"},{"context",context}}};
- assert(backend.submit(replacement).state=="pending");q=channel.take();
- assert(q.command=="OPENACE_UNIT_ACCEPT UNIT=\"ace1\" EXPECT_CONTEXT="+context);channel.settle(q.ticket);
- replacement.arguments["context"]=std::string(64,'f');assert(backend.submit(replacement).state=="refused");
+ assert(backend.submit(replacement).state=="refused"&&!channel.take().ticket);
+ {
+  bool refused=false;
+  try{(void)wmp_openace::management_command(raw,{{"action","unit_accept"},{"unit","ace1"},{"context",context}});}
+  catch(const std::runtime_error&){refused=true;}
+  assert(refused);
+ }
  // The unchanged worker must rebuild the extended typed request at delivery.
  wmp_openace::UiChannel delivery_channel;OpenAceBackend delivering(delivery_channel);ManagementHttp http;http.status=raw;
  wmp_openace::ScreenWorker worker(http,delivery_channel);delivering.update(raw,"delivery-rev",true);

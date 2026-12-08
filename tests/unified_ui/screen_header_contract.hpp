@@ -11,8 +11,9 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
   const std::string name=item;const auto separator=name.find(':');
   const auto scene=name.substr(0,separator),variant=separator==std::string::npos?std::string():name.substr(separator+1);
   auto*parent=fake::make(scene=="resume"?fake::top:fake::screen);
-  parent->w=(scene.find("identification")!=std::string::npos||scene.find("calibration-result")!=std::string::npos||scene=="maintenance-active"||scene.find("scrub-")==0||scene.find("compact-")==0||scene=="runout"||scene=="temperature-header")?800:670;
+  parent->w=(scene.find("identification")!=std::string::npos||scene.find("calibration-result")!=std::string::npos||scene=="maintenance-active"||scene.find("compact-")==0||scene=="runout"||scene=="temperature-header")?800:670;
   parent->h=(parent->w==800)?480:340;
+  if(scene.find("probe-")==0||scene.find("scrub-")==0){parent->w=695;parent->h=357;} // the stock tab pane
   StockHomeStatus home;StockProbeEditor probe;StockIdentification identity;StockResumeProgress resume;
   StockFilamentProcedure procedure;StockCalibrationStatus calibration;StockNozzleScrub scrub;
   StockNozzleEditor nozzle;StockProfileImport importer;StockRecoveryProgress recovery;StockAceFilaments ace;
@@ -48,9 +49,10 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
    if(!variant.empty())f.state=states.at(variant);
    f.heads=4;f.brush=true;f.confirm_enabled=true;f.flagged={0,1,2,3};f.actual=180;f.target=200;
    const auto view=nozzle_scrub_view(f);scrub.created(parent);scrub.update(view);
-   title="Nozzle offset calibration";
+   title=view.state==ScrubState::Recheck?nozzle_scrub_recheck_title:nozzle_scrub_title;
    if(view.cancel_visible)actions.push_back("CANCEL");
-   if(view.confirm_visible)actions.push_back("CONFIRM");
+   if(view.confirm_visible&&view.state==ScrubState::Recheck){actions.push_back("SAVE ANYWAY");actions.push_back("CLEAN AGAIN");}
+   else if(view.confirm_visible)actions.push_back("CONFIRM");
    if(view.back_visible)actions.push_back("BACK");
   }else if(scene.find("filament-")==0||scene.find("compact-")==0){
    compact=scene.find("compact-")==0;const auto action=scene.substr(scene.find('-')+1);
@@ -69,7 +71,7 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
     data[tool?"toolhead_operation":"filament_operation"]={{"session","header-session"},{"id","header-fit"},{"head","h2"},{"action",action},{"state",state}};
     if(variant=="stopping")data[tool?"toolhead_operation":"filament_operation"]["cancel_requested"]=true;
     assert(procedure.open_tracking(parent,data,"h2",action,{"header-fit",variant.empty()||variant=="stopping"?"pending":variant,"Positioning head"}));
-    actions=variant.empty()?std::vector<std::string>{"CLOSE","STOP"}:variant=="stopping"?std::vector<std::string>{"CLOSE","STOPPING..."}:std::vector<std::string>{"DONE"};
+    actions=variant.empty()?std::vector<std::string>{"CLOSE","STOP"}:variant=="stopping"?std::vector<std::string>{"CLOSE","STOPPING"}:std::vector<std::string>{"DONE"};
    }
    if(variant=="complete"&&action!="unload"){
     assert(!procedure.active());actions.clear();
@@ -87,6 +89,7 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
    if(variant=="conflict")actions={"CLOSE","ABORT","ACCEPT","KEEP","SAVE"};
    if(variant=="preparing")actions={"CLOSE","STOP","ACCEPT","DISCARD","SAVE"};
    if(variant=="failed")actions={"CLOSE","ABORT","START","DISCARD","SAVE"};
+   compact=true; // header actions on their own row below the title
   }else if(scene.find("identification")!=std::string::npos){
    const bool setup=scene=="setup-identification";identity.created(parent,setup);
    const bool cancel=variant=="cancel"||variant=="cancelling";
@@ -147,7 +150,7 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
    if(scene=="recovery"&&variant=="cancelled-early"){
     state["state"]="cancelled";state["before_execution"]=true;
    }
-   assert(recovery.open(parent,state));title=compact?"Discard PLR":scene=="cancel"?"Cancel print":"Power Loss Recovery (PLR)";
+   assert(recovery.open(parent,state));title=compact?"Discard saved print":scene=="cancel"?"Cancel print":"Saved print";
    actions=scene=="cancel"?std::vector<std::string>{"DONE"}:std::vector<std::string>{"CLOSE"};
    if(scene=="cancel"&&!variant.empty())actions={"CLOSE"};
    if(scene=="recovery"&&variant=="refused")actions={"BACK"};
@@ -211,11 +214,14 @@ static int screen_header_contract(const char*path,const char*scenarios_path){
    }else if(scene=="ace-adoption"){
     tap("Adopt "+long_name+" - USB A");ace.update(data,"h0",670,340);title="Adopt "+long_name+"?";actions={"CANCEL","ADOPT"};
    }else{
-    ace.picker_mode(true);data["picker_editable"]=true;ace.update(data,"h0",670,340);title="Choose filament source";actions={"CANCEL"};
+    // The print preview's source chooser (SlotTrays) on the same pane.
+    static SlotTrays chooser;chooser.mount(parent);data["picker_editable"]=true;
+    const Json row={{"id","0"},{"sliced",{{"material","PLA"},{"color","#3060d0"}}}};
+    chooser.update(data,row,670,340,true);title="Choose filament";actions={"CANCEL"};
     if(variant=="route"){
      const std::string id=data["sources"][0].at("id");data["picker_route_source"]=id;
      data["picker_choices"]={{id,Json::array({{{"id","r0"},{"label","T0"}},{{"id","r1"},{"label","T1"}}})}};
-     ace.update(data,"h0",670,340);title="Choose tool route";
+     chooser.update(data,row,670,340,true);title="Choose tool route";
     }
    }
   }

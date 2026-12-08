@@ -241,7 +241,9 @@ constexpr std::uintptr_t knife_pairing_failed = 0xe64572d;
 constexpr std::uintptr_t calibration_selected = 0x386c1c0;
 constexpr std::uintptr_t auto_checking_status = 0x385fc18;
 constexpr std::uintptr_t stock_warning_label = 0x386f7f8;
+constexpr std::uintptr_t auto_check_rows = 0x385fae0;
 // Return addresses of command sends.
+constexpr std::uintptr_t bed_level_send = 0x4b7828;
 constexpr std::uintptr_t offset_home = 0x4b7fbc;
 constexpr std::uintptr_t offset_rapid = 0x4b842c;
 constexpr std::uintptr_t offset_park = 0x4b847c;

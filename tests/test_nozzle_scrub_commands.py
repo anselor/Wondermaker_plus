@@ -5,6 +5,15 @@ from pathlib import Path
 from types import SimpleNamespace
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _g28_always_dispatches(monkeypatch):
+    """These tests use G28 as a generic dispatched stage; the stock worker's
+    skip of an already-homed G28 has its own tests."""
+    from wmp_calibration import CalibrationCommands
+    monkeypatch.setattr(CalibrationCommands, '_already_homed', lambda self: False)
+
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('recovery_scrub', ROOT / 'klipper_extras/wmp_recovery.py',
                                               submodule_search_locations=None)
@@ -169,27 +178,46 @@ def test_scrub_head_sequence():
     assert printer.heaters['extruder1'].target_temp == 160.
 
 
-def test_scrub_head_requires_homing():
+@pytest.mark.parametrize('lost', ['axes', 'z_reference'])
+def test_unhomed_scrub_homes_first_then_continues(lost):
+    """CLEAN AGAIN after the idle timeout turned the motors off (2026-12-06)."""
+    printer, gcode, runner = setup()
+    if lost == 'axes':
+        printer.homed = ''
+    else:
+        printer.z_reference_valid = False
+    def home(command):
+        printer.homed, printer.z_reference_valid = 'xyz', True
+    gcode.commands['G28'] = home
+    wrapped(runner, '_WMP_SCRUB_HEAD T=1')
+    inner = gcode.sent[1:]
+    assert inner[0] == 'G28'
+    assert inner[1:] == ['SET_HEATER_TEMPERATURE HEATER=extruder1 TARGET=160',
+                         'SET_GCODE_OFFSET X=0 Y=0 Z=0', 'G90', 'G1 Z100 F1800',
+                         '_WMP_CALIBRATION_TOOL T=1',
+                         'SET_GCODE_OFFSET X=0 Y=0 Z=0', '_WMP_CALIBRATION_CLEARANCE', 'G90', 'G1 Z100 F1800',
+                         '_WMP_XY_TRAVEL X=150 Y=2 HOT=1', 'M400']
+    assert runner.nozzle_scrub.get_status()['phase'] == 'heating'
+
+
+def test_homed_scrub_does_not_home_again():
+    printer, gcode, runner = setup()
+    wrapped(runner, '_WMP_SCRUB_HEAD T=0')
+    assert 'G28' not in gcode.sent
+
+
+def test_scrub_that_cannot_home_refuses_in_plain_words():
     printer, gcode, runner = setup()
     printer.homed = 'xy'
+    gcode.commands['G28'] = lambda command: None  # homing did not restore X, Y and Z
     with pytest.raises(RuntimeError):
         wrapped(runner, '_WMP_SCRUB_HEAD T=0')
-    assert not any(c.startswith('SET_HEATER_TEMPERATURE') and 'TARGET=160' in c for c in gcode.sent)
-    status = runner.nozzle_scrub.get_status()
-    assert status['phase'] == 'failed' and status['error'] == 'The printer must be homed first.'
-    assert 'homed axes' in runner.failure
-
-
-def test_scrub_head_requires_a_valid_z_reference():
-    printer, gcode, runner = setup()
-    printer.z_reference_valid = False
-    with pytest.raises(RuntimeError):
-        wrapped(runner, '_WMP_SCRUB_HEAD T=0')
-    # Nothing is heated or moved.
+    # Nothing is heated or moved after the home.
     assert not any(c.startswith(('SET_HEATER', 'G1', '_WMP_CALIBRATION_TOOL', 'SET_GCODE_OFFSET')) for c in gcode.sent)
     status = runner.nozzle_scrub.get_status()
-    assert status['phase'] == 'failed' and status['error'] == 'The printer must be homed first.'
-    assert 'Z reference' in runner.failure
+    lost = 'The printer lost its home position. Press Clean again to home and continue.'
+    assert status['phase'] == 'failed' and status['error'] == lost
+    assert lost in runner.failure and 'homed axes' not in runner.failure
 
 
 def test_scrub_head_refused_with_a_recorded_tool_change_fault():
@@ -623,3 +651,18 @@ def test_guarded_clearance_refuses_before_motion(condition):
         recovery.cmd_raise_clearance(command)
     assert recovery.clearance['sequence'] == 0 and recovery.clearance['state'] == 'blocked'
     assert not printer.shutdown and not gcode.sent
+
+
+def test_attention_goes_through_the_wm_attention_coordinator_when_present():
+    """ATTENTION-ALERTS: the scrub prompt joins the common alert (light, head LED,
+    shake, ack and re-alert) instead of driving the case light itself."""
+    printer, gcode, runner = setup()
+    printer.light = Light()
+    calls = []
+    printer.objects['wmp_attention'] = SimpleNamespace(
+        set_external=lambda key, value, head=None: calls.append((key, value, head)))
+    wrapped(runner, '_WMP_SCRUB_HEAD T=2')
+    wrapped(runner, '_WMP_SCRUB_ATTENTION VALUE=1')
+    wrapped(runner, '_WMP_SCRUB_END')
+    assert calls == [('scrub', True, 2), ('scrub', False, None)]
+    assert printer.light.calls == []

@@ -291,7 +291,7 @@ These are direct calls to the stock G-code sender (`0x614338`); the load command
 call is `0x529320`, unload `0x5293e4`. The handler does not enter the new staged
 service UI or backend admission. Current live-config source macros still select
 an extruder directly and heat to 220 C; LOAD uses the old 100 mm distance. This
-is **not** evidence that the new 55 mm feed / purge / wipe flow is used here.
+is **not** evidence that the new 80 mm feed / purge / wipe flow is used here.
 The physical-index argument also reaches a heater macro using logical mapping.
 
 G05 must route or explicitly retire these service actions before acceptance,

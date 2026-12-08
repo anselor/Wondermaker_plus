@@ -519,9 +519,12 @@ void recheck_view_texts_for_one_two_and_four_heads() {
   assert(v.option_title[1] == "Save anyway" && v.option_detail[1] == "Keep the offsets as measured.");
   assert(v.first_selected && v.confirm_visible && v.confirm_enabled && v.cancel_visible && !v.back_visible);
   const Json panel = native::nozzle_scrub_panel_view(v);
-  // The readings of the four heads in two columns (72 px) above the options (216 px).
-  assert(panel["decisions"] == true && panel["choices_height"] == 72 + 216 && v.rows.size() == 4);
-  assert(panel["heading"] == c.heading && panel["instruction"] == c.body && panel["note"] == "" && !panel.contains("value"));
+  // The readings of the four heads in two columns (72 px); the choices are
+  // header actions, explained after the body text; the title leaves them room.
+  assert(panel["decisions"] == true && panel["choices_height"] == 72 && v.rows.size() == 4);
+  assert(panel["heading"] == c.heading && panel["note"] == "" && !panel.contains("value"));
+  assert(panel["instruction"] == std::string(c.body) + "\nClean again: Scrub the flagged heads, then measure again.\nSave anyway: Keep the offsets as measured.");
+  assert(panel["title_width"] == native::nozzle_scrub_recheck_title_width);
   std::string steps;
   for (const auto& step : panel["steps"]) steps += step["state"].get<std::string>()[0];
   assert(steps == c.steps);

@@ -91,7 +91,7 @@ class PowerLossCheckpointWriter:
     @staticmethod
     def _height(value):
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            raise ValueError("Invalid power-loss clearance height")
+            raise ValueError("The saved print clearance height is invalid")
         return float(value)
 
     def reserve_height(self, height):
@@ -113,7 +113,7 @@ class PowerLossCheckpointWriter:
         source_file = completed["file"]
         cursor = completed["file_position"]
         if type(cursor) is not int or not 0 < cursor < source_file["size"]:
-            raise ValueError("Invalid power-loss resume position")
+            raise ValueError("The saved print position is invalid")
         file = {key: source_file[key] for key in ("path", "size", "modified")}
         if self._record is not None:
             if file != self._record["file"]:

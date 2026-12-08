@@ -119,50 +119,50 @@ class RecoveryStorage:
                 or record["version"] != 1 or set(record) != {
                     "version", "file", "file_position", "state", "route",
                     "mesh", "probe_head", "clearance_z"}):
-            raise ValueError("Invalid power-loss checkpoint format")
+            raise ValueError("The saved print record is unreadable")
         state = record["state"]
         clearance = record["clearance_z"]
         if (not isinstance(state, dict) or state.get("head") not in ("h0", "h1", "h2", "h3")
                 or type(record["probe_head"]) is not int or record["probe_head"] not in range(4)
                 or type(clearance) not in (int, float) or not math.isfinite(clearance) or clearance < 0):
-            raise ValueError("Invalid power-loss checkpoint head or clearance")
+            raise ValueError("The saved print record has an invalid head or clearance height")
         try:
             validate_recovery_motion_state(state)
         except KeyError as error:
-            raise ValueError("Incomplete power-loss checkpoint motion state") from error
+            raise ValueError("The saved print record is missing its motion state") from error
         self.material._validate_recovery_accounting(state)
         validate_recovery_mesh(record["mesh"])
         route = record["route"]
         if not isinstance(route, dict):
-            raise ValueError("Invalid power-loss checkpoint routing")
+            raise ValueError("The saved print record has invalid tool routing")
         if route.get("owner") == "standalone":
             mapping = route.get("mapping")
             if (set(route) != {"owner", "mapping"} or not isinstance(mapping, list)
                     or len(mapping) != 4 or any(type(head) is not int or head not in range(4) for head in mapping)):
-                raise ValueError("Invalid power-loss standalone head mapping")
+                raise ValueError("The saved print record has an invalid head mapping")
         elif route.get("owner") == "openace":
             tool, tool_map = route.get("tool"), route.get("map")
             if (set(route) != {"owner", "tool", "map"} or type(tool) is not int or not 0 <= tool < 256
                     or not isinstance(tool_map, dict) or set(tool_map) != {"source", "pairs"}):
-                raise ValueError("Invalid power-loss openACE routing")
+                raise ValueError("The saved print record has invalid openACE routing")
             validate_openace_recovery_map(tool_map["source"], tool_map["pairs"])
         else:
-            raise ValueError("Invalid power-loss checkpoint owner")
+            raise ValueError("The saved print record has an unknown owner")
         sd = self.material.printer.lookup_object("virtual_sdcard")
         full, identity = self.material._print_file(sd, record["file"])
         position = record["file_position"]
         if type(position) is not int or not 0 < position < identity[2]:
-            raise ValueError("Invalid power-loss resume position")
+            raise ValueError("The saved print position is outside the print file")
         fd = os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
             if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != identity:
-                raise ValueError("Power-loss print file changed")
+                raise ValueError("The print file changed after the print was saved. Start the print again.")
             stream.seek(position - 1)
             if stream.read(1) != b"\n":
-                raise ValueError("Power-loss resume position is not a line boundary")
+                raise ValueError("The saved print position is not at the start of a line")
         if self.material._print_file_identity(sd, record["file"]) != (full, identity):
-            raise ValueError("Power-loss print file changed")
+            raise ValueError("The print file changed after the print was saved. Start the print again.")
         return record
 
 

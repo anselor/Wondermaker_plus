@@ -363,6 +363,14 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   view.update(snapshot);assert(view.show(parent));assert(requests.size()==1&&requests.back().first=="scan");
   auto find=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->text==text)for(auto*p=n->parent;p;p=p->parent)if(p==parent)return n->parent;return static_cast<fake::Node*>(nullptr);};
   assert(find("Reading USB profiles...")&&!find("Saving profiles..."));
+  {// Frame: a full-content panel in the stock card style holding the FormPage inset by 8 px.
+   auto*form=find("Import from USB");auto*frame=form->parent;
+   assert(parent->children.size()==1&&frame->parent==parent&&frame->children.size()==1&&frame->children[0]==form);
+   assert(frame->x==0&&frame->y==0&&frame->w==670&&frame->h==340&&frame->background_color==lv::theme::panel&&frame->background_opacity==255);
+   assert(std::find(frame->styles.begin(),frame->styles.end(),std::uintptr_t(0x463c8d8))!=frame->styles.end());
+   assert(form->x==8&&form->y==8&&form->w==654&&form->h==324);
+   assert(std::find(form->styles.begin(),form->styles.end(),std::uintptr_t(0x463c8f8))!=form->styles.end());
+   assert(find("REFRESH")&&find("REFRESH")->parent==form&&find("BACK")->parent==form);}
   snapshot["profile_import"]={{"id","import-1"},{"state","files"},{"files",Json::array({{{"id",std::string(64,'a')},{"name","PLA.json"}}})}};
   view.update(snapshot);assert(find("PLA.json"));fake::send(find("PLA.json"),7);assert(requests.back().first=="review");assert(find("Reading USB profiles...")&&!find("Saving profiles..."));
   snapshot["profile_import"]={{"id","import-2"},{"state","review"},{"name","PLA.json"},{"token",std::string(48,'b')},{"profiles",Json::array({{{"name","My PLA"},{"identity",{{"brand","Example"},{"material","PLA"},{"nozzle_temp",220}}}}})}};
@@ -411,7 +419,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   parent->w=300;assert(!modal.open(parent,data,"h2",action));
   assert(modal.open_failure().find("width=300, height=480")!=std::string::npos);parent->w=800;
   fake::fail_binding=true;assert(!modal.open(parent,data,"h2",action));fake::fail_binding=false;
-  assert(modal.open_failure()=="Filament dialog event binding failed.");
+  assert(modal.open_failure()=="Filament dialog allocation or event binding failed.");
   assert(modal.open(parent,data,"h2",action));assert(modal.open_failure().empty());auto*root=parent->children.back();
   // The confirmation is a ConfirmDialog over the hidden workspace.
   auto*confirmation=root->children.back();auto*card=confirmation->children.front();
@@ -436,6 +444,11 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   assert(modal.open(parent,data,"h2",action));root=parent->children.back();confirmation=root->children.back();card=confirmation->children.front();begin=card_caption(unload?"Unload":"Load");
   fake::send(begin,7);fake::send(begin,7);assert(submissions==1);
   assert(root->background_opacity==255&&!confirmation->live&&caption("STOP")->h==34&&caption("CLOSE"));
+  // The header is the FormPage's ActionBar: STOP (128) rightmost, CLOSE (104)
+  // 8 px to its left, Bold 20 captions in a box inset 4 px.
+  {auto*stop=caption("STOP"),*close=caption("CLOSE");
+   assert(stop->parent==root&&stop->x==root->w-140&&stop->w==128&&stop->y==0&&close->x==root->w-252&&close->w==104&&close->h==34);
+   auto*label=stop->children.front();assert(label->x==4&&label->y==2&&label->w==120&&label->h==26&&label->font_address==MyriadPro_Bold_20);}
   fake::del(parent);
  }
  {
@@ -608,16 +621,16 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
    fake::send(begin->parent,7);
    assert(confirmation.active()&&submits==1);
    assert(find(unloading?"Unload filament - Head 4":"Load filament - Head 4"));
-   // openACE reports the stop under way: STOPPING..., not pressable.
+   // openACE reports the stop under way: STOPPING, not pressable.
    current["openace_progress"]={{"session",current["session"]},{"operation",{{"id","ace-procedure"},{"head","h3"},
     {"kind",unloading?"unload":"select"},{"result",nullptr},{"stopping",true}}}};
    current["receipts"]["ace-procedure"]={{"state","pending"}};
-   confirmation.update(current);assert(find("STOPPING...")&&(find("STOPPING...")->parent->state&128));
+   confirmation.update(current);assert(find("STOPPING")&&(find("STOPPING")->parent->state&128));
    // While openACE holds the stop for its pull-back, STOP NOW stays live and
    // sends the immediate stop for that operation.
    std::string stopped_now;confirmation.stop_now=[&](const std::string&id){stopped_now=id;return true;};
    confirmation.update(current);auto*now=find("STOP NOW");assert(now&&!(now->parent->state&128));
-   {bool shown=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Stopping...")!=std::string::npos&&n->text!="STOPPING...")shown=true;assert(shown);}
+   {bool shown=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Stopping...")!=std::string::npos&&n->text!="STOPPING")shown=true;assert(shown);}
    fake::send(now->parent,7);assert(stopped_now=="ace-procedure");
    current["openace_progress"]["operation"].erase("stopping");confirmation.update(current);
    assert(!find("STOP NOW"));
@@ -697,8 +710,8 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   fake::send(begin,7);assert(stops==1&&procedure_backend.calls==1);
   running["filament_operation"]["cancel_requested"]=true;dialog.update(running);
   // Once stopped, the dialog says Stopping... and Stop is not offered again.
-  assert(find("STOPPING...")==begin&&(begin->state&128)&&!(begin->flags&1));fake::send(begin,7);assert(stops==1);
-  {bool shown=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Stopping...")!=std::string::npos&&n->text!="STOPPING...")shown=true;assert(shown);}
+  assert(find("STOPPING")==begin&&(begin->state&128)&&!(begin->flags&1));fake::send(begin,7);assert(stops==1);
+  {bool shown=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Stopping...")!=std::string::npos&&n->text!="STOPPING")shown=true;assert(shown);}
   // An unconfirmed or stopped result offers DONE only; there is no recovery
   // step. The next Load/Unload press does the next sensible thing.
   running["filament_operation"]["id"]="p1";running["filament_operation"]["state"]="unknown";
@@ -733,7 +746,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   assert(dialog.open_tracking(parent,ace_head,"h2","take",Receipt{"tool-interrupted","pending","Taking head"}));
   begin=find("STOP");assert(begin&&!(begin->state&128));fake::send(begin,7);assert(head_stops==1);
   ace_head["toolhead_operation"]["cancel_requested"]=true;ace_head["toolhead_operation"]["cancel_dispatched"]=true;
-  dialog.update(ace_head);assert(find("STOPPING...")==begin&&(begin->state&128));fake::send(begin,7);assert(head_stops==1);
+  dialog.update(ace_head);assert(find("STOPPING")==begin&&(begin->state&128));fake::send(begin,7);assert(head_stops==1);
   dialog.result({{"state","failed"},{"message","Head change stopped"}});assert(find("DONE")==begin&&!(begin->state&128));
   dialog.close();
   auto multi_source=procedure_data;multi_source["owner"]="openace";
@@ -741,10 +754,11 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   multi_source["sources"]=Json::array();
   for(const auto*unit:{"ace-a","ace-b"})multi_source["sources"].push_back({{"id",std::string(unit)+":0"},{"kind","ace"},{"unit",unit},{"slot",0},{"name","Slot 1"},{"head","h2"},{"available",true}});
   assert(dialog.open(parent,multi_source,"h2","load"));
-  assert(find("ACE (ace-a) - Slot 1")&&find("ACE (ace-b) - Slot 1"));
+  // Two units of the same name are told apart by position, never by id.
+  assert(find("ACE 1 - ACE - Slot 1")&&find("ACE 2 - ACE - Slot 1"));
   // Source choices are slot cards: a swatch beside the caption, 66 px rows 72 px apart.
-  assert(find("ACE (ace-a) - Slot 1")->h==66&&find("ACE (ace-a) - Slot 1")->children.size()==2);
-  assert(find("ACE (ace-b) - Slot 1")->y==find("ACE (ace-a) - Slot 1")->y+72);
+  assert(find("ACE 1 - ACE - Slot 1")->h==66&&find("ACE 1 - ACE - Slot 1")->children.size()==2);
+  assert(find("ACE 2 - ACE - Slot 1")->y==find("ACE 1 - ACE - Slot 1")->y+72);
   fake::send(find("CLOSE"),7);
   assert(!dialog.open(parent,multi_source,"h2","load",false,"missing"));
   assert(dialog.open(parent,multi_source,"h2","load",false,"ace-b:0"));
@@ -849,7 +863,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   unsigned cancels=0;dialog.cancel=[&](const std::string&id){assert(id=="tool-progress");++cancels;return true;};
   dialog.update(snapshot);
   // STOP is available for the whole running operation; no protocol flag,
-  // status age or session disables it. Once pressed it reads STOPPING....
+  // status age or session disables it. Once pressed it reads STOPPING.
   auto*stop=find("STOP");assert(stop&&!(stop->parent->state&128));
   for(const auto&change:{std::make_pair("fresh",Json(false)),std::make_pair("toolhead_cancel_protocol",Json(0))}){
    auto other=snapshot;other[change.first]=change.second;dialog.update(other);assert(!(stop->parent->state&128));
@@ -857,7 +871,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   auto other=snapshot;other["toolhead_operation"]["session"]="old";dialog.update(other);assert(!(stop->parent->state&128));
   dialog.update(snapshot);fake::send(stop->parent,7);assert(cancels==1);
   snapshot["toolhead_operation"]["cancel_requested"]=true;dialog.update(snapshot);
-  assert(stop->text=="STOPPING..."&&(stop->parent->state&128)&&!(stop->parent->flags&1));
+  assert(stop->text=="STOPPING"&&(stop->parent->state&128)&&!(stop->parent->flags&1));
   fake::send(stop->parent,7);assert(cancels==1);
   dialog.close();fake::del(parent);
  }
@@ -1090,6 +1104,10 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  }
  assert(keypad.attach(keypad_modal,entry,keys,220,[&](int n){++confirmations;if(n>300)return false;requested_temperature=n;return true;}));
  assert(entry->callbacks.empty()); // no vendor READY path remains
+ // The caption line is a TextBlock: fixed one-line box, body font, theme text colour.
+ auto*keypad_notice=keypad_modal->children.back();
+ assert(keypad_notice->is_label&&keypad_notice->text=="Target temperature (C)"&&keypad_notice->x==89&&keypad_notice->y==8);
+ assert(keypad_notice->w==696&&keypad_notice->h==24&&keypad_notice->font_address==MyriadPro_Regular_16&&keypad_notice->text_color==0xffeeeeeeU);
  for(unsigned i:{10U,11U}){
   auto*key=static_cast<fake::Node*>(keys[i]);
   assert(key->children.size()==1&&key->children[0]->is_label);
@@ -1102,6 +1120,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  keypad_modal=keypad_fixture(keys,entry);
  assert(keypad.attach(keypad_modal,entry,keys,350,[&](int n){++confirmations;return n<=300;}));
  fake::send(static_cast<fake::Node*>(keys[11]),7);assert(keypad_modal->live&&confirmations==2);
+ assert(keypad_modal->children.back()->text=="Enter a value within the heater limits.");
  fake::send(static_cast<fake::Node*>(keys[10]),7);assert(!keypad_modal->live&&confirmations==2);
  // A zero target must accept 220 directly, with no leading-zero backspace.
  for(const bool save:{false,true}){
@@ -1111,6 +1130,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   auto*save_label=static_cast<fake::Node*>(keys[11])->children.back();
   assert(cancel_label->text=="CANCEL"&&save_label->text=="SAVE");
   assert(!(cancel_label->flags&2)&&!(save_label->flags&2));
+ assert(save_label->font_address==MyriadPro_Bold_20&&save_label->text_color==0xffeeeeeeU&&save_label->text_alignment==2);
   for(unsigned i:{9U,9U})fake::send(static_cast<fake::Node*>(keys[i]),7);
   assert(entry->text=="0");
   for(unsigned i:{1U,1U,9U})fake::send(static_cast<fake::Node*>(keys[i]),7);
@@ -1138,30 +1158,52 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  // A gradient spool on the head draws all its colours over the stock colour
  // circle, as Home and the Filament cards do; a plain colour draws none.
  {
-  const auto swatch=[&]()->fake::Node*{for(auto*n:tool_content->children)if(n->live&&n->x==36&&n->y==94&&n->w==64&&n->h==64&&!n->is_label&&!n->children.empty())return n;return nullptr;};
+  // The filament tile (StockToolheadView::filament_tile); its appearance mask.
+  const auto swatch=[&]()->fake::Node*{for(auto*n:tool_content->children)if(n->live&&n->x==12&&n->y==86&&n->w==180&&n->h==128)for(auto*m:n->children)if(m->clip_corner&&m->children.size()>2)return m;return nullptr;};
   auto gradient=data;
   for(auto&head:gradient["heads"])if(head.value("id","")=="h2")
    head["loaded"]={{"state","loaded"},{"source","external:h2"},{"identity",{{"brand","Generic"},{"material","PLA"},{"color","#ff0000"},
     {"appearance","gradient"},{"additional_colors",Json::array({"#0000ff"})}}}};
   stock_native.tool_data(gradient,25,220);stock_native.tick(true,true);
   auto*circle=swatch();assert(circle&&!(circle->flags&1)&&circle->children.size()>2);
+  assert(circle->clip_corner&&!(circle->flags&2)&&circle->w==180&&circle->h==128);
   assert(circle->children.front()->background_color!=circle->children.back()->background_color);
   for(auto&head:gradient["heads"])if(head.value("id","")=="h2")head["loaded"]["identity"]["appearance"]="standard";
   stock_native.tool_data(gradient,25,220);stock_native.tick(true,true);
   assert(!swatch()||(swatch()->flags&1));
   stock_native.tool_data(data,25,220);stock_native.tick(true,true);
  }
+ // Live dev-preview-5: Head 1's brand saved as Generic while openACE still
+ // reported the IC3D identity recorded at load. The hand-fed head's card
+ // shows its saved profile without reopening the editor.
+ {
+  Json status={{"extruder",{{"temperature",25.0},{"target",0.0}}}};
+  Json ace={{"session_id",11}};
+  ace["loaded"]["h0"]={{"state","loaded"},{"destination",{{"head","h0"},{"unit",nullptr},{"slot",nullptr}}},
+   {"identity",{{"vendor","IC3D"},{"material","PLA"},{"color","#ffffff"}}}};
+  auto loaded_brand=[&](const Json&a){
+   const auto view=wmp_ui::native::project(status,a,true,"unused");
+   return view.at("heads")[0].at("loaded");
+  };
+  auto before=loaded_brand(ace);assert(before.at("identity").value("brand","")=="IC3D");
+  ace["management"]["identity_settings"]["h0"]["values"]={{"vendor","Generic"},{"material","PLA"},{"color","#ffffff"}};
+  auto saved=loaded_brand(ace);
+  assert(saved.value("source","")=="external:h0"&&saved.at("identity").value("brand","")=="Generic"&&saved.value("color_known",false));
+  // Only a hand-fed head: an ACE slot's record is what is in the head.
+  ace["loaded"]["h0"]["destination"]={{"unit","ace0"},{"slot",1}};
+  assert(loaded_brand(ace).at("identity").value("brand","")=="IC3D");
+  auto shown=data;for(auto&head:shown["heads"])if(head.value("id","")=="h2")head["loaded"]=saved;
+  stock_native.tool_data(shown,25,220);stock_native.tick(true,true);
+  bool generic=false;for(const auto&n:fake::nodes)if(n->live&&n->is_label&&n->text=="Generic PLA"&&n->parent->parent==tool_content&&n->parent->w==180)generic=true;
+  assert(generic);
+  stock_native.tool_data(data,25,220);stock_native.tick(true,true);
+ }
  tool_rule->flags&=~1U;stock_native.tick(true,true);assert(tool_rule->flags&1);
  assert(tool_content->parent==tool_page&&tool_page->parent==fake::screen);
  for(unsigned i=0;i<4;++i){const auto&slot=tool_widgets.slots[i];
   assert(static_cast<fake::Node*>(slot.card)->parent==tool_content);
-  if(i==2){assert(static_cast<fake::Node*>(slot.card)->y==80);
-   bool loaded=false;for(const auto&head:data["heads"])if(head.value("id","")=="h2")loaded=head.value("loaded",Json::object()).value("state","")=="loaded";
-   auto*material=static_cast<fake::Node*>(slot.material);
-   assert(bool(material->flags&1)==!loaded);
-   assert(material->x==8&&material->y==109);
-   assert(static_cast<fake::Node*>(slot.material_label)->parent==material);}
-  else assert(static_cast<fake::Node*>(slot.card)->flags&1);
+  // The stock cards stay hidden: the view draws the filament tile.
+  assert(static_cast<fake::Node*>(slot.card)->flags&1);
  }
  fake::Node*retract=nullptr;
  for(const auto&node:fake::nodes)if(node->live&&node->text=="Retract\n25 mm")retract=node->parent;
@@ -1169,16 +1211,27 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  for(auto*n:tool_content->children){if(n->text=="Distance (mm)"||n->text=="Actual: 28 / 0 C")assert(n->text_color==0xffeeeeeeU);}
  fake::send(retract,7);assert(tool_action=="retract");
  const auto tool_allocations=fake::nodes.size();stock_native.tick(true,true);assert(fake::nodes.size()==tool_allocations);
- auto tool_button=[&](const std::string&caption)->fake::Node*{for(const auto&node:fake::nodes)if(node->live&&node->text==caption&&node->parent&&node->parent->parent==tool_content)return node->parent;return nullptr;};
+ // "Head N": the head chip, found by its circled-number icon.
+ auto tool_button=[&](const std::string&caption)->fake::Node*{
+  if(caption.size()==6&&caption.compare(0,5,"Head ")==0){auto*icon=fake::head_icon(tool_content,caption[5]-'1');return icon?icon->parent:nullptr;}
+  for(const auto&node:fake::nodes)if(node->live&&node->text==caption&&node->parent&&node->parent->parent==tool_content)return node->parent;
+  return nullptr;};
+ // A chip's number colour: the recolour, or the stock (text) colour.
+ auto chip_colour=[&](unsigned head)->std::uint32_t{auto*icon=fake::head_icon(tool_content,int(head)-1);assert(icon);return icon->tint_opa[0]?icon->tint[0]:0xffeeeeeeU;};
+ // The head chips: 48 px, no caption text, the stock circled numbers.
+ for(unsigned i=1;i<=4;++i){auto*chip=tool_button("Head "+std::to_string(i));assert(chip&&chip->h==48&&chip->y==30);
+  for(auto*c:chip->children)assert(!c->is_label||c->text.empty());}
  auto*edit_icon=tool_button("\xef\x8c\x84");assert(edit_icon&&edit_icon->background_opacity==0);
- assert(edit_icon->x==152&&edit_icon->y==80&&edit_icon->w==40&&edit_icon->h==32);
+ assert(edit_icon->x==12+180-52&&edit_icon->y==86+128-52&&edit_icon->w==48&&edit_icon->h==48);
  tool_action.clear();fake::send(edit_icon,7);assert(tool_action.empty()&&(edit_icon->flags&1));
  tool_action.clear();tool_content->flags|=1;fake::send(edit_icon,7);assert(tool_action.empty());tool_content->flags&=~1U;
  for(int distance:{1,10,25,50})assert(tool_button(std::to_string(distance))->styles.back()==(distance==25?0x463c918U:0x463c908U));
  assert(!tool_button("5"));
  for(int distance:{1,10,25,50}){auto*b=tool_button(std::to_string(distance));assert(b->h==52&&b->w>=70);}
- assert(retract->children.size()==2&&retract->children[1]->x==51&&retract->children[1]->y==8);
- auto*extrude=tool_button("Extrude\n25 mm");assert(extrude->children.size()==2&&extrude->children[1]->y==56);
+ // Retract/Extrude 138 x 92 with their line chevrons centred above/below.
+ assert(retract->w==138&&retract->h==92&&retract->children.size()==2&&retract->children[1]->x==53&&retract->children[1]->y==8);
+ auto*extrude=tool_button("Extrude\n25 mm");assert(extrude->h==92&&extrude->children.size()==2&&extrude->children[1]->y==74);
+ assert(retract->children[1]->line_point_count==3&&extrude->children[1]->line_point_count==3);
  assert(retract->children[0]->text_alignment==2&&extrude->children[0]->text_alignment==2);
  assert(!tool_button("[25]"));
  stock_native.tool_data(data,10,220);stock_native.tick(true,true);
@@ -1188,11 +1241,13 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  tool_state["heads"]=Json::array({{{"id","h2"},{"actual",28},{"target",0},{"loaded",{{"state","empty"}}}}});
  stock_native.tool_data(tool_state,25,220);stock_native.tick(true,true);
  assert(!(tool_button("Load")->flags&1)&&(tool_button("Unload")->flags&1));
- assert(tool_button("Load")->w==180&&tool_button("Unload")->w==180);
- assert(tool_button("Load")->x==tool_button("Unload")->x);
- assert(tool_button("Load")->y+tool_button("Load")->h==tool_button("Extrude\n25 mm")->y+tool_button("Extrude\n25 mm")->h);
+ assert(tool_button("Load")->w==180&&tool_button("Unload")->w==180&&tool_button("Load")->h==48);
+ assert(tool_button("Load")->x==tool_button("Unload")->x&&tool_button("Load")->y==86+128+8);
+ // Dock/Mount ends where Extrude ends.
+ assert(tool_button("Mount state unknown")->h==48&&tool_button("Mount state unknown")->y+48==tool_button("Extrude\n25 mm")->y+tool_button("Extrude\n25 mm")->h);
  assert(tool_button("Load")->children[0]->text_alignment==2);
- auto tool_label=[&](const std::string&caption){for(const auto&node:fake::nodes)if(node->live&&node->parent==tool_content&&node->text==caption&&!(node->flags&1))return true;return false;};
+ // A shown label in the Tools content, the filament tile included.
+ auto tool_label=[&](const std::string&caption){for(const auto&node:fake::nodes)if(node->live&&node->is_label&&node->text==caption&&!(node->flags&1)&&(node->parent==tool_content||(node->parent&&node->parent->parent==tool_content)))return true;return false;};
  assert(tool_label("Empty"));
  tool_state["heads"][0]["loaded"]["sensor_present"]=true;
  stock_native.tool_data(tool_state,25,220);stock_native.tick(true,true);
@@ -1201,7 +1256,9 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  tool_state["heads"][0]["loaded"]["sensor_present"]=false;
  stock_native.tool_data(tool_state,25,220);stock_native.tick(true,true);
  assert(tool_label("Empty")&&!tool_label("Inserted"));
- assert(static_cast<fake::Node*>(tool_widgets.slots[2].material)->flags&1);
+ // An empty hand-fed head: light tile, its circled number as the title.
+ {fake::Node*tile=nullptr;for(auto*n:tool_content->children)if(n->live&&n->x==12&&n->y==86&&n->w==180)tile=n;
+  assert(tile&&tile->background_color==TileArt::empty_fill&&fake::head_icon(tile,2)&&fake::head_icon(tile,2)->x==8);}
  // Error text alone does not disable Take; live SD/pause still does.
  for(bool sd:{false,true})for(bool paused:{false,true}){
   Json error_status={{"webhooks",{{"state","ready"}}},{"print_stats",{{"state","error"}}},{"virtual_sdcard",{{"is_active",sd}}},{"pause_resume",{{"is_paused",paused}}}};
@@ -1212,17 +1269,30 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  }
  auto mounted=tool_state;mounted["owner"]="standalone";mounted["job"]={{"state","idle"}};mounted["capabilities"]["toolhead_action"]=true;mounted["heads"][0]["mounting"]="Mounted";
  stock_native.tool_data(mounted,25,220);stock_native.tick(true,true);
- assert(tool_button("Head 3")->children[0]->text_color==0xffff6600U);
+ assert(chip_colour(3)==0xffff6600U);
  // Viewing a different head keeps the physical mount indicator on Head 4.
  auto other_mounted=mounted;
  other_mounted["heads"][0]["mounting"]="Not mounted";
  other_mounted["heads"].push_back({{"id","h3"},{"mounting","Mounted"}});
  stock_native.tool_data(other_mounted,25,220);stock_native.tick(true,true);
  assert(tool_button("Head 3")->styles.back()==0x463c918U);
- assert(tool_button("Head 3")->children[0]->text_color==0xffeeeeeeU);
- assert(tool_button("Head 4")->children[0]->text_color==0xffff6600U);
+ assert(chip_colour(3)==0xffeeeeeeU);
+ assert(chip_colour(4)==0xffff6600U);
+ // Exactly one chip is orange: the head on the carriage.
+ {unsigned orange=0;for(unsigned i=1;i<=4;++i)if(chip_colour(i)==0xffff6600U)++orange;assert(orange==1);}
+ // Nozzle type: normal caption and enabled when the nozzle dialog is
+ // available (save_nozzle); disabled (stock disabled style) when refused.
+ {auto nozzle_state=other_mounted;nozzle_state["capabilities"]["save_nozzle"]=true;
+  stock_native.tool_data(nozzle_state,25,220);stock_native.tick(true,true);
+  fake::Node*nozzle=nullptr;
+  for(const auto&n:fake::nodes)if(n->live&&n->is_label&&n->text.find(" / ")!=std::string::npos&&n->text.find(" C")==std::string::npos&&n->parent&&n->parent->parent==tool_content)nozzle=n->parent;
+  assert(nozzle&&!(nozzle->state&128)&&nozzle->children[0]->text_color==lv::theme::text&&nozzle->background_opacity!=0);
+  tool_action.clear();fake::send(nozzle,7);assert(tool_action=="nozzle");
+  nozzle_state["capabilities"]["save_nozzle"]=false;stock_native.tool_data(nozzle_state,25,220);stock_native.tick(true,true);
+  assert((nozzle->state&128)&&nozzle->children[0]->text_color==lv::theme::text);
+  tool_action.clear();fake::send(nozzle,7);assert(tool_action.empty());}
  other_mounted["fresh"]=false;stock_native.tool_data(other_mounted,25,220);stock_native.tick(true,true);
- assert(tool_button("Head 4")->children[0]->text_color==0xffeeeeeeU);
+ assert(chip_colour(4)==0xffeeeeeeU);
  stock_native.tool_data(mounted,25,220);stock_native.tick(true,true);
  assert(tool_button("Dock")&&!(tool_button("Dock")->state&128));tool_action.clear();fake::send(tool_button("Dock"),7);assert(tool_action=="take-dock");
  for(bool allowed:{false,true})for(bool fresh:{false,true})for(const auto*op:{"complete","pending","running"}){
@@ -1280,23 +1350,20 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   transit["heads"][0]["loaded"]={{"state","in_transit"},{"source_label","A3"},{"unload_review_source","ace0:2"},
    {"transit_identity",{{"brand","SUNLU"},{"material","PLA"},{"color","#CD001A"}}}};
   stock_native.tool_data(transit,25,220);stock_native.tick(true,true);
-  bool named=false;fake::Node*swatch=nullptr;
-  for(const auto&node:fake::nodes)if(node->live&&node->parent==tool_content){
-   if(node->text=="A3 - part-way in the tube")named=true;
-   if(node->is_label&&node->x==36&&node->y==94&&node->w==64&&node->h==64)swatch=node.get(); // The stock-circle label, not the appearance mask.
-  }
-  assert(named&&swatch&&!(swatch->flags&1)&&swatch->background_color==0xffcd001aU&&swatch->background_opacity==255);
+  // The tile names the slot ("A3", circled 3 right) and takes the slot's colour.
+  const auto tile=[&]()->fake::Node*{for(auto*n:tool_content->children)if(n->live&&n->x==12&&n->y==86&&n->w==180)return n;return nullptr;};
+  const auto in_tile=[&](const std::string&text){for(auto*n:tile()->children)if(n->is_label&&n->text==text)return true;return false;};
+  assert(tile()&&tile()->background_color==0xffcd001aU&&in_tile("A3")&&in_tile("In the tube")&&fake::head_icon(tile(),2));
   transit["heads"][0]["loaded"].erase("transit_identity");transit["heads"][0]["loaded"].erase("source_label");
   stock_native.tool_data(transit,25,220);stock_native.tick(true,true);
-  named=false;for(const auto&node:fake::nodes)if(node->live&&node->parent==tool_content&&node->text=="Filament part-way in the tube")named=true;
-  assert(named&&swatch->background_opacity==0);
+  assert(in_tile("In the tube")&&!in_tile("A3")&&tile()->background_color==TileArt::unknown_fill);
  }
  tool_state["heads"][0]["loaded"]={{"state","loaded"}};
  stock_native.tool_data(tool_state,25,220);stock_native.tick(true,true);
  assert((tool_button("Load")->flags&1)&&!(tool_button("Unload")->flags&1));
  assert(!tool_button("Filament identity unknown\nLoaded"));
- assert(static_cast<fake::Node*>(tool_widgets.slots[2].material_label)->text=="Unknown");
- assert(!(static_cast<fake::Node*>(tool_widgets.slots[2].material)->flags&1));
+ // Loaded with no recorded identity: grey tile reading "Unknown filament".
+ assert(tool_label("Unknown filament"));
  // An interrupted backend operation must block controls even after the UI
  // loses its local busy record. Synthetic clicks must not bypass disabling.
  for(const auto*operation:{"filament_operation","toolhead_operation"}){
@@ -1451,8 +1518,9 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  stock_native.message("Old head result");fake::send(tool_button("Head 1"),7);assert(tool_head_selected==0);
  stock_native.tick(true,true);
  assert(tool_tips->text.find("Old head result")==std::string::npos);
- assert(!(static_cast<fake::Node*>(tool_widgets.slots[0].card)->flags&1));
- assert(static_cast<fake::Node*>(tool_widgets.slots[2].card)->flags&1);
+ // The stock cards stay hidden in Tools; head 1's chip is now the selected one.
+ for(unsigned i=0;i<4;++i)assert(static_cast<fake::Node*>(tool_widgets.slots[i].card)->flags&1);
+ assert(tool_button("Head 1")->styles.back()==0x463c918U&&tool_button("Head 3")->styles.back()==0x463c908U);
  fake::Event stock_material_click{static_cast<fake::Node*>(tool_widgets.slots[0].material),7,reinterpret_cast<void*>(12)};
  tool_action.clear();assert(stock_native.intercept(&stock_material_click));assert(tool_action.empty());
  stock_native.interaction_blocked(true);tool_action.clear();tool_head_selected=99;
@@ -1465,10 +1533,47 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  auto known_identity=tool_state;
  known_identity["heads"][0]["loaded"]={{"state","loaded"},{"identity",{{"brand","Example"},{"material","PETG"},{"color","#cd001a"}}}};
  stock_native.tool_data(known_identity,25,220);stock_native.tick(true,true);
- assert(static_cast<fake::Node*>(tool_widgets.slots[2].material_label)->text=="PETG");
+ // The tile shows the identity once: fill colour and "Example PETG".
+ assert(tool_label("Example PETG"));
  for(auto*n:tool_content->children)assert(n->text!="PETG");
- assert(!(static_cast<fake::Node*>(tool_widgets.slots[2].colour)->flags&1));
- tool_content->flags|=1;tool_head_selected=99;fake::send(tool_button("Head 1"),7);assert(tool_head_selected==99);tool_content->flags&=~1U;
+ {fake::Node*tile=nullptr;for(auto*n:tool_content->children)if(n->live&&n->x==12&&n->y==86&&n->w==180)tile=n;assert(tile&&tile->background_color==0xffcd001aU);
+  // Hand-fed: the circled number is the title; a tap on the tile edits, as the pencil does.
+  assert(fake::head_icon(tile,2)&&fake::head_icon(tile,2)->x==8&&fake::head_words(tool_content)==0);
+  tool_action.clear();fake::send(tile,7);assert(tool_action==(stock_native.tool_controls().edit_allowed()?"edit-filament":""));
+  // ACE-fed: the slot id left, the circled number right on the same line.
+  auto ace_fed=known_identity;ace_fed["sources"]=Json::array({{{"id","ace0:2"},{"kind","ace"},{"unit","ace0"},{"slot",2},{"label","A3"},{"head","h2"},{"available",true}}});
+  ace_fed["heads"][0]["loaded"]["source"]="ace0:2";
+  stock_native.tool_data(ace_fed,25,220);stock_native.tick(true,true);
+  fake::Node*id=nullptr;for(auto*n:tile->children)if(n->is_label&&n->text=="A3")id=n;
+  auto*icon=fake::head_icon(tile,2);
+  assert(id&&icon&&icon->x+icon->w==180-8&&icon->y<id->y+id->h&&id->y<icon->y+icon->h&&tool_label("Example PETG"));
+  // A tap on an ACE-fed tile refuses in the hint line, by the slot's name.
+  assert(!stock_native.tool_controls().edit_allowed());tool_action.clear();fake::send(tile,7);assert(tool_action.empty());
+  stock_native.tick(true,true);assert(tool_tips->text.find("Edit A3 on the Filament tab.")!=std::string::npos);
+  // Without an openACE label: the unit's display name and slot, as the
+  // Filament tray names the unit, never the unit id ("ace0").
+  const auto no_unit_ids=[&]{for(const auto&n:fake::nodes){if(!n->live||!n->is_label)continue;
+    bool under=false;for(auto*p=n.get();p;p=p->parent)if(p==tool_content)under=true;
+    if(under)for(char d='0';d<='9';++d)assert(n->text.find(std::string("ace")+d)==std::string::npos);}};
+  auto unlabelled=ace_fed;unlabelled["sources"][0].erase("label");
+  unlabelled["units"]=Json::array({{{"id","ace0"},{"name",""},{"connected",true}}});
+  stock_native.tool_data(unlabelled,25,220);stock_native.tick(true,true);
+  tool_action.clear();fake::send(tile,7);stock_native.tick(true,true);
+  assert(tool_action.empty()&&tool_tips->text.find("Edit ACE 1 / Slot 3 on the Filament tab.")!=std::string::npos);
+  assert(tool_label("ACE 1 / Slot 3"));no_unit_ids();
+  // A unit named by its id, and a lettered unit.
+  unlabelled["units"][0]["name"]="ace0";stock_native.tool_data(unlabelled,25,220);stock_native.tick(true,true);
+  fake::send(tile,7);stock_native.tick(true,true);
+  assert(tool_tips->text.find("Edit ACE 1 / Slot 3 on the Filament tab.")!=std::string::npos);no_unit_ids();
+  unlabelled["units"][0]["label"]="A";stock_native.tool_data(unlabelled,25,220);stock_native.tick(true,true);
+  fake::send(tile,7);stock_native.tick(true,true);
+  assert(tool_tips->text.find("Edit ACE A / Slot 3 on the Filament tab.")!=std::string::npos&&tool_label("ACE A / Slot 3"));no_unit_ids();
+  // A unit that is not listed: the tile names the slot, the hint "this slot".
+  unlabelled.erase("units");stock_native.tool_data(unlabelled,25,220);stock_native.tick(true,true);
+  fake::send(tile,7);stock_native.tick(true,true);
+  assert(tool_tips->text.find("Edit this slot on the Filament tab.")!=std::string::npos&&tool_label("Slot 3"));no_unit_ids();
+  stock_native.tool_data(known_identity,25,220);stock_native.tick(true,true);}
+ {auto*chip=tool_button("Head 1");tool_content->flags|=1;tool_head_selected=99;fake::send(chip,7);assert(tool_head_selected==99);tool_content->flags&=~1U;}
 
  tool_state["owner"]="openace";stock_native.tool_data(tool_state,25,220);stock_native.tick(true,true);
  assert(!tool_button("Check filament"));
@@ -1492,8 +1597,12 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  fake::Event ace_head_click{static_cast<fake::Node*>(integrated.slots[2].card),7,reinterpret_cast<void*>(6)};
  assert(stock_native.intercept(&ace_head_click)&&chosen_head==2);stock_native.tick(true,true);
  fake::Node*integrated_scroll=nullptr;
- for(auto*child:integrated_content->children)if(child->dir==12){integrated_scroll=child;assert(child->y==52&&child->h==238);}
+ // No FINISH outside setup: the trays take the 46 px footer too (340-52-4).
+ for(auto*child:integrated_content->children)if(child->dir==12){integrated_scroll=child;assert(child->y==52&&child->h==284);}
  assert(integrated_scroll&&integrated_scroll->background_opacity==0);
+ // During setup the bottom 46 px hold FINISH and its notice.
+ stock_native.onboarding(true);stock_native.tick(true,true);assert(integrated_scroll->h==238);
+ stock_native.onboarding(false);stock_native.tick(true,true);assert(integrated_scroll->h==284);
  assert(stock_native.intercept(&ace_head_click));stock_native.tick(true,true);
  for(unsigned i=0;i<4;++i)assert(static_cast<fake::Node*>(integrated.slots[i].card)->styles.back()==0x463c908U);
  // Modal edges must not reveal overview head tabs, even after vendor refresh.
@@ -1517,7 +1626,8 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   auto*parent=fake::make(fake::screen);StockAceFilaments view;std::string action;
   view.action=[&](const std::string&id){action=id;};view.mount(parent);view.update(external,"",670,340);
   auto find=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->text==text)for(auto*p=n->parent;p;p=p->parent)if(p==parent)return n->parent;return static_cast<fake::Node*>(nullptr);};
-  assert(find("Unknown filament")&&find("?")&&!find("Generic PLA"));
+  // Unrecorded filament: grey tile, "Unknown filament", Unload (48 px).
+  assert(find("Unknown filament")&&find("Unload")&&find("Unload")->h==48&&!find("Generic PLA"));
   assert(find("Connect an ACE unit to begin setup."));
   auto named=external;
   named["units"]=Json::array({{{"id","ace0"},{"label","A"},{"name",""},{"connected",true}}});
@@ -1544,6 +1654,9 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   assert(find("Kexcelled")&&find("PLA Matte")&&!find("Kexcelled PLA Matte"));
   auto*identity_card=find("Kexcelled");assert(identity_card==find("PLA Matte"));
   for(auto*n:identity_card->children)if(n->text=="Kexcelled"||n->text=="PLA Matte")assert(n->h==20&&n->y+n->h<=identity_card->h);
+  // Hand-fed tiles show their circled number as the title, nothing right of it.
+  {auto*title=fake::head_icon(identity_card,0);assert(title&&title->parent==identity_card&&title->x==8&&!fake::head_icon(identity_card,-1));
+   assert(fake::head_words(identity_card)==0);}
   external["heads"][0]["loaded"]["state"]="empty";view.update(external,"",670,340);
   assert(find("Load")&&!find("Kexcelled")&&!find("PLA Matte")&&!find("Unknown filament"));
   fake::send(find("Load"),7);assert(action=="load-source:external:h0");action.clear();
@@ -1601,6 +1714,20 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   view.update(changed_pause,"",670,340);assert(view.identity_ready());
   view.discard_drafts();view.update(paused,"",670,340);view.open_load("external:h0");view.update(paused,"",670,340);
   assert(view.identity_ready());view.discard_drafts();
+  // Hand-fed M600: the slicer's filament is a hint line; a mismatch warning
+  // from the Load plan is a line too, never a confirmation.
+  {
+   auto m600=paused;m600["paused_filament"]["filament_change"]=true;
+   m600["paused_filament"]["declared_filament"]={{"id",3},{"file_tool",0},{"material","PETG"},{"color","#00ff00"},{"name","Leaf"}};
+   m600["procedures"]=Json::array({{{"head","h0"},{"action","load"},{"source","external:h0"},
+    {"temperature_description","Load temperature: 240 C. Slicer filament is PETG #00ff00; the selected filament is PLA #ffffff. The print continues with the selected filament."}}});
+   auto contains=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->text.find(text)!=std::string::npos)return true;return false;};
+   view.update(m600,"",670,340);view.open_load("external:h0");view.update(m600,"",670,340);
+   assert(contains("Slicer filament: Leaf (PETG) #00ff00")&&contains("The print continues with the selected filament."));
+   assert(view.identity_ready()&&find("NEXT")&&!(find("NEXT")->state&128)&&!find("CONTINUE")&&!find("Confirm"));
+   m600["paused_filament"]["declared_filament"]=nullptr;view.update(m600,"",670,340);assert(!contains("Slicer filament: Leaf"));
+   view.discard_drafts();
+  }
 
   // External Load exposes the backend-selected temperature, including changes
   // that do not alter spool metadata or rebuild the whole screen.
@@ -1618,14 +1745,14 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   view.discard_drafts();
 
   external["heads"][0]["loaded"]["state"]="loaded";view.update(external,"",670,340);
-  auto*card=find("Head 1");assert(card);fake::send(card,7);view.update(external,"",670,340);
+  auto*card=fake::head_icon(parent,0)->parent;assert(card);fake::send(card,7);view.update(external,"",670,340);
   auto*unload=find("Unload");assert(unload&&!(unload->state&128)&&!find("Load"));assert(action.empty());
   fake::send(unload,7);assert(action=="unload-source:external:h0");
   external["sources"].push_back({{"id","external:h1"},{"kind","external"},{"head","h1"},{"name","Head 2"},{"available",true}});
   unsigned focused=99;view.focus_head=[&](unsigned h){focused=h;};view.update(external,"",670,340);
-  fake::send(find("Head 1"),7);view.update(external,"",670,340);assert(focused==0);
+  fake::send(fake::head_icon(parent,0)->parent,7);view.update(external,"",670,340);assert(focused==0);
   auto*old_edit=find("Edit");assert(old_edit);
-  fake::send(find("Head 2"),7);assert(focused==1);view.update(external,"",670,340);
+  fake::send(fake::head_icon(parent,1)->parent,7);assert(focused==1);view.update(external,"",670,340);
   assert(!old_edit->live&&find("Edit")&&find("Edit")!=old_edit);
   fake::send(find("Cancel"),7);view.update(external,"",670,340);assert(!find("Edit"));
   fake::del(parent);

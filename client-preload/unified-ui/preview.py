@@ -13,6 +13,7 @@ for the stock Myriad Pro bitmaps.
 import argparse
 import html
 import json
+import re
 import subprocess
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +39,8 @@ SYMBOLS = {'': '✎', '': '✕', '': '✓', '': '▲',
            '': '▼', '': '◀', '': '▶', '': '↻'}
 # Stock card styles the filament page adds (selected head tab has the accent border).
 STOCK_STYLES = {'0x463c908': 'background:#4a4b50;border-radius:6px;',
+                # btn_style (lvgl_style_init): radius 6, #545559, 1 px white border at opacity 10, shadow 8 at (2,3).
+                '0x463c8e8': 'background:#545559;border-radius:6px;border:1px solid rgba(255,255,255,0.04);box-shadow:2px 3px 8px rgba(0,0,0,0.35);',
                 '0x463c918': 'background:#4a4b50;border-radius:6px;border:2px solid #cc4815;'}
 
 
@@ -118,13 +121,22 @@ def node_html(node, offset_x=0, offset_y=0):
         inner = html.escape(text)
     elif kind == 'image':
         name = node.get('image', '')
-        if 'tint' in node or 'filament' in name:
+        number = re.search(r'number_icon_(\d)_', name)
+        if number:
+            # Stock circled head number: grey ring and white digit, or both in
+            # the recolour when it is set.
+            ring, digit = (rgba(node['tint']),)*2 if 'tint' in node else ('#7d7d80', '#fff')
+            classes.append('headicon')
+            style.append('border:2px solid %s;border-radius:50%%;color:%s' % (ring, digit))
+            inner = number.group(1)
+        elif 'tint' in node or 'filament' in name:
             classes.append('swatch')
             if 'tint' in node:
                 style.append('background:' + rgba(node['tint']))
         else:
             classes.append('placeholder')
-        inner = '<span class="img-name">%s</span>' % html.escape(name.split(':')[-1])
+        if not number:
+            inner = '<span class="img-name">%s</span>' % html.escape(name.split(':')[-1])
     elif kind == 'line' and node.get('points'):
         colour = rgba(node['border_color']) if node['border_color'] else '#888'
         points = ' '.join('%d,%d' % (x, y) for x, y in node['points'])
@@ -152,7 +164,8 @@ figcaption b{color:#eee;font-size:14px}
 .label{overflow:visible}.label.wrap{white-space:pre-wrap;overflow-wrap:anywhere}
 .label.clip,.label.dot,.label.clip1{overflow:hidden}.label.dot,.label.clip1{white-space:pre;text-overflow:ellipsis}
 .swatch{border-radius:50%;background:radial-gradient(circle at 35% 35%,#fff,#bbb)}
-.placeholder{outline:1px dashed #777}.img-name{display:none}
+.placeholder{outline:1px dashed #777}
+.headicon{text-align:center;font-size:20px;line-height:31px}.img-name{display:none}
 .placeholder .img-name{display:block;font-size:10px;line-height:12px;color:#999;padding:2px}
 body.show-touch .touch{outline:1px dashed rgba(0,200,255,.7)}
 body.show-standin .standin{outline:1px dashed rgba(255,200,0,.45)}

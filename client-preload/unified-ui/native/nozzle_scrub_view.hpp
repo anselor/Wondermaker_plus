@@ -158,11 +158,21 @@ inline std::string nozzle_scrub_degrees(double value) {
 }
 // The view StockProgressPanel::update() draws. The panel numbers the steps.
 // The temperature (Heating) is the panel's value, so a change of degrees
-// rewrites one label. The Prepare and Recheck choices and the per-head rows
-// are drawn by the caller in the panel's choices_parent(), which is sized for
-// them: in Calibrate and Remeasure one column of rows; in Recheck two columns
-// of rows above the choices. In Recheck the flagged heads' steps are failed.
-constexpr int nozzle_scrub_steps_width = 200, nozzle_scrub_title_width = 540, nozzle_scrub_choices_height = 216;
+// rewrites one label. The Prepare choices and the per-head rows are drawn by
+// the caller in the panel's choices_parent(), which is sized for them: in
+// Calibrate and Remeasure one column of rows; in Recheck two columns of rows
+// and no choices (they are header actions). In Recheck the flagged heads'
+// steps are failed.
+// Sizes are for the 695x357 tab pane: a 180 px steps column leaves a 483 px
+// choices column (two 240 px reading columns); the title ends left of
+// CANCEL and CONFIRM (116 px each, 8 px apart).
+constexpr int nozzle_scrub_steps_width = 180, nozzle_scrub_title_width = 430, nozzle_scrub_choices_height = 216;
+// Recheck's header: CLEAN AGAIN and SAVE ANYWAY (160 px each, captions up to
+// 143 px in Bold 20) and CANCEL (116 px), 8 px apart, leave the title 224 px:
+// the shorter Recheck title (200 px in Bold 24) fits it.
+constexpr int nozzle_scrub_choice_width = 160, nozzle_scrub_recheck_title_width = 224;
+constexpr const char* nozzle_scrub_title = "Nozzle offset calibration";
+constexpr const char* nozzle_scrub_recheck_title = "Offset calibration";
 constexpr int nozzle_scrub_row_height = 36;       // one row: a 28 px line and 8 px
 // Recheck shows the rows in two columns, the other states in one.
 inline unsigned nozzle_scrub_row_columns(const ScrubView& v) { return v.state == ScrubState::Recheck ? 2 : 1; }
@@ -178,12 +188,18 @@ inline void nozzle_scrub_probe_height(ScrubView& view,const Json& data) {
  std::snprintf(caption,sizeof(caption),"X/Y side-probing base height %.3f mm",height.get<double>());
  view.note=caption;
 }
+// Prepare draws its two option rows in the choices container; Recheck's
+// choices are header actions, explained after the body text.
 inline Json nozzle_scrub_panel_view(const ScrubView& v) {
- const bool decisions = v.state == ScrubState::Prepare || v.state == ScrubState::Recheck;
- Json view = {{"title", "Nozzle offset calibration"}, {"title_width", nozzle_scrub_title_width},
+ const bool decisions = v.state == ScrubState::Prepare, recheck = v.state == ScrubState::Recheck;
+ std::string instruction = v.body;
+ if (recheck)
+  for (unsigned i = 0; i < 2; ++i)
+   if (!v.option_title[i].empty()) instruction += (instruction.empty() ? "" : "\n") + v.option_title[i] + ": " + v.option_detail[i];
+ Json view = {{"title", recheck ? nozzle_scrub_recheck_title : nozzle_scrub_title}, {"title_width", recheck ? nozzle_scrub_recheck_title_width : nozzle_scrub_title_width},
               {"steps", Json::array()}, {"steps_width", nozzle_scrub_steps_width},
               {"decisions", decisions},
-              {"heading", v.heading}, {"instruction", v.body}, {"note", v.note}};
+              {"heading", v.heading}, {"instruction", instruction}, {"note", v.note}};
  const int rows = nozzle_scrub_rows_height(v.rows.size(), nozzle_scrub_row_columns(v));
  if (decisions) view["choices_height"] = rows + nozzle_scrub_choices_height;
  else if (!v.rows.empty()) {

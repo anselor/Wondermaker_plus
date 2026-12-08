@@ -169,3 +169,9 @@ def test_dock_rehome_status_has_no_request_ids():
     source = inspect.getsource(wmp_toolchange_repair)
     assert 'dock_rehome_request' not in source
     assert '"request": request' not in source
+
+
+def test_screen_feed_no_longer_lists_calibration_ticket_fields():
+    import wmp_screen_features
+    assert 'calibration_ticket_protocol' not in wmp_screen_features.MAINTENANCE
+    assert 'calibration_next_ticket' not in wmp_screen_features.MAINTENANCE

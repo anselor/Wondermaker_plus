@@ -23,8 +23,9 @@ lv_obj_set_style_outline_width lv_obj_set_style_opa lv_obj_update_layout
 # Vendor data read or written by the preload, by ELF symbol. Data has no code
 # window; the addresses hold for the client whose SHA-256 is checked above.
 DATA={'is_rapid_mode':0x384c570,'auto_check_selected':0x385fa88,'current_thr_number':0x385c260,'knife_pairing_failed':0xe64572d,'calibration_selected':0x386c1c0,'auto_checking_status':0x385fc18}
-# Return addresses of offset-stage command sends, by their profiled call site.
-SENDER_RETURNS={'offset_home':'calibration_sender_10','offset_rapid':'calibration_sender_13','offset_park':'calibration_sender_14'}
+# Return addresses of the Maintenance G29 send and the offset-stage command
+# sends, by their profiled call site.
+SENDER_RETURNS={'bed_level_send':'calibration_sender_0','offset_home':'calibration_sender_10','offset_rapid':'calibration_sender_13','offset_park':'calibration_sender_14'}
 def main():
  path=Path(sys.argv[1]);data=path.read_bytes()
  if hashlib.sha256(data).hexdigest()!=CLIENT_SHA:raise SystemExit('Unsupported client; refusing to regenerate profile')
@@ -71,6 +72,8 @@ def main():
   header.append('constexpr std::uintptr_t '+name+' = '+hex(address)+';')
  values=[{'name':name,'address':hex(address),'symbol':name} for name,address in DATA.items()]
  values.append({'name':'stock_warning_label','address':'0x386f7f8','symbol':'_ZL13warning_label'})
+ # Maintenance auto_check_prepare_page rows (lv_obj*[6]); row 0 is Bed Leveling.
+ values.append({'name':'auto_check_rows','address':'0x385fae0','symbol':'_ZL3btn'})
  returns=[]
  for name,call in SENDER_RETURNS.items():
   word=int.from_bytes(data[symbols[call]-0x400000:symbols[call]-0x400000+4],'little');offset=word&0x3ffffff

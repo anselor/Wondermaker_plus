@@ -29,16 +29,16 @@ struct JogPad{
    host.visible(id,!held);
   }
  }
- // A 134x74 feed button. The vector chevron is independent of the caption
- // font and centred on the full touch target; its static points outlive
- // LVGL's retained point pointer.
+ // A feed button (134x74 by default). The vector chevron is independent of
+ // the caption font and centred on the full touch target; its static points
+ // outlive LVGL's retained point pointer.
  template<class Host>
- static void feed(Host&host,const std::string&id,const std::string&text,int x,int y,bool retract){
-  host.button(id,text,x,y,134,74);
+ static void feed(Host&host,const std::string&id,const std::string&text,int x,int y,bool retract,int w=134,int h=74){
+  host.button(id,text,x,y,w,h);
   auto widgets=host.widgets(id);auto*object=widgets.first;auto*caption=widgets.second;
   lv::font(caption,lv::theme::font_body);
-  lv::fn<void(*)(void*,int,int)>(lv_obj_set_size)(caption,122,40);
-  lv::fn<void(*)(void*,int,int,int)>(lv_obj_align)(caption,1,6,retract?27:7);
+  lv::fn<void(*)(void*,int,int)>(lv_obj_set_size)(caption,w-12,40);
+  lv::fn<void(*)(void*,int,int,int)>(lv_obj_align)(caption,1,6,(h-40)/2+(retract?10:-10));
   auto*chevron=lv::fn<int(*)(void*)>(lv_obj_get_child_cnt)(object)>1
    ?lv::fn<void*(*)(void*,int)>(lv_obj_get_child)(object,1):nullptr;
   if(!chevron){
@@ -49,7 +49,7 @@ struct JogPad{
   struct Point{std::int16_t x,y;};
   static const Point up[]={{0,10},{16,0},{32,10}},down[]={{0,0},{16,10},{32,0}};
   lv::fn<void(*)(void*,const Point*,std::uint16_t)>(lv_line_set_points)(chevron,retract?up:down,3);
-  lv::fn<void(*)(void*,int,int)>(lv_obj_set_pos)(chevron,51,retract?8:56);
+  lv::fn<void(*)(void*,int,int)>(lv_obj_set_pos)(chevron,(w-32)/2,retract?8:h-18);
  }
 };
 }}

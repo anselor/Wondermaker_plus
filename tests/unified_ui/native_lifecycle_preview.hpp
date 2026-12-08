@@ -83,9 +83,11 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
   wizard.created(page);
   fake::Node*art=nullptr;
   for(const auto&node:fake::nodes)
-   if(node->live&&node->w==nozzle_scrub_art_width&&node->h==nozzle_scrub_art_height)
+   if(node->live&&node->kind=="image"&&node->w==nozzle_scrub_art_width&&node->h==nozzle_scrub_art_height)
     for(auto*p=node->parent;p;p=p->parent)if(p==page)art=node.get();
-  assert(art&&(art->flags&1));
+  // The illustration is a Figure image; the figure box is shown and hidden.
+  assert(art&&art->parent->w==nozzle_scrub_art_width&&art->parent->h==nozzle_scrub_art_height);
+  auto*image=art;art=art->parent;assert(art->flags&1);
   ScrubView state{};state.heads=4;state.brush=true;state.state=ScrubState::Scrub;
   state.heading="Scrub the nozzle on head 1";
   state.body="Brush the nozzle tip until it is clean, then press Confirm.";
@@ -93,7 +95,7 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
   wizard.update(state);assert(!(art->flags&1));
   state.state=ScrubState::Heating;wizard.update(state);assert(art->flags&1);
   state.state=ScrubState::Scrub;state.brush=false;wizard.update(state);assert(art->flags&1);
-  fake::del(page);assert(!art->live);
+  fake::del(page);assert(!art->live&&!image->live);
  }
  {
   assert(printed_blob_popup(88)&&printed_blob_popup(89)&&!printed_blob_popup(87)&&!printed_blob_popup(90));
@@ -132,6 +134,18 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
    return nullptr;
   };
   leveling.update({{"fresh",true}});
+  // FormPage and Figure: title, header actions right to left, message,
+  // plate with a caption per screw, front label.
+  {auto*measure=find("MEASURE")->parent,*close=find("CLOSE")->parent,*title=find("Assisted bed leveling");
+   auto*root=title->parent;assert(root->parent==layer&&root->background_color==lv::theme::card);
+   assert(measure->parent==root&&measure->x==800-148&&measure->w==140&&measure->h==48&&!(measure->state&128));
+   assert(close->parent==root&&close->x==800-266&&close->w==110&&close->h==48);
+   assert(title->x==16&&title->y==8&&title->w==500&&title->font_address==MyriadPro_Bold_24);
+   auto*front=find("Front of printer");assert(front->parent==root&&front->y==480-34&&front->font_address==MyriadPro_Regular_22);
+   auto*message=find("Clear the build plate and clean the nozzle before measuring.");assert(message->parent==root&&message->x==16&&message->y==56&&message->h==56);
+   auto*corner=find("Rear left"),*plate=corner->parent;
+   assert(plate->parent==root&&plate->x==16&&plate->y==118&&plate->w==768&&plate->h==480-163&&!(plate->flags&2));
+   assert(plate->children[0]->background_color==0xff27282bU&&corner->x==12&&corner->y==6&&corner->font_address==MyriadPro_Regular_22);}
   fake::send(find("MEASURE")->parent,7);
   leveling.update({{"state","measuring"},{"point",2},{"fresh",true}});
   assert(find("Measuring screw 2 of 4")&&(find("CLOSE")->parent->flags&1));
@@ -314,7 +328,8 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
   assert(locator);fake::send(start,7);assert(copies==1&&reviews==1);
   fake::send(cancel,7);assert(!usb.active()&&fake::live(usb_widgets.page));fake::del(usb_widgets.page);
  }
- // Mapping extension uses the existing panel and first four colour pairs.
+ // Mapping cards (MappingCards) in the existing panel; the stock colour
+ // pairs stay hidden.
  auto*rows_page=fake::make(fake::screen);auto*rows_content=fake::make(rows_page);auto*rows_panel=fake::make(rows_content);
  StockPreviewWidgets row_widgets;row_widgets.page=rows_page;row_widgets.content=rows_content;
  for(auto&source:row_widgets.sources)source=fake::make(rows_panel);
@@ -325,21 +340,30 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  for(unsigned i=0;i<6;++i)mapping_state["rows"].push_back({{"id",std::to_string(i)},{"sliced",{{"color","#123456"},{"material","PLA"},{"brand","Generic"}}},{"route",nullptr},{"source",nullptr}});
  mapping_state["rows"][0]["sliced"]["filament_used_g"]=49.31;
  std::string selected_row;mapping_rows.select=[&](const std::string&id){selected_row=id;};
+ const auto card_of=[&](const std::string&id){return static_cast<fake::Node*>(mapping_rows.card(id));};
+ const auto card_text=[&](const std::string&id,const std::string&text){
+  auto*card=card_of(id);if(!card)return false;
+  std::vector<fake::Node*>todo{card};while(!todo.empty()){auto*n=todo.back();todo.pop_back();if(n->live&&!(n->flags&1)&&n->text==text)return true;for(auto*c:n->children)todo.push_back(c);}
+  return false;
+ };
  mapping_rows.update(mapping_state,389);assert(rows_panel->dir==12&&stock_filename->text=="part.gcode");
- bool usage_visible=false;for(const auto&n:fake::nodes)if(n->live&&n->parent==rows_panel&&n->text=="T0: PLA\nGeneric\n49.31 g"){usage_visible=true;assert(n->h>=66);}assert(usage_visible);
- assert(fake::live(row_widgets.sources[0])&&fake::parent(row_widgets.sources[0])==rows_panel);
- assert(static_cast<fake::Node*>(row_widgets.sources[0])->tint[0]==0xff123456);
+ // Header material and ">", usage "49 g", no tool number or brand; an unmapped card says Choose.
+ assert(card_text("0","PLA")&&card_text("0",">")&&card_text("0","49 g")&&card_text("0","Choose"));
+ assert(!card_text("0","Generic")&&!card_text("0","T0: PLA"));
+ auto*first_card=card_of("0");assert(first_card->w==90&&first_card->h==128&&first_card->border_width==2&&first_card->line_color==lv::theme::accent);
+ assert(first_card->children[0]->background_color==0xff123456);
+ assert(fake::live(row_widgets.sources[0])&&(static_cast<fake::Node*>(row_widgets.sources[0])->flags&1));
+ // Four per row: card 4 starts the second row.
+ assert(card_of("3")->y==card_of("0")->y&&card_of("4")->y==card_of("0")->y+128+6&&card_of("1")->x==card_of("0")->x+96);
  rows_panel->scroll=84;auto row_allocations=fake::nodes.size();mapping_rows.update(mapping_state,389);
  assert(fake::nodes.size()==row_allocations&&rows_panel->scroll==84);
- fake::Node*last_destination=nullptr;unsigned destination_count=0;
- for(const auto&n:fake::nodes)if(n->live&&n->text=="Choose source"&&n->parent->parent==rows_panel){last_destination=n->parent;++destination_count;}
- assert(destination_count==6&&last_destination);
+ auto*last_destination=card_of("5");assert(last_destination);
  mapping_state["revision"]="status-refresh";mapping_rows.update(mapping_state,389);
  assert(fake::nodes.size()==row_allocations&&last_destination->live);
  fake::send(last_destination,7);assert(selected_row=="5");
  mapping_state["fresh"]=false;mapping_rows.update(mapping_state,389);selected_row.clear();
  assert(fake::nodes.size()==row_allocations&&last_destination->live&&(last_destination->state&128));
- for(const auto&n:fake::nodes)if(n->live&&n->text=="Choose source"&&n->parent->parent==rows_panel)fake::send(n->parent,7);
+ for(const auto*card:{card_of("0"),card_of("5")})fake::send(const_cast<fake::Node*>(card),7);
  assert(selected_row.empty()&&rows_panel->scroll==84);
  mapping_state["fresh"]=true;mapping_rows.update(mapping_state,389);
  assert(fake::nodes.size()==row_allocations&&last_destination->live&&!(last_destination->state&128));
@@ -347,49 +371,52 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  mapping_state["editable"]=false;mapping_rows.update(mapping_state,389);
  assert(fake::nodes.size()==row_allocations&&last_destination->live&&(last_destination->state&128));
  fake::send(last_destination,7);assert(selected_row.empty());
+ // A chosen source: spool, slot name and material, nozzle and "Head N".
  mapping_state["fresh"]=true;mapping_state["editable"]=true;
- mapping_state["rows"][0]["route"]={{"label","Head 3 · External"}};mapping_state["rows"][0]["eligible"]=true;
- mapping_rows.update(mapping_state,389);bool route_caption_visible=false;
- for(const auto&n:fake::nodes)if(n->live&&n->parent&&n->parent->parent==rows_panel&&n->text=="Head 3\nExternal"){
-  route_caption_visible=true;assert(n->h>=44&&n->parent->h>=54);assert(n->y>=0&&n->y+n->h<=n->parent->h);
- }
- assert(route_caption_visible);
- assert(fake::nodes.size()==row_allocations&&last_destination->live);
+ mapping_state["rows"][0]["route"]={{"label","Head 3 · External"},{"head","h2"}};mapping_state["rows"][0]["eligible"]=true;
+ mapping_state["rows"][0]["source"]={{"id","external:h2"},{"kind","external"},{"head","h2"},{"name","Head 3"},{"identity",{{"color","#e05050"},{"material","PETG"}}}};
+ mapping_rows.update(mapping_state,389);
+ // A hand-fed source: material on the source line, the circled 3 on the head line.
+ assert(fake::head_icon(card_of("0"),2)&&card_text("0","PETG")&&!card_text("0","Head 3")&&!card_text("0","Choose")&&card_of("0")->border_width==0);
  mapping_state["rows"][5]["sliced"]["color"]="#abcdef";
  mapping_state["rows"][5]["sliced"]["filament_used_g"]=12.5;
  mapping_rows.update(mapping_state,410);
- assert(fake::nodes.size()==row_allocations&&last_destination->live&&rows_panel->scroll==84);
+ assert(last_destination->live&&rows_panel->scroll==84&&card_text("5","13 g"));
  std::reverse(mapping_state["rows"].begin(),mapping_state["rows"].end());mapping_rows.update(mapping_state,410);
- assert(fake::nodes.size()==row_allocations&&last_destination->live&&last_destination->y==8);
+ assert(last_destination->live&&last_destination==card_of("5")&&last_destination->y==4);
  selected_row.clear();fake::send(last_destination,7);assert(selected_row=="5");selected_row.clear();
- // Reordering does not rebind a retained button to the item at its old position.
+ // Reordering does not rebind a retained card to the item at its old position.
  std::reverse(mapping_state["rows"].begin(),mapping_state["rows"].end());
  mapping_state["rows"].erase(mapping_state["rows"].begin());mapping_rows.update(mapping_state,410);
- assert(fake::nodes.size()==row_allocations&&last_destination->live);
- mapping_state["rows"].insert(mapping_state["rows"].begin(),Json{{"id","new-row"},{"sliced",{{"material","PLA"},{"color","#123456"}}},{"route",{{"label","Head 3 · External"}}},{"source",nullptr},{"eligible",true}});
- mapping_rows.update(mapping_state,389);assert(fake::nodes.size()==row_allocations+3&&last_destination->live);
- mapping_state["rows"][0]["eligible"]=false;mapping_rows.update(mapping_state,389);bool unavailable_caption_visible=false;
- for(const auto&n:fake::nodes)if(n->live&&n->parent&&n->parent->parent==rows_panel&&n->text=="Head 3\nExternal\nUnavailable"){
-  unavailable_caption_visible=true;assert(n->h>=66&&n->parent->h>=74);assert(n->y+n->h<=n->parent->h);
- }
- assert(unavailable_caption_visible);
- mapping_state["fresh"]=true;mapping_state["editable"]=false;
- mapping_state["rows"][0]["route"]={{"label","T0 - ACE 1 - Slot 1"}};mapping_state["rows"][0]["eligible"]=false;
- mapping_rows.update(mapping_state,389);bool invalid_mapping_visible=false;
- for(const auto&n:fake::nodes)if(n->live&&n->parent&&n->parent->parent==rows_panel&&n->text.find("Unavailable")!=std::string::npos){invalid_mapping_visible=true;fake::send(n->parent,7);}
- assert(invalid_mapping_visible&&selected_row.empty());
- mapping_state["rows"][0]["source"]={{"identity",{{"color","#123456"},{"appearance","translucent"}}}};
+ assert(last_destination->live&&!card_of("0"));
+ mapping_state["rows"].insert(mapping_state["rows"].begin(),Json{{"id","new-row"},{"sliced",{{"material","PLA"},{"color","#123456"}}},{"route",{{"label","Head 3 · External"},{"head","h2"}}},{"source",nullptr},{"eligible",true}});
+ mapping_rows.update(mapping_state,389);assert(last_destination->live&&card_of("new-row"));
+ // An unusable route: red outline, muted head, and a tap still opens the chooser.
+ mapping_state["rows"][0]["eligible"]=false;mapping_rows.update(mapping_state,389);
+ assert(card_of("new-row")->border_width==2&&card_of("new-row")->line_color==TileArt::unusable&&fake::head_icon(card_of("new-row"),2)&&fake::head_icon(card_of("new-row"),2)->opacity==128);
+ mapping_state["editable"]=false;mapping_rows.update(mapping_state,389);
+ fake::send(card_of("new-row"),7);assert(selected_row.empty());
+ // The spool shows the source's look; the header stays the plain file colour.
+ mapping_state["editable"]=true;
+ mapping_state["rows"][0]["source"]={{"identity",{{"color","#123456"},{"appearance","translucent"},{"material","PLA"}}}};
  mapping_rows.update(mapping_state,389);fake::Node*preview_mask=nullptr;
- for(const auto&n:fake::nodes)if(n->live&&n->clip_corner&&n->w==40&&n->h==40){for(auto*p=n->parent;p;p=p->parent)if(p==rows_panel)preview_mask=n.get();}
- assert(preview_mask&&preview_mask->radius==32767&&preview_mask->x==5&&preview_mask->y==5);
- int covered=0;for(auto*tile:preview_mask->children)covered+=tile->w*tile->h;assert(covered==1600);
+ for(const auto&n:fake::nodes)if(n->live&&n->clip_corner&&n->w==12){for(auto*p=n->parent;p;p=p->parent)if(p==card_of("new-row"))preview_mask=n.get();}
+ assert(preview_mask&&preview_mask->children.size()>1);
+ int covered=0;for(auto*tile:preview_mask->children)covered+=tile->w*tile->h;assert(covered==preview_mask->w*preview_mask->h);
  const auto clipped_allocations=fake::nodes.size();for(int i=0;i<100;++i)mapping_rows.update(mapping_state,389);
  assert(fake::nodes.size()==clipped_allocations);
  mapping_state["rows"][0]["source"]["identity"]["appearance"]="standard";mapping_rows.update(mapping_state,389);
- assert(preview_mask->flags&1);
- mapping_state["rows"].erase(mapping_state["rows"].begin());mapping_rows.update(mapping_state,389);assert(!preview_mask->live);
- // Exercise metadata -> native row rendering, retaining sparse sliced IDs.
- // Missing weight must show length rather than an invented gram estimate.
+ assert(!preview_mask->live);
+ mapping_state["rows"].erase(mapping_state["rows"].begin());mapping_rows.update(mapping_state,389);assert(!card_of("new-row"));
+ // Nine or more tools: shorter cards, so the third row shows below two rows.
+ {Json many=mapping_state;many["rows"]=Json::array();
+  for(unsigned i=0;i<10;++i)many["rows"].push_back({{"id","b"+std::to_string(i)},{"sliced",{{"color","#40a040"},{"material","PLA"}}},{"route",nullptr},{"source",nullptr}});
+  mapping_rows.update(many,387);
+  assert(card_of("b0")->h==120&&card_of("b8")->y==4+2*(120+6)&&card_of("b8")->y<268);
+  Json eight=many;eight["rows"].erase(8);eight["rows"].erase(8);mapping_rows.update(eight,387);
+  assert(card_of("b0")->h==128&&!card_of("b8"));}
+ // Metadata -> cards, retaining sparse sliced IDs. Missing weight shows the
+ // length rather than an invented gram estimate.
  for(unsigned scenario=0;scenario<3;++scenario){
   Json metadata={{"filament_type","PLA;PETG;PLA;ABS"},
    {"preset_colours",Json::array({"#FF0000","#00FF00","#0000FF","#FFFF00"})},
@@ -400,22 +427,24 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
   Json rendered={{"fresh",true},{"editable",true},{"rows",Json::array()}};
   for(const auto&row:parsed["sliced"])rendered["rows"].push_back({{"id",row["id"]},{"sliced",row},{"route",nullptr},{"source",nullptr}});
   mapping_rows.update(rendered,389);
-  std::vector<std::string>captions;std::vector<fake::Node*>buttons;
-  for(const auto&node:fake::nodes)if(node->live){
-   if(node->parent==rows_panel&&!node->text.empty())captions.push_back(node->text);
-   if(node->text=="Choose source"&&node->parent&&node->parent->parent==rows_panel)buttons.push_back(node->parent);
+  const std::vector<std::string>ids=scenario==2?std::vector<std::string>{"0","1","2","3"}:std::vector<std::string>{"1","3"};
+  const std::vector<std::string>usage=scenario==0?std::vector<std::string>{"<1 g","1 g"}:scenario==1?std::vector<std::string>{"125 mm","250 mm"}:std::vector<std::string>{"","","",""};
+  const std::vector<std::string>materials=scenario==2?std::vector<std::string>{"PLA","PETG","PLA","ABS"}:std::vector<std::string>{"PETG","ABS"};
+  assert(rendered["rows"].size()==ids.size());
+  for(std::size_t i=0;i<ids.size();++i){
+   assert(card_of(ids[i])&&card_text(ids[i],materials[i])&&(usage[i].empty()||card_text(ids[i],usage[i])));
+   selected_row.clear();fake::send(card_of(ids[i]),7);assert(selected_row==ids[i]);
   }
-  const std::vector<std::string>expected=scenario==0?std::vector<std::string>{"T1: PETG\n0.38 g","T3: ABS\n0.75 g"}:
-   scenario==1?std::vector<std::string>{"T1: PETG\n125.00 mm","T3: ABS\n250.00 mm"}:
-   std::vector<std::string>{"T0: PLA","T1: PETG","T2: PLA","T3: ABS"};
-  std::vector<fake::Node*>row_labels;
-  for(const auto&node:fake::nodes)if(node->live&&node->parent==rows_panel&&!node->text.empty())row_labels.push_back(node.get());
-  std::sort(row_labels.begin(),row_labels.end(),[](fake::Node*a,fake::Node*b){return a->y<b->y;});
-  captions.clear();for(auto*node:row_labels)captions.push_back(node->text);
-  std::sort(buttons.begin(),buttons.end(),[](fake::Node*a,fake::Node*b){return a->y<b->y;});
-  assert(captions==expected&&buttons.size()==expected.size());
-  for(std::size_t i=0;i<buttons.size();++i){selected_row.clear();fake::send(buttons[i],7);assert(selected_row==parsed["sliced"][i]["id"]);}
  }
+ // Cards live in the rows' KeyedTree: mounting another panel deletes them
+ // and leaves the stock colour widgets.
+ {StockPreviewWidgets moved=row_widgets;auto*moved_panel=fake::make(rows_content);
+  for(auto&source:moved.sources)source=fake::make(moved_panel);
+  for(auto&destination:moved.destinations)destination=fake::make(moved_panel);
+  auto*created=card_of("0");assert(created&&mapping_rows.mount(moved,"stock-white.bin"));
+  assert(!created->live);
+  assert(fake::live(row_widgets.sources[0])&&fake::live(row_widgets.destinations[3]));
+  mapping_rows.update(mapping_state,389);fake::del(moved_panel);}
  fake::del(rows_page);mapping_rows.update(mapping_state,389);
  // Loading suppression is scoped, including nested USB construction and unwinding.
  assert(!StockPreviewLoadingScope::suppress());
@@ -449,6 +478,10 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  for(auto&destination:combined.destinations)destination=fake::make(combined_panel);
  for(unsigned i=0;i<3;++i){combined.options[i]=fake::make(combined.content);fake::bind(combined.options[i],reinterpret_cast<void(*)(void*)>(preview_event),7,reinterpret_cast<void*>(i));}
  for(unsigned i=0;i<3;++i)combined.option_icons[i]=fake::make(combined.options[i]);
+ // Stock option tree: lv_img icon, then the translated lv_label caption.
+ fake::Node*option_captions[3];const char*stock_captions[3]={"Bed Leveling","Cutter","Timelapse"};
+ for(unsigned i=0;i<3;++i){option_captions[i]=static_cast<fake::Node*>(fake::make_label(combined.options[i]));option_captions[i]->text=stock_captions[i];}
+ auto*maintenance_caption=static_cast<fake::Node*>(fake::make_label(fake::screen));maintenance_caption->text="Bed Leveling";
  auto*combined_start=fake::make(combined.content);auto*combined_cancel=fake::make(combined.content);
  auto*combined_cancel_label=fake::make(combined_cancel);combined_cancel_label->text="Cancel";
  fake::bind(combined_start,reinterpret_cast<void(*)(void*)>(preview_event),7,reinterpret_cast<void*>(4));fake::bind(combined_cancel,reinterpret_cast<void(*)(void*)>(preview_event),7,reinterpret_cast<void*>(3));
@@ -456,6 +489,17 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  auto*combined_thumbnail_panel=fake::make(combined.content);combined_thumbnail_panel->w=combined_thumbnail_panel->h=149;
  auto*combined_thumbnail=fake::make(combined_thumbnail_panel);combined_thumbnail->is_image=true;combined_thumbnail->image="/tmp/part-thumbnail.png";
  StockPreviewPage preview_page(preview_app);assert(preview_page.attach(combined,"stock-white.bin"));
+ assert(StockPreviewInventory::option_label(combined,0)==option_captions[0]);
+ assert(option_captions[0]->text=="Adaptive mesh"&&option_captions[1]->text=="Cutter"&&option_captions[2]->text=="Timelapse");
+ assert(maintenance_caption->text=="Bed Leveling");fake::del(maintenance_caption);
+ {auto writes=fake::text_writes;preview_page.tick();const auto steady=fake::text_writes-writes;
+  option_captions[0]->text="Bed Leveling";writes=fake::text_writes;preview_page.tick();
+  assert(option_captions[0]->text=="Adaptive mesh"&&fake::text_writes-writes==steady+1);
+  const auto before=preview_app.preview_state()["options"].value("leveling",false);
+  preview_page.tick();fake::send(static_cast<fake::Node*>(combined.options[0]),7);
+  assert(preview_app.preview_state()["options"].value("leveling",false)!=before);
+  fake::send(static_cast<fake::Node*>(combined.options[0]),7);
+  assert(preview_app.preview_state()["options"].value("leveling",false)==before&&option_captions[0]->text=="Adaptive mesh");}
  // Actual stock preview renders the prefilled draft without sending a command.
  {
   auto suggested=preview_fixture;
@@ -472,18 +516,24 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
    {{"id","1"},{"material","PLA"},{"color","#000000"}}
   });
   preview_app.update(suggested);preview_app.event("file:demo-file");preview_page.tick(true);
+  // Visible labels only: the cards stay behind the chooser, hidden.
   auto button=[&](const std::string&caption)->fake::Node*{
-   for(const auto&node:fake::nodes)if(node->live&&node->text==caption)
+   for(const auto&node:fake::nodes)if(node->live&&node->text==caption){
+    bool shown=true;for(auto*parent=node.get();parent&&parent!=combined.content;parent=parent->parent)if(parent->flags&1)shown=false;
+    if(!shown)continue;
     for(auto*parent=node->parent;parent;parent=parent->parent)
      if(parent==combined.content)return node->parent;
+   }
    return nullptr;
   };
-  assert(button("Black filament")&&button("Light blue filament"));
+  // The prefilled sources show on the cards by slot name ("Slot 3" = route-0-2).
+  assert(button("Slot 3")==preview_page.rows().card("0")&&button("Slot 1")==preview_page.rows().card("1"));
   assert(preview_app.preview_state()["rows"][0]["route"]["id"]=="route-0-2");
   assert(preview_app.preview_state()["rows"][1]["route"]["id"]=="route-0-0");
-  fake::send(button("Light blue filament"),7);
+  fake::send(static_cast<fake::Node*>(preview_page.rows().card("0")),7);
   assert(preview_app.source_picker_state()["picker_open"]&&admission_backend.submissions==0);
-  auto*other=button("Slot 1");assert(other);fake::send(other,7);
+  // Chooser tiles name unlabelled slots "S1".."S4" beside the head icon.
+  auto*other=button("S1");assert(other&&other!=preview_page.rows().card("1"));fake::send(other,7);
   preview_app.update(suggested);preview_page.tick(true);
   assert(preview_app.preview_state()["rows"][0]["route"]["id"]=="route-0-0");
   assert(admission_backend.submissions==0);
@@ -494,9 +544,21 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  for(int i=0;i<20;++i)preview_page.tick(true);
  assert(fake::text_writes==steady_preview_writes);
  assert(page_parent->children.size()==2&&preserved_sidebar->live&&static_cast<fake::Node*>(combined.title)->text=="Original filename");
+ // The header notice is a TextBlock label in the header gap, one dotted line.
+ {unsigned notices=0;for(const auto&node:fake::nodes)if(node->live&&node->is_label&&node->parent==combined.content&&node->x==12&&node->y==42){
+  ++notices;assert(node->h==24&&node->label_long_mode==1&&node->font_address==lv::theme::font_body&&node->text_color==lv::theme::text);}
+  assert(notices==1);}
  fake::send(static_cast<fake::Node*>(combined.options[0]),7);
  assert(static_cast<fake::Node*>(combined.option_icons[0])->image.find("no_select.bin")!=std::string::npos);
- auto combined_tap=[&](const std::string&text){fake::Node*target=nullptr;for(const auto&node:fake::nodes)if(node->live&&node->text==text){for(auto*p=node->parent;p;p=p->parent)if(p==combined.content){target=node->parent;break;}if(target)break;}assert(target);fake::send(target,7);};
+ auto combined_tap=[&](const std::string&text){fake::Node*target=nullptr;for(const auto&node:fake::nodes)if(node->live&&node->text==text){
+  bool shown=true;
+  for(auto*p=node.get();p&&p!=combined.content;p=p->parent)if(p->flags&1)shown=false;
+  if(!shown)continue;
+  for(auto*p=node->parent;p;p=p->parent)if(p==combined.content){target=node->parent;break;}
+  if(target)break;}
+  assert(target);fake::send(target,7);};
+ // A mapping card opens the chooser.
+ auto open_chooser=[&]{auto*card=static_cast<fake::Node*>(preview_page.rows().card("0"));assert(card);fake::send(card,7);};
  // Enlarging the actual thumbnail preserves the original widget and selections.
  const auto before_image=preview_app.preview_state();
  fake::send(combined_thumbnail,7);
@@ -507,7 +569,7 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  assert(combined_thumbnail->parent==combined_thumbnail_panel&&preserved_sidebar->live);
  assert((combined_thumbnail_panel->flags&1)&&(combined_start->flags&1));
  assert(stock_expanded_image->parent->background_opacity==0);
- fake::send(static_cast<fake::Node*>(combined.options[0]),7);combined_tap("Choose source");fake::send(combined_start,7);
+ fake::send(static_cast<fake::Node*>(combined.options[0]),7);open_chooser();fake::send(combined_start,7);
  assert(admission_backend.submissions==0&&preview_app.preview_state()["options"]==before_image["options"]&&!preview_app.source_picker_state().value("picker_open",false));
  combined_tap("CLOSE");assert(!stock_expanded_image->live&&combined_thumbnail->live&&preview_page.active());
  assert(!(combined_thumbnail_panel->flags&1)&&!(combined_start->flags&1));
@@ -528,7 +590,7 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  const auto before_picker_cancel=preview_app.preview_state();
  auto* hidden_preview_child=fake::make(static_cast<fake::Node*>(combined.content));
  fake::flag(hidden_preview_child,1);
- combined_tap("Choose source");assert(preview_app.source_picker_state()["picker_open"]==true);
+ open_chooser();assert(preview_app.source_picker_state()["picker_open"]==true);
  assert((combined_start->flags&1)&&(combined_cancel->flags&1));
  fake::Node*picker_cancel=nullptr;
  for(const auto&node:fake::nodes)if(node->live&&node->text=="CANCEL"&&node->parent!=combined_cancel){
@@ -538,7 +600,7 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  fake::send(picker_cancel,7);assert(preview_app.source_picker_state()["picker_open"]==false);
  assert(preview_app.preview_state()==before_picker_cancel&&admission_backend.submissions==0);
  assert(!(combined_start->flags&1)&&!(combined_cancel->flags&1)&&(hidden_preview_child->flags&1));
- for(unsigned i=0;i<6;++i){combined_tap("Choose source");assert(preview_app.source_picker_state()["picker_open"]==true);combined_tap("Slot 1");assert(preview_app.source_picker_state()["picker_open"]==false);}
+ for(unsigned i=0;i<6;++i){auto*card=static_cast<fake::Node*>(preview_page.rows().card(std::to_string(i)));assert(card);fake::send(card,7);assert(preview_app.source_picker_state()["picker_open"]==true);combined_tap("S1");assert(preview_app.source_picker_state()["picker_open"]==false);}
  assert(preview_app.preview_state()["can_start"]==true&&!(combined_start->state&128));
  fake::send(combined_start,7);preview_page.tick();fake::send(combined_start,7);
  assert(admission_backend.submissions==1&&admission_backend.request.action=="start_print");
@@ -553,7 +615,12 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  // A stock-scoped explanation must retire on parent deletion and must not
  // leave an input-blocking object behind if its callback binding fails.
  StockImagePreview detached_image;auto*image_parent=fake::make(fake::screen);auto*image_thumb=fake::make(image_parent);image_thumb->image="/tmp/file.png";
- assert(detached_image.show(image_parent,image_thumb));fake::del(image_parent);assert(!detached_image.active());detached_image.close();
+ assert(detached_image.show(image_parent,image_thumb));
+ {// 400x200 source on an 800x480 parent: zoom 491, centred below the CLOSE header.
+  auto*root=static_cast<fake::Node*>(detached_image.content());fake::Node*picture=nullptr;
+  for(auto*c:root->children)if(c->kind=="image")picture=c;
+  assert(picture&&picture->image=="/tmp/file.png"&&picture->zoom_factor==491&&picture->x==16&&picture->y==72);}
+ fake::del(image_parent);assert(!detached_image.active());detached_image.close();
  image_parent=fake::make(fake::screen);image_thumb=fake::make(image_parent);image_thumb->image="/tmp/file.png";
  fake::fail_binding=true;assert(!detached_image.show(image_parent,image_thumb));fake::fail_binding=false;
  assert(image_parent->children.size()==1&&image_thumb->live);fake::del(image_parent);
@@ -734,6 +801,8 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  home_data["display_fresh"]=false;mini.update(home_data,main,stock_icon);
  assert(stock_icon->live&&(stock_icon->flags&1));
  assert(mini_button->children.back()->text=="Status\nunavailable");
+ // The Decorations label: theme text colour, not clickable.
+ assert(mini_button->children.back()->text_color==0xffeeeeeeU&&!(mini_button->children.back()->flags&2));
  home_data["fresh"]=true;home_data.erase("display_fresh");
  main->flags|=1;
  mini.update(home_data,main,stock_icon);

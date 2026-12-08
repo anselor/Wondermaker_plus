@@ -42,11 +42,13 @@
 #include "stock_text_keyboard_host.hpp"
 #include "stock_filament_procedure.hpp"
 #include "stock_diagnostics.hpp"
+#include "attention_signal.hpp"
 #include "../../openace-compat/screen1113/source/client/screen_diagnostics.hpp"
 #include "stock_pause_prompt.hpp"
 #include "stock_resume_progress.hpp"
 #include "stock_print_preparation.hpp"
 #include "stock_statusbar_warnings.hpp"
+#include "openace_command_error.hpp"
 #include "wmp_openace_print_notice.hpp"
 #include "openace_activity.hpp"
 #include "stock_calibration_status.hpp"
@@ -55,23 +57,29 @@
 #include "stock_guide_calibration.hpp"
 #include "stock_home_status.hpp"
 #include "stock_bed_level.hpp"
+#include "stock_bed_temperature.hpp"
 #include "stock_raise_bed.hpp"
 #include "nozzle_scrub_coordinator.hpp"
 #include "stock_identification.hpp"
 #include "../standalone_backend.hpp"
 #include "manual_command_worker.hpp"
 #include "running_now_view.hpp"
+#include "preload_view.hpp"
 #include "../../openace-compat/screen1113/source/client/native_management.hpp"
 #include <atomic>
 #include <mutex>
 namespace wmp_ui { namespace native {
+// Shown when a G-code control is refused during an openACE start-up hold.
+static const char hold_edit_refusal[]="openACE is holding the print at start-up. Press Resume or Stop first.";
 class Runtime {
  struct CalibrationBinding {Runtime*owner;std::string session,request;bool sequenced=false;mutable unsigned sequence=0;
+  int bed_temperature=0; // Maintenance Bed Leveling G29 BED=; 0 sends the worker's G29 unchanged.
   CalibrationBinding(Runtime*o=nullptr,const std::string&s={},const std::string&r={}):owner(o),session(s),request(r){} };
  static const CalibrationBinding*&calibration_invocation(){static thread_local const CalibrationBinding*value=nullptr;return value;}
  CalibrationBinding calibration_binding_;
  bool guide_calibration_=false;
  StockBedLevel bed_level_panel_;
+ StockBedTemperature bed_temperature_;
  CalibrationBinding bed_level_binding_;
  std::atomic<int> bed_level_delivery_{0};
  bool bed_level_running_=false;
@@ -101,6 +109,9 @@ public:
  void request(int page);
  // The legacy General nozzle page writes on selection. Managed navigation
  // must use our draft editor; an unavailable observation never delegates writes.
+ // A stock heater command (M140 S<n>, SET_HEATER_TEMPERATURE for a physical
+ // heater) during a start-up hold goes through the hold lend; true when taken.
+ bool route_stock_heater(const std::string&command);
  void navigation_refused(const std::string&reason){report_rejection("navigation",reason);std::lock_guard<std::mutex>lock(mutex_);maintenance_refusal_=reason;}
  bool nozzle_navigation(const char*name);
  // Opens a review only. Machine commands remain behind the shared explicit
@@ -147,7 +158,7 @@ public:
  // Guided nozzle scrub (nozzle_scrub_coordinator.hpp). The two worker-thread
  // calls pass the request of the vendor worker's own calibration binding.
  bool nozzle_scrub_decided()const{return scrub_.decided();}
- bool offer_nozzle_scrub(void*start_button){return ui_.profile1113()&&stock_maintenance_allowed()&&scrub_.offer(start_button);}
+ bool offer_nozzle_scrub(void*start_button,bool setup=false){return ui_.profile1113()&&stock_maintenance_allowed()&&scrub_.offer(start_button,setup);}
  void nozzle_scrub_at_offset_stage(const std::function<void(const std::string&inner)>&send);
  // send forwards a command the flow hands out while the park send holds the
  // worker for the re-check; without it the worker is not held there.
@@ -203,6 +214,9 @@ public:
  // Called only during bootstrap; this transport never shares the service POST.
  void enable_probe_editor(wmp_openace::HttpPort&transport,wmp_openace::HttpPort&stop);
  void install_bed_level_entry();
+ void install_bed_temperature();
+ void refresh_bed_temperature();
+ void bind_bed_temperature();
  void start_bed_level();
  void update_bed_level(const Json&data);
  void open_probe_editor();
@@ -219,9 +233,13 @@ public:
  bool pause_filament_change();
  bool send_resume();
  std::string openace_warning_caption();
+ // True takes a refused openACE command away from the stock WARNING popup;
+ // the next GUI step shows it (openace_command_error.hpp).
+ bool openace_command_error(const char*text);
  bool stock_runout_warning_obsolete(const char*text);
  bool backend_runout_owned();
  void enable_dryer(wmp_openace::HttpPort&transport);
+ void enable_attention(wmp_openace::HttpPort&transport){attention_.enable(transport);}
  bool standalone_mapping_owned();
  Json retired_openace_warnings();
  void note_stock_pause_request();
@@ -253,8 +271,10 @@ public:
  bool prepare_usb_preview(const std::string&path);
  bool usb_preview_created(const StockPreviewWidgets&widgets){usb_parent_=widgets.page;return usb_preview_.attach(widgets);}
  bool prepare_stock_preview(const std::string&path,bool leveling,bool timelapse,bool available);
+ // The next stock preview of this path comes from the completion Re-print.
+ void arm_reprint_mapping(const std::string&path){reprint_path_=path;}
  bool stock_preview_created(const StockPreviewWidgets&widgets,const std::string&white);
- bool active()const{return cancel_progress_.active()||recovery_progress_.active()||usb_preview_.active()||stock_preview_.active()||text_keyboard_.active()||filament_procedure_.active()||nozzle_editor_.active();}
+ bool active()const{return cancel_progress_.active()||recovery_progress_.active()||usb_preview_.active()||stock_preview_.active()||text_keyboard_.active()||filament_procedure_.active()||nozzle_editor_.active()||preload_.progress_shown();}
  void set_stock_navigation(std::function<void(const char*)> fn){stock_=std::move(fn);}
  // The current page's status bar, for the running-operations icon.
  void set_statusbar(std::function<void*()> fn){statusbar_=std::move(fn);}
@@ -264,6 +284,7 @@ public:
  void gui_step()noexcept;
 private:
  StockDiagnostics diagnostics_;
+ AttentionSignal attention_;
  StockPausePrompt pause_prompt_;
  StockNotice dock_rehome_notice_;
  std::string dock_rehome_shown_,dock_rehome_prompt_,dock_rehome_waiting_,dock_rehome_message_;
@@ -300,7 +321,20 @@ private:
  // Operations reachable from the status-bar icon (running_now*.hpp).
  RunningNow running_now_;RunningNowView running_now_view_;std::function<void*()>statusbar_;
  Json running_discarded_=Json::array();std::string pending_reopen_;
+ std::string running_scrub_; // the scrub's RunningNow state at the last update_running_now
  void update_running_now(const Json&data);
+ // Auto-preload (runtime_preload.hpp): pages in the Filament editor, the
+ // load's progress, its RunningNow entries and RELEASE/LOAD G-code.
+ PreloadFlow preload_;bool preload_navigate_=false;unsigned preload_wait_=0;
+ std::string preload_move_,preload_save_receipt_,preload_saved_,running_preload_;
+ std::deque<std::pair<std::string,std::string>>preload_scripts_,preload_replies_; // under mutex_
+ void update_preload(const Json&data,bool requested);
+ bool preload_idle(const Json&data,bool requested);
+ bool open_preload(const std::string&head);
+ void preload_action(const std::string&id);
+ void preload_leave(const std::string&move);
+ void preload_move(const std::string&move);
+ bool preload_send(const std::string&kind,const std::string&script);
  // A tap on the icon or a row of its list. Opening an entry views it.
  void open_running(const std::string&key);
  // On the head's tool page (opened by open_running): its procedure dialog.
@@ -330,7 +364,7 @@ private:
  std::unique_ptr<UsbCopyWorker>usb_worker_;StockUsbPreview usb_preview_;std::string usb_root_,usb_path_;std::uint64_t usb_origin_=0;void*usb_parent_=nullptr;
  Json usb_error_=Json::object();std::function<void(void*,const std::string&)>local_preview_;
  std::uint64_t preview_app_publication_=0;bool preview_app_fresh_=false;
- StockPreviewPage stock_preview_;bool native_preview_session_=false;std::string native_previous_operation_;
+ StockPreviewPage stock_preview_;bool native_preview_session_=false;std::string native_previous_operation_,reprint_path_;
  StockFilamentNative stock_filament_;StockTemperatureKeypad temperature_keypad_;StockFilamentProcedure filament_procedure_;StockNozzleEditor nozzle_editor_;
  StockIdentityEdit stock_identity_;Json stock_edit_operation_;bool stock_ace_edit_=false,stock_material_owned_=false;std::string stock_edit_receipt_,stock_edit_field_;unsigned stock_edit_head_=4;
  StockPickerLifetime stock_picker_;SolidColourPicker solid_colour_;
@@ -341,7 +375,7 @@ private:
  std::deque<QueuedJog> jog_queue_;
  bool tool_jog_queue_active_=false;
  StockNotice filament_refusal_notice_;
- StockNotice maintenance_notice_;std::string recovery_tool_notice_;std::string maintenance_refusal_,factory_command_reason_;
+ StockNotice maintenance_notice_;std::string recovery_tool_notice_;std::string maintenance_refusal_,factory_command_reason_,openace_refusal_;
  StockNotice factory_reset_notice_;std::atomic<bool>factory_reset_refused_{false},factory_command_refused_{false};
  std::atomic<int>requested_{-1};std::function<void(const char*)>stock_;
  StatusViewer gui_status_,home_mini_status_; // GUI-only readers of status_, under mutex_.
@@ -401,6 +435,19 @@ private:
  bool send_heater_target(unsigned head,int value);
  bool send_physical_off(unsigned head){return send_heater_target(head,0);}
  bool apply_tool_temperature(const Json&,unsigned head,int value);
+ // RB-15 start-up hold (runtime_hold.hpp): openACE holds the G-code line, so
+ // heater, jog and filament-setting sends go through POST /printer/openace/hold,
+ // one command at a time; other G-code from the screen is refused locally.
+ // hold_head is the held physical head ("h0".."h3"), or "" if not projected.
+ static std::string hold_head(const Json&hold);
+ static std::string hold_refusal(const Json&hold);
+ Json current_hold();
+ // Queues one lend; returns "" when queued, else the plain refusal line.
+ // page: the reply goes to the filament page line, else to the screen notice.
+ std::string send_hold_run(const Json&hold,BoundedWorker*worker,unsigned key,const std::string&command,
+                           const Json&params,const std::string&what,const std::string&unconfirmed,bool page);
+ Receipt held_management(const std::string&command);
+ void install_hold_routes();
  // A queued jog runs only while the head, its mount and the print stay as
  // they were when it was tapped.
  static Json jog_context(const Json&data);
@@ -429,9 +476,11 @@ private:
 #include "runtime_home.hpp"
 #include "runtime_calibration.hpp"
 #include "runtime_filament.hpp"
+#include "runtime_hold.hpp"
 #include "runtime_toolhead.hpp"
 #include "runtime_print.hpp"
 #include "runtime_preview.hpp"
 #include "runtime_running_now.hpp"
+#include "runtime_preload.hpp"
 #include "runtime_status.hpp"
 #include "runtime_gui_step.hpp"

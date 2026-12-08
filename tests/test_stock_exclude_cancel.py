@@ -67,16 +67,11 @@ def test_built_arm_exclusion_consumes_last_object_without_runtime(native_candida
     assert hashlib.sha256(artifact.read_bytes()).hexdigest() == manifest['artifact']['sha256']
     for last in (False, True):
         cpu = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
-        with artifact.open('rb') as stream:
-            image = elf.ELFFile(stream)
-            segments = [s for s in image.iter_segments() if s['p_type'] == 'PT_LOAD']
-            end = max(s['p_vaddr'] + s['p_memsz'] for s in segments)
-            cpu.mem_map(0, (end + 4095) & ~4095)
-            for segment in segments:
-                cpu.mem_write(segment['p_vaddr'], segment.data())
-            symbols = image.get_section_by_name('.symtab')
-            entry = symbols.get_symbol_by_name('unified_exclude_object')[0]['st_value']
-            original = next(s['st_value'] for s in symbols.iter_symbols() if s.name.endswith('original_exclude_objectE'))
+        from arm_shared_object import SharedObject
+        library = SharedObject(cpu, artifact)
+        assert library.clear_of(0x4634000, 0x545000, 0x5000000)
+        entry = library.symbol('unified_exclude_object')
+        original = library.symbol_ending('original_exclude_objectE')
         for address, size in ((0x4634000, 4096), (0x545000, 4096), (0x5000000, 0x20000)):
             cpu.mem_map(address, size)
         selected = 0x4634ef0

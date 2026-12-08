@@ -7,67 +7,12 @@
 #include "probe_editor_status.hpp"
 #include "nozzle_scrub_status.hpp"
 #include "case_light_status.hpp"
+#include "attention_status.hpp"
+#include "calibration_receipts.hpp"
 #include "running_now.hpp"
 #include <cstdint>
 #include <cstdio>
 namespace wmp_ui { namespace native {
-inline Json calibration_save_result(const Json&value){
- if(!value.is_object()||!value.contains("protocol")||!value["protocol"].is_number_integer()||value["protocol"]!=1)return Json::object();
- for(const auto*key:{"session","request"})if(!value.contains(key)||!value[key].is_string()||value[key].get<std::string>().size()!=32||value[key].get<std::string>().find_first_not_of("0123456789abcdef")!=std::string::npos)return Json::object();
- if(!value.contains("state")||!value["state"].is_string())return Json::object();
- const auto state=value["state"].get<std::string>();if(state!="pending"&&state!="saved"&&state!="confirmed"&&state!="unconfirmed")return Json::object();
- if(value.contains("error")&&!value["error"].is_string())return Json::object();
- return Json{{"protocol",1},{"session",value["session"]},{"request",value["request"]},{"state",state},{"error",value.value("error","").substr(0,512)}};
-}
-inline Json calibration_attempt_result(const Json&value){
- if(!value.is_object()||!value.contains("protocol")||!value["protocol"].is_number_integer()||value["protocol"]!=1)return Json::object();
- for(const auto*key:{"session","request"})if(!value.contains(key)||!value[key].is_string()||value[key].get<std::string>().size()!=32||value[key].get<std::string>().find_first_not_of("0123456789abcdef")!=std::string::npos)return Json::object();
- if(!value.contains("state")||!value["state"].is_string()||!value.contains("error")||!value["error"].is_string())return Json::object();
- const auto state=value["state"].get<std::string>();if(state!="pending"&&state!="refused"&&state!="failed"&&state!="saved"&&state!="complete")return Json::object();
- Json out{{"protocol",1},{"session",value["session"]},{"request",value["request"]},{"state",state},{"error",value["error"].get<std::string>().substr(0,512)}};
- const auto operation=value.value("operation",Json());
- if(operation.is_string()&&(operation=="home"||operation=="calibration"))out["operation"]=operation;
- if(state=="complete"&&out.value("operation","")!="home")return Json::object();
- if(out.value("operation","")=="home"){
-  const auto axes=value.value("home_axes",Json()),origin=value.value("home_origin",Json());
-  if(axes.is_string()){const auto a=axes.get<std::string>();if(a=="X"||a=="Y"||a=="Z"||a=="X/Y"||a=="X/Z"||a=="Y/Z"||a=="X/Y/Z")out["home_axes"]=a;}
-  if(origin.is_string()&&(origin=="raw"||origin=="request"))out["home_origin"]=origin;
- }
- if(value.contains("cancel_requested")&&value["cancel_requested"].is_boolean())out["cancel_requested"]=value["cancel_requested"];
- if(value.contains("cancel_phase")&&value["cancel_phase"].is_string())out["cancel_phase"]=value["cancel_phase"].get<std::string>().substr(0,160);
- const auto cleanup=value.value("cancel_cleanup",Json());
- if(cleanup.is_object()&&cleanup.contains("state")&&cleanup["state"].is_string()&&cleanup.contains("offsets")&&cleanup["offsets"].is_string()&&cleanup.contains("park")&&cleanup["park"].is_string()&&cleanup.contains("error")&&cleanup["error"].is_string()){
-  const auto state=cleanup["state"].get<std::string>(),offsets=cleanup["offsets"].get<std::string>(),park=cleanup["park"].get<std::string>(),error=cleanup["error"].get<std::string>();
-  const bool known_offsets=offsets=="restored"||offsets=="not_needed"||offsets=="unconfirmed";
-  const bool known_park=park=="parked"||park=="already_docked"||park=="not_moved"||park=="unconfirmed"||park=="not_attempted"||(park=="held"&&out.value("operation","")=="home");
-  const bool complete=state=="complete"&&offsets!="unconfirmed"&&park!="unconfirmed"&&park!="not_attempted"&&error.empty();
-  if(known_offsets&&known_park&&(complete||state=="running"||state=="incomplete"))out["cancel_cleanup"]={{"state",state},{"offsets",offsets},{"park",park},{"error",error.substr(0,512)}};
- }
- const auto checkpoints=value.value("checkpoints",Json());
- if(checkpoints.is_array()&&checkpoints.size()<=16){
-  Json records=Json::array();
-  for(const auto&r:checkpoints){
-   if(!r.is_object()||!r.contains("type")||!r["type"].is_string()||!r.contains("state")||!r["state"].is_string()
-      ||!r.contains("sha256")||!r["sha256"].is_string()||!r.contains("sequence")||!r["sequence"].is_number_integer())continue;
-   const auto type=r["type"].get<std::string>(),state=r["state"].get<std::string>(),hash=r["sha256"].get<std::string>();
-   const auto sequence=r["sequence"].get<std::int64_t>();
-   const bool kind=type=="mesh"||type=="vibration"||type=="pid:extruder"||type=="pid:extruder1"||type=="pid:extruder2"||type=="pid:extruder3";
-   if(!kind||sequence<0||(state!="saved"&&state!="pending"&&state!="unconfirmed"))continue;
-   if(state=="saved"&&(hash.size()!=64||hash.find_first_not_of("0123456789abcdef")!=std::string::npos))continue;
-   records.push_back({{"type",type},{"state",state},{"sequence",sequence},{"sha256",state=="saved"?hash:""}});
-  }
-  out["checkpoints"]=records;
- }
- // Outcome of the offset stage; absent from backends that do not report it.
- if(value.contains("offsets")&&value["offsets"].is_string()){
-  const auto offsets=value["offsets"].get<std::string>();
-  if(offsets=="none"||offsets=="measured"||offsets=="stopped")out["offsets"]=offsets;
- }
- // The backend will admit one SAVE_CONFIG for this failed attempt. Absent or
- // not a boolean reads as false.
- if(value.contains("early_save_available")&&value["early_save_available"].is_boolean())out["early_save_available"]=value["early_save_available"];
- return out;
-}
 // Brand names from OrcaSlicer CreatePresetsDialog.cpp, filament_vendors,
 // supplemented with Bambu Lab (reserved/excluded in Orca custom creation),
 // Generic and WonderMaker for this filament-management catalogue.
@@ -236,6 +181,15 @@ inline bool project_head_heat(Json&head,const Json&heater){
 }
 // Backend evidence to display model. Never equates configured identity with
 // loaded identity; absent physical evidence stays unknown.
+// Subscription feed: wmp_screen "maintenance__<name>" is wmp_recovery <name>
+// (e.g. maintenance__bed_temperature_max -> wmp_recovery.bed_temperature_max,
+// projected as bed_temperature_max). A null value is left out. False for
+// any other field.
+inline bool screen_maintenance_field(Json&status,const std::string&name,const Json&value){
+ if(name.compare(0,13,"maintenance__")!=0)return false;
+ if(!value.is_null())status["wmp_recovery"][name.substr(13)]=value;
+ return true;
+}
 inline Json project(const Json&status,const Json&ace,bool present,const std::string&standalone_session){
  Json out={{"owner",present?"openace":"standalone"},{"session",present?std::to_string(ace.at("session_id").get<long long>()):standalone_session},{"fresh",true},
  {"heads",Json::array()},{"sources",Json::array()},{"units",Json::array()},{"routes",Json::array()},{"candidates",Json::array()},{"capabilities",Json::object()},{"job",{{"state","unknown"}}}};
@@ -260,6 +214,12 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
  out["filament_service"]=screen_helper.value("filament_service",Json::object());
  const auto preparation=screen_helper.find("print_preparation");
  out["print_preparation"]=preparation!=screen_helper.end()&&preparation->is_object()?*preparation:Json::object();
+ // Auto-preload (preload_status.hpp): passed through as Klipper publishes it.
+ {const auto preload=screen_helper.find("preload");if(preload!=screen_helper.end()&&preload->is_object())out["preload"]=*preload;}
+ // Attention alerts (attention_status.hpp): wmp_screen.attention, else printer.wmp_attention;
+ // the case-light attention setting (wmp_case_light attention_enabled), null while not published.
+ {const auto light=status.value("wmp_case_light",Json::object());const auto value=light.is_object()?light.value("attention_enabled",Json()):Json();out["case_light_attention"]=value.is_boolean()?value:Json();}
+ out["attention"]=attention_status(screen_helper.contains("attention")?screen_helper.at("attention"):status.value("wmp_attention",Json()));
  out["dryers"]=present?screen_helper.value("dryers",Json::object()):Json::object();
  out["dryer_operations"]=present?screen_helper.value("dryer_operations",Json::object()):Json::object();
  out["dryer_protocol"]=present?screen_helper.value("dryer_protocol",0):0;
@@ -327,9 +287,6 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
   out["ace_session"]=ace.at("session_id");out["ace_config_revision"]=ace.value("config_revision",Json());
   out["ace_job"]=ace.value("job",Json());
  }
- // Moonraker returns null for absent fields in a selective object query.
- // An optional legacy persistence field must not invalidate all telemetry.
- out["unit_identity_persistence"]=identity_display_text(ace,"identity_persistence","unknown");
  const auto management=ace.value("management",Json::object());const auto identities=management.value("identity_settings",Json::object());
  Json units=management.value("units",Json::object());Json settings=management.value("source_settings",Json::object());
  const auto physical_assignments=ace.value("physical_assignments",Json());
@@ -374,6 +331,19 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
   }
   if(present&&loaded.value("state","")!="in_transit"&&presence_records!=screen_helper.end()&&presence_records->contains(head)
      &&presence_records->at(head).value("state","")=="empty")loaded={{"state","empty"},{"evidence","sensor"}};
+  auto configured=identities.contains(head)&&identities[head].is_object()?identity(identities[head].value("values",Json::object())):identity(Json());
+  if(present&&subscribed_inventory&&settings.contains(head))configured=identity(settings.at(head));
+  if(!present){auto settings=screen_helper.value("identities",Json::object());if(settings.contains(head))configured=settings[head];}
+  // A hand-fed head's saved profile describes what it holds. openACE keeps
+  // the identity recorded at load in its loaded record, so a saved brand or
+  // colour would otherwise show only after the next load.
+  const bool from_inventory=present&&subscribed_inventory&&settings.contains(head);
+  const bool from_management=identities.contains(head)&&identities[head].is_object();
+  if(present&&(from_inventory||from_management)&&loaded.value("state","")=="loaded"&&loaded.value("source","")=="external:"+head){
+   const auto values=from_inventory?settings.at(head):identities[head].value("values",Json::object());
+   loaded["identity"]=configured;
+   loaded["color_known"]=values.is_object()&&values.contains("color");
+  }
   auto attachment=screen_helper.value("attachment",Json::object());
   bool active=status.value("toolhead",Json::object()).value("extruder","")==heater;
   active=active&&attachment.value("state","")=="attached"&&attachment.value("head","")==head;
@@ -401,9 +371,6 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
    const auto saved=saved_nozzles.at(head);char mm[24];std::snprintf(mm,sizeof(mm),"%.1f mm",saved.value("diameter",0.0));
    out["heads"].back()["nozzle"]={{"diameter",mm},{"material",saved.value("material","Unknown")},{"saved_diameter",saved.value("diameter",0.0)},{"active_diameter",saved.value("active_diameter",0.0)},{"restart_required",saved.value("restart_required",false)},{"apply_pending",saved.value("apply_pending",false)}};
   }
-  auto configured=identities.contains(head)&&identities[head].is_object()?identity(identities[head].value("values",Json::object())):identity(Json());
-  if(present&&subscribed_inventory&&settings.contains(head))configured=identity(settings.at(head));
-  if(!present){auto settings=screen_helper.value("identities",Json::object());if(settings.contains(head))configured=settings[head];}
   out["sources"].push_back({{"id","external:"+head},{"name",head_label(unsigned(i))},{"kind","external"},{"head",head},{"available",true},{"identity",configured}});
  }
  // Public repair observations are information, not action admission. A head
@@ -424,8 +391,10 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
   if(std::find(out["filament_repairs"].begin(),out["filament_repairs"].end(),notice)==out["filament_repairs"].end())out["filament_repairs"].push_back(notice);
  }
  for(auto it=units.begin();it!=units.end();++it){const auto uid=it.key();std::string name=uid,unit_label;bool connected=false;
+  Json unidentified,unit_error;
   for(const auto&u:ace.value("units",Json::array()))if(u.value("id","")==uid){
    name=u.value("name",uid);unit_label=identity_display_text(u,"label","");
+   unidentified=u.value("unidentified",Json());unit_error=u.value("error",Json());
   }
   if(device_units.contains(uid))connected=device_units[uid].value("connected",false);
   Json assignments=Json::object();
@@ -450,9 +419,17 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
    }
   }
   out["units"].push_back({{"id",uid},{"name",name},{"connected",connected},{"assignments",assignments},
-   {"accepted_identity",it.value().value("accepted_identity",Json())},{"observed_identity",it.value().value("observed_identity",Json())},
-   {"accept_context",it.value().value("accept_context",Json())}});
+   {"accepted_identity",it.value().value("accepted_identity",Json())}});
   if(!unit_label.empty())out["units"].back()["label"]=unit_label;
+  // openACE unit-is-its-UID: a unit with records but no recorded identity
+  // cannot tell whether an attached ACE is it; the screen offers Remove.
+  // openace_ui's flag wins; the editor row is the fallback for builds that
+  // publish it only there (the key is then present only when true).
+  if(present&&unidentified.is_boolean())out["units"].back()["unidentified"]=unidentified;
+  else if(present&&status.contains("openace_editor")&&
+     status.at("openace_editor").value("units",Json::object()).value(uid,Json::object()).value("unidentified",Json())==Json(true))
+   out["units"].back()["unidentified"]=true;
+  if(present&&unit_error.is_string())out["units"].back()["error"]=unit_error;
  }
  // Standalone preview selects physical destinations for a new per-print map.
  // The prior vendor map is an admission expectation, not a list of available
@@ -478,8 +455,8 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
   if(route.contains("unit")&&!route["unit"].is_null()){
    if(!route["unit"].is_string()||!route.contains("slot")||!route["slot"].is_number_integer())continue;
    int slot=route["slot"].get<int>();if(slot<0||slot>3)continue;
-   auto uid=route["unit"].get<std::string>();source=uid+":"+std::to_string(slot);std::string name=uid;
-   for(const auto&u:out["units"])if(u.value("id","")==uid)name=ace_unit_title(u,uid);
+   auto uid=route["unit"].get<std::string>();source=uid+":"+std::to_string(slot);std::string name=ace_unit_name(out["units"],uid);
+   if(name.empty())name="ACE unit";
    std::string slot_name="Slot "+std::to_string(slot+1);
    for(const auto&candidate:out["sources"])if(candidate.value("id","")==source)
     slot_name=identity_display_text(candidate,"label",slot_name);
@@ -491,6 +468,8 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
   auto blocked=ace.value("blocked_tools",Json::object());std::string reason=available?"":"Source is disconnected or unassigned";
   if(present&&blocked.contains(tool)){available=false;reason=blocked[tool].is_string()?blocked[tool].get<std::string>():"Tool is blocked";}
   out["routes"].push_back({{"id","T"+tool},{"tool",number},{"source",source},{"head",head},{"label",label},{"eligible",available},{"reason",reason},{"sliced_rows",Json::array()}});
+  const auto code=ace.value("blocked_codes",Json::object()).value(tool,Json());
+  if(present&&blocked.contains(tool)&&code.is_string())out["routes"].back()["blocked"]=code;
  }
  int next=0;for(const auto&c:management.value("add_candidates",Json::array())){
   while(units.contains("ace"+std::to_string(next))){++next;}
@@ -531,17 +510,27 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
  if(present){
   if(status.contains("openace_editor"))out["openace_editor"]=status.at("openace_editor");
   if(status.contains("openace_progress"))out["openace_progress"]=status.at("openace_progress");
+  // openACE feature step_message: a running progress message is the step line.
+  out["openace_step_message"]=ace.value("step_message",false);
+  // openACE feature preload: hand-fed heads held by WM+ load through openACE.
+  out["openace_preload"]=ace.value("preload",false);
   const auto ace_job=ace.find("job");
   if(state=="paused"&&ace_job!=ace.end()&&ace_job->is_object()){
    const auto resuming=ace_job->value("resuming",Json());
    if(resuming=="filament"||resuming=="printer")out["openace_resuming"]=resuming;
+   // RB-14 start-up hold: openACE keeps START_PRINT held until Resume or Stop.
+   // Only a build that reports the start_hold feature is read as holding.
+   const auto hold=ace_job->value("hold",Json());
+   if(ace.value("start_hold",false)&&hold.is_object()&&hold.value("state",Json()).is_string())out["openace_hold"]=hold;
   }
   if(ace.contains("retired_warnings"))out["retired_warnings"]=ace["retired_warnings"];
   if(ace.contains("hub_search"))out["hub_search"]=ace.at("hub_search");
   if(ace.contains("general_attention"))out["openace_attention"]=ace.at("general_attention");
+  if(ace.contains("config_notice"))out["openace_config_notice"]=ace.at("config_notice");
   const auto notice=ace.find("attention");
   if(notice!=ace.end()&&notice->is_object()&&notice->value("message",Json()).is_string())
    out["openace_attention_message"]=notice->at("message");
+  if(notice!=ace.end()&&notice->is_object())out["openace_ui_attention"]=*notice; // openace_ui.attention as published, any print state.
   if(state=="printing"&&notice!=ace.end()&&notice->is_object()&&
      notice->value("code",Json())==Json("runout_pending")){
    const auto message=notice->value("message",Json());
@@ -570,8 +559,15 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
   out["capabilities"]["save_identity"]=write_fence;
   out["capabilities"]["save_unit"]=write_fence;
   out["capabilities"]["adopt"]=write_fence;
+  // A registered unit's recorded UID on a port is that unit coming back; it
+  // reconnects by itself and is never offered for adoption.
+  std::set<std::string> known;
+  for(const auto&unit:editor.value("units",Json::object()))
+   if(unit.is_object()&&unit.value("device",Json()).is_string())known.insert(unit.at("device").get<std::string>());
   if(write_fence)for(const auto&candidate:editor.at("candidates")){
    if(!candidate.is_object()||!candidate.value("claimed_by",Json()).is_null())continue;
+   const auto uid=candidate.value("uid",Json());
+   if(uid.is_string()&&known.count(uid.get<std::string>()))continue;
    const auto device=candidate.value("device","");
    const auto serial=candidate.value("usb_serial",Json()), path=candidate.value("usb_path",Json());
    if(device.empty()||(!serial.is_string()&&!path.is_string()))continue;
@@ -579,6 +575,10 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
    const auto id="ace"+std::to_string(next++);
    const auto label=serial.is_string()?"USB serial: "+serial.get<std::string>():"USB path: "+path.get<std::string>();
    out["candidates"].push_back({{"id",device},{"name",id},{"logical_name",id},{"device_label",label},{"context",device},{"usb_serial",serial},{"usb_path",path}});
+   if(uid.is_string()&&!uid.get_ref<const std::string&>().empty())out["candidates"].back()["uid"]=uid;
+   // int-11 publishes `uid` null until the ACE on that port is confirmed; an
+   // int-10 row has no `uid` key and is adoptable as before.
+   else if(candidate.contains("uid")&&uid.is_null())out["candidates"].back()["identifying"]=true;
    const auto slots=candidate.value("slots",Json());
    if(slots.is_number_integer()&&slots>=Json(1)&&slots<=Json(4))
     out["candidates"].back()["slots"]=slots;
@@ -684,6 +684,9 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
  out["calibration_save_result"]=calibration_save_result(recovery_status.value("calibration_save_result",Json()));
  out["calibration_checkpoint"]=recovery_status.value("calibration_checkpoint","");
  out["bed_level"]=recovery_status.value("bed_level",Json::object());
+ // G29 BED= upper limit (heater_bed max_temp - 5) when Klipper publishes it.
+ const auto bed_max=recovery_status.value("bed_temperature_max",Json());
+ if(bed_max.is_number())out["bed_temperature_max"]=bed_max;
  out["calibration_session"]=recovery_status.value("calibration_session","");
  out["calibration_failed"]=present?recovery_status.value("calibration_failed",""):operation_display_text(recovery_status,"calibration_failed","");
  out["calibration_active"]=recovery_status.value("calibration_active",false);
@@ -714,9 +717,6 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
  out["toolhead_cancel_protocol"]=screen_helper.value("toolhead_cancel_protocol",0);
  out["nozzle_revision"]=screen_helper.value("nozzle_revision","");
  out["nozzle_save"]=screen_helper.value("nozzle_save",Json::object());
- out["capabilities"]["accept_replacement"]=present&&
-  ((status.contains("openace_editor")&&status.at("openace_editor").value("write_fence",Json())==Json(1))||
-   (wmp_openace::management_capability(management,"version")&&wmp_openace::management_capability(management,"unit_accept_expect_context")));
  out["capabilities"]["toolhead_action"]=(!present||screen_helper.value("toolhead_service_available",false))&&screen_helper.value("toolhead_action_protocol",0)==1;
  out["toolhead_paused_available"]=present&&screen_helper.value("toolhead_paused_available",false);
  out["nozzle_session"]=screen_helper.value("session_id","");

@@ -2,7 +2,7 @@
 """Offset-stage outcome of a calibration attempt and the early-save rule."""
 import re
 
-EARLIER_RESULT = re.compile(r'G29|SHAPER_CALIBRATE|PID_CALIBRATE .*')
+EARLIER_RESULT = re.compile(r'G29(?: BED=[0-9]{2,3})?|SHAPER_CALIBRATE|PID_CALIBRATE .*')
 OFFSET_STAGE = re.compile(r'_WMP_SCRUB_.*|NOZZLE_PREPARE .*|RAPID_MODE .*')
 
 

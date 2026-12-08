@@ -12,7 +12,6 @@ inline bool same_slot_assignment(const Json&left,const Json&right){
 
 inline Json slot_assignment_registration(const Json&editor,const Json&draft){
  const auto row=editor.value("units",Json::object()).value(draft.value("id",""),Json::object());
- if(row.value("replacement",false))return Json();
  for(const auto*field:{"usb_serial","usb_path"}){
   const auto value=row.value(field,Json());
   if(value.is_string()&&!value.get<std::string>().empty())return {{"field",field},{"value",value}};

@@ -31,10 +31,15 @@ Send one of these before `START_PRINT`, for example in machine start G-code:
 G30
 ```
 
-`G30` requests a fresh mesh. Use `G31` instead to load the saved default mesh.
-The fresh mesh may use slicer-supplied bounds, native adaptive probing, or the
-full configured area. With WM+, both choices keep a separate recovery copy;
-see [mesh handling](print-mesh-recovery.md#bed-mesh-and-tool-reference).
+`G30` measures only the print area: the slicer's `MESH_MIN`/`MESH_MAX`
+bounds when `START_PRINT` receives them, otherwise Klipper's adaptive mesh over
+the file's object outlines (enable "Label objects" and "Exclude objects" in
+OrcaSlicer). A file without object outlines is not measured; the saved mesh is
+used instead. `G31` loads the saved Maintenance mesh (`default`) without
+probing; with none saved, the print runs without mesh compensation. A print
+start never probes the whole bed. With WM+, a print that has a mesh keeps a
+separate recovery copy; see
+[mesh handling](print-mesh-recovery.md#bed-mesh-and-tool-reference).
 
 ## Timelapse
 

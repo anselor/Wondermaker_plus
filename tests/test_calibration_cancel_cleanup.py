@@ -52,6 +52,7 @@ def test_cancel_restores_all_offsets_then_parks_once():
 @pytest.mark.parametrize('condition',['unhomed','z_invalid','fault','unknown_attachment','wrong_head'])
 def test_unverified_machine_is_left_in_place_without_homing(condition):
     p,gcode,runner,stored,writes=rig()
+    homes=gcode.sent.count('G28')  # the run's own stage; already-homed axes are not re-homed
     if condition=='unhomed':p.homed='xy'
     elif condition=='z_invalid':p.z_reference_valid=False
     elif condition=='fault':gcode.commands['M400']=lambda cmd:stored.update(fail_flag=-3)
@@ -60,7 +61,7 @@ def test_unverified_machine_is_left_in_place_without_homing(condition):
     # A simultaneous coupling fault must not be hidden by the Cancel request.
     result=cancel_stage(runner,gcode,'M400', error='Tool change failed' if condition=='fault' else 'cancellation requested')
     assert result['state']=='incomplete' and result['park']=='unconfirmed'
-    assert 'PARK_CURRENT_TOOL' not in gcode.sent and gcode.sent.count('G28')==1
+    assert 'PARK_CURRENT_TOOL' not in gcode.sent and gcode.sent.count('G28')==homes  # cleanup never homes
     assert not p.shutdown and writes==[]
     assert runner.nozzle_scrub.phase=='failed'
 

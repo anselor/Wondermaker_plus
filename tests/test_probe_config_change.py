@@ -287,7 +287,7 @@ def test_explicit_mesh_save_skips_unusable_mesh_without_aborting(guarded_config,
     messages = []
     v.material.cmd_SAVE_PRINT_MESH(NS(respond_info=messages.append))
     assert not v.material._print_mesh_persisted
-    assert reason in messages[0] and 'Printing can continue' in messages[0]
+    assert reason in messages[0] and 'Printing continues' in messages[0]
     assert v.path.read_bytes() == before and not v.restarts
 
 

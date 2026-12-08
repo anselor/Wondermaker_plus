@@ -1,6 +1,8 @@
 """Host checks for the shared C++ UI; no printer or native activation."""
 from pathlib import Path
+import os
 import json
+import re
 import subprocess
 import pytest
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,12 +29,6 @@ def test_manual_command_worker_keeps_status_and_stop_available(tmp_path):
 def test_unit_removal_review_preserves_unrelated_tools(tmp_path):
     executable = tmp_path/'unit-removal'
     compile_cpp(ROOT/'tests/unified_ui/unit_removal.cpp', executable)
-    subprocess.run([str(executable)], check=True, timeout=15)
-
-
-def test_unit_replacement_requires_bound_identity_and_persistence(tmp_path):
-    executable = tmp_path/'unit-replacement'
-    compile_cpp(ROOT/'tests/unified_ui/unit_replacement.cpp', executable)
     subprocess.run([str(executable)], check=True, timeout=15)
 
 
@@ -110,7 +106,10 @@ def test_real_status_projection(tmp_path):
     compile_cpp(ROOT/'tests/unified_ui/projection.cpp', executable)
     subprocess.run([str(executable), str(ROOT/'client-preload/openace-compat/screen1113/fixtures/management_structured1080.json'),
                     str(ROOT/'tests/fixtures/openace/openace_ui.slot_at_hub.json'),
-                    str(ROOT/'tests/fixtures/openace/openace_ui.unload_stuck.json')], check=True)
+                    str(ROOT/'tests/fixtures/openace/openace_ui.unload_stuck.json'),
+                    str(ROOT/'tests/fixtures/openace/openace_ui.unit_identity.json'),
+                    str(ROOT/'tests/fixtures/openace/openace_editor.unit_identity.json'),
+                    str(ROOT/'tests/fixtures/openace/openace_ui.unit_identity_rows.json')], check=True)
 
 
 @pytest.fixture(scope='module')
@@ -425,6 +424,60 @@ int main(){unsigned char source[16]={0},out[44];
     assert execute(0x61ab5c, prologue) == execute(0x2000000, relocated)
 
 
+def test_print_dialog_leveling_caption_fits_option_button():
+    """The first print dialog option keeps the stock button; its caption must fit."""
+    client_path = ROOT/'analysis/fw_1.1.13_payload/root/home/t13dp/TM_T1/bin/client'
+    if not client_path.is_file():
+        pytest.skip('exact stock client required for font measurement')
+    pytest.importorskip('unicorn')
+    from native_font_measure import StockFontMeasure
+    import struct
+    client = client_path.read_bytes()
+    # draw_preview options[0]: lv_obj_set_size(149, 30); icon lv_obj_align
+    # LEFT_MID x 11; label lv_obj_align_to(icon, OUT_RIGHT_MID, 6, 0) with
+    # MyriadPro_Regular_16 (ADRP/ADD 0x26297a0). btn_style: pad_all 0, border 1.
+    for address, word in [(0x537ea4, 0x528003c2), (0x537ea8, 0x528012a1),
+                          (0x537f3c, 0x52800162), (0x537f40, 0x528000e1),
+                          (0x537f78, 0xd0010780), (0x537f7c, 0x911e8001),
+                          (0x537fc0, 0x528000c3), (0x537fc4, 0x52800282),
+                          (0x554034, 0x52800001), (0x55405c, 0x52800021)]:
+        assert int.from_bytes(client[address-0x400000:address-0x400000+4], 'little') == word, hex(address)
+    icon = ROOT/'analysis/fw_1.1.13_payload/root/home/t13dp/TM_T1/access/screen_maintenance_no_select.bin'
+    icon_width = (struct.unpack('<I', icon.read_bytes()[:4])[0] >> 10) & 0x7ff
+    assert icon_width == 20
+    available = 149 - (1 + 11 + icon_width + 6)
+    source = (UI/'native/stock_preview_page.hpp').read_text()
+    caption = re.search(r'leveling_caption\(\)\{return "([^"]+)";\}', source).group(1)
+    measure = StockFontMeasure(ROOT)
+    font = 0x26297a0  # MyriadPro_Regular_16
+    width, height = measure.measure(font, caption, 4000)
+    assert width <= available, (caption, width, available)
+    assert height == measure.measure(font, 'Ag', 4000)[1], (caption, height)
+
+
+def test_bed_temperature_stepper_real_font_fit(native_lifecycle_binary):
+    """Maintenance Bed Leveling stepper texts fit their labels in the stock fonts
+    and start right of the stock row's second line."""
+    if not (ROOT/'analysis/fw_1.1.13_payload/root/home/t13dp/TM_T1/bin/client').is_file():
+        pytest.skip('exact stock client required for font measurement')
+    pytest.importorskip('unicorn')
+    from native_font_measure import StockFontMeasure
+    measure = StockFontMeasure(ROOT)
+    result = subprocess.run([str(native_lifecycle_binary), '--bed-temperature-fit'],
+                            check=True, capture_output=True, text=True, timeout=20)
+    labels = [json.loads(line) for line in result.stdout.splitlines()]
+    assert [label['role'] for label in labels] == ['stock_detail', 'caption', 'value', 'value', 'button', 'button']
+    detail = labels[0]
+    # The stand-in second line is the stock text's measured width.
+    assert measure.measure(0x26297a0, detail['text'], 4000)[0] <= detail['w']
+    for label in labels[1:]:
+        width, height = measure.measure(label['font'], label['text'], 4000)
+        assert width <= label['w'] and height <= label['h'], (label, width, height)
+    caption = labels[1]
+    assert caption['x'] >= detail['x'] + detail['w'] + 8 or caption['y'] + caption['h'] <= detail['y']
+    assert all(label['x'] + label['w'] <= label['row_w'] for label in labels[1:4])
+
+
 def test_screen_headers_with_factory_fonts(native_lifecycle_binary):
     if not (ROOT/'analysis/fw_1.1.13_payload/root/home/t13dp/TM_T1/bin/client').is_file():
         pytest.skip('exact stock client required for font measurement')
@@ -586,8 +639,9 @@ def test_browser_preview_renders_production_pages(tmp_path):
             assert production(page['layers'][0]) > 0, page['id']
         assert 'Tools' in shown('xyz-'+scenario)               # StockNavigationTabs
         assert 'Video' not in shown('tools-'+scenario)
-        for text in ('Head 1', 'Head 4', 'Distance (mm)', 'Nozzle temperature'):
+        for text in ('Distance (mm)', 'Nozzle temperature'):
             assert text in shown('tools-'+scenario), text         # StockToolheadView
+        assert not any(text.startswith('Head ') and len(text) == 6 for text in shown('tools-'+scenario))
     assert 'Generic PETG' in shown('filament-fixture') and 'ACE 1' in shown('filament-fixture')
     assert 'Connect an ACE unit to begin setup.' in shown('filament-openace1080')
     assert 'ACE 1 / Slot 1' in shown('tools-fixture') and 'Unload' in shown('tools-fixture')
@@ -596,7 +650,195 @@ def test_browser_preview_renders_production_pages(tmp_path):
     assert {'HOME Z', 'RAISE MORE'} <= set(shown('homing-fixture'))
     home = pages['home-fixture']['layers'][0]
     assert production(home) >= 4                                  # HomeMini indicators
+    # Surface rule pages: each view drew its own nodes over the stock frame.
+    surface = {'surface-tab-pane': 'Tab pane', 'surface-full-screen': 'Full screen'}
+    surface_pages = [page for page in data['pages'] if page['scenario'] in surface]
+    assert len(surface_pages) >= 16
+    for page in surface_pages:
+        assert page['note'].startswith(surface[page['scenario']]), page['id']
+        assert sum(max(production(layer)-1, 0) for layer in page["layers"]) > 3, page["id"]
+        assert 'Settings' in shown(page['id']), page['id']        # stock sidebar stand-in
+    # Tools tab (screen_preview_tools.hpp): head chips and the filament tile use
+    # the circled-number icons; four states.
+    def tool_icons(page_id):
+        def images(node, hidden=False):
+            hidden = hidden or node['hidden']
+            out = [node.get('image', '')] if not hidden and node.get('image') else []
+            for child in node['children']:
+                out += images(child, hidden)
+            return out
+        return [name.split('number_icon_')[1][0] for layer in pages[page_id]['layers'] for name in images(layer) if 'number_icon_' in name]
+    tools = [page['id'] for page in data['pages'] if page['scenario'] == 'tools-tab']
+    assert tools == ['tools-ace-fed', 'tools-hand-fed', 'tools-empty', 'tools-not-mounted']
+    for page_id in tools:
+        assert sum(production(layer) for layer in pages[page_id]['layers']) > 20, page_id
+        assert sorted(set(tool_icons(page_id))) == ['1', '2', '3', '4'], page_id
+        assert {'Distance (mm)', 'Nozzle temperature', 'Retract\n10 mm', 'Extrude\n10 mm'} <= set(shown(page_id)), page_id
+    # Exactly one chip is orange: the head on the carriage.
+    def orange_chips(page_id):
+        def walk(node, hidden=False):
+            hidden = hidden or node['hidden']
+            out = 1 if not hidden and 'number_icon_' in node.get('image', '') and node.get('tint') == 0xffff6600 else 0
+            return out + sum(walk(child, hidden) for child in node['children'])
+        return sum(walk(layer) for layer in pages[page_id]['layers'])
+    # Nozzle type: enabled where the nozzle dialog opens (save_nozzle).
+    def nozzle_button(node):
+        if any(c.get('text', '').startswith('0.4 mm / ') for c in node['children']):
+            return node
+        for child in node['children']:
+            found = nozzle_button(child)
+            if found:
+                return found
+        return None
+    for page_id in tools:
+        assert orange_chips(page_id) == 1, page_id
+        assert not nozzle_button(pages[page_id]['layers'][0])['disabled'], page_id
+    assert {'A1', 'Generic PLA', 'Unload', 'Dock'} <= set(shown('tools-ace-fed'))
+    assert tool_icons('tools-ace-fed').count('1') == 2                 # chip and tile
+    assert tool_icons('tools-hand-fed').count('4') == 2 and 'A1' not in shown('tools-hand-fed')
+    assert {'Empty', 'Load'} <= set(shown('tools-empty')) and 'Mount' in shown('tools-not-mounted')
+    # Mapping cards, source chooser and Filament trays (screen_preview_mapping.hpp).
+    mapping = [page['id'] for page in data['pages'] if page['scenario'] in ('mapping-cards', 'filament-trays')]
+    assert mapping == ['mapping-cards-1', 'mapping-cards-2', 'mapping-cards-4', 'mapping-cards-10', 'mapping-cards-10-scrolled',
+                       'chooser', 'chooser-reason', 'chooser-4-units', 'filament-trays-1-unit', 'filament-trays-slot-menu',
+                       'filament-trays-2-units', 'filament-trays-2-units-scrolled', 'filament-trays-hub-empty',
+                       'filament-trays-icons', 'filament-trays-drying', 'filament-trays-unidentified']
+    for page_id in mapping:
+        assert sum(production(layer) for layer in pages[page_id]['layers']) > 10, page_id
+    assert {'PLA', '>', '49 g', 'A1'} <= set(shown('mapping-cards-1'))
+    # Heads are the stock circled-number icons; no visible "Head N" or "Detached".
+    def images(node, hidden=False):
+        hidden = hidden or node['hidden']
+        out = [node.get('image', '')] if not hidden and node.get('image') else []
+        for child in node['children']:
+            out += images(child, hidden)
+        return out
+    def icons(page_id):
+        return {name.split('number_icon_')[1][0] for layer in pages[page_id]['layers'] for name in images(layer) if 'number_icon_' in name}
+    for page_id in mapping:
+        assert not any(text in ('Head 1', 'Head 2', 'Head 3', 'Head 4', 'Detached') for text in shown(page_id)), page_id
+    assert icons('mapping-cards-1') == {'1'} and icons('chooser') == {'1', '2', '3', '4'}
+    assert {'1', '2', '4'} <= icons('filament-trays-hub-empty')
+    assert 'Choose' in shown('mapping-cards-4') and 'Choose' in shown('print-dialog')
+    assert {'Choose filament', 'CANCEL', 'ACE A', 'ACE B', 'External', '/', 'A1'} <= set(shown('chooser'))
+    assert not any('at hub' in text for page_id in mapping for text in shown(page_id))
+    assert 'B3 is not available for this filament.' in shown('chooser-reason')
+    assert {'A3', 'Empty'} <= set(shown('filament-trays-hub-empty'))
+    assert {'45%  1:20', 'Edit unit', 'Load'} <= set(shown('filament-trays-drying'))
+    assert {'Edit', 'Load', 'Cancel'} <= set(shown('filament-trays-slot-menu'))
+    assert 'Remove' in shown('filament-trays-unidentified')
+    # Filament editor scrolled to the bottom (screen_preview_editor.hpp).
+    for page_id in ('editor-scrolled-single', 'editor-scrolled-gradient', 'editor-scrolled-coextrusion'):
+        assert 'Unsaved changes\nBack discards unsaved changes.' in shown(page_id), page_id
+    assert 'Remove' in shown('editor-scrolled-gradient') and 'Remove' in shown('editor-scrolled-coextrusion')
+    assert any('Gap above contact' in text for text in shown('probe-surface-tab-pane'))
+    assert 'RE-PROBE' in shown('probe-surface-tab-pane') and 'REHOME X/Y' in shown('dock-rehome')
+    assert {'Bed temperature', '55 \u00b0C', '-', '+'} <= set(shown('maintenance-bed-temperature'))
+    # openACE: running step sentence (tab pane), config notice on About
+    # WonderMaker+ (tab pane), start-up hold released by RESUME (alert).
+    assert pages['openace-step-message']['scenario'] == 'surface-tab-pane'
+    assert 'Feeding A2 to Head 2' in shown('openace-step-message')
+    assert not any('attempt 2 of 5' in text.lower() for text in shown('openace-step-message'))
+    assert pages['openace-config-notice']['scenario'] == 'surface-tab-pane'
+    assert {'About WonderMaker+', 'CLOSE'} <= set(shown('openace-config-notice'))
+    assert any('openACE settings: openACE ignored 1 setting; see the list.\nfeed_retries is not used by this version.' in text
+               for text in shown('openace-config-notice'))
+    assert pages['openace-hold']['scenario'] == 'surface-full-screen'
+    assert {'Print paused - Head 2', 'RESUME', 'CLOSE'} <= set(shown('openace-hold'))
+    assert 'Feed failed. Check the filament path from A2, then use Resume.' in shown('openace-hold')
+    assert '_WMP_OPENACE_HOLD_RESUME' in pages['openace-hold']['note']
+    assert 'openACE reports start_hold, openace_hold projected' in pages['openace-hold']['note']
+    # An openACE without the step_message / start_hold features: the message
+    # is the instruction, not the step line; the hold is not a hold and RESUME
+    # is the ordinary saved-tool retry.
+    def fonts(page_id, text):
+        found = []
+        def walk(node, hidden=False):
+            hidden = hidden or node['hidden']
+            if node.get('text') == text and not hidden and not node.get('standin'):
+                found.append(node.get('font'))
+            for child in node['children']:
+                walk(child, hidden)
+        for layer in pages[page_id]['layers']:
+            walk(layer)
+        return found
+    assert fonts('openace-step-message', 'Feeding A2 to Head 2') == ['MyriadPro_Bold_24']
+    assert fonts('openace-step-message-older', 'Feeding A2 to Head 2') == ['MyriadPro_Regular_22']
+    assert 'openace_step_message=false' in pages['openace-step-message-older']['note']
+    older = pages['openace-hold-older']
+    assert older['scenario'] == 'surface-full-screen'
+    assert 'no openace_hold' in older['note'] and 'RESUME sends WMP_RECOVERY_RETRY_TOOL' in older['note']
+    assert '_WMP_OPENACE_HOLD_RESUME' not in older['note']
+    assert {'Print paused - Head 2', 'RESUME', 'CLOSE'} <= set(shown('openace-hold-older'))
+    for page_id in ('pause-prompt', 'm600-prompt', 'colour-picker-neutral', 'openace-activity'):
+        assert page_id in pages, page_id
+    # Nozzle scrub: tab pane (Settings sidebar stand-in), header actions only;
+    # the RunningNow list leads back to it from another tab.
+    scrub = ('nozzle-scrub', 'nozzle-scrub-scrub')
+    for page_id in scrub:
+        assert pages[page_id]['scenario'] == 'surface-tab-pane', page_id
+        assert pages[page_id]['note'].startswith('Tab pane'), page_id
+    assert {'CLEAN AGAIN', 'SAVE ANYWAY', 'CANCEL', 'Offset calibration'} <= set(shown('nozzle-scrub'))
+    assert {'CONFIRM', 'Nozzle offset calibration'} <= set(shown('nozzle-scrub-scrub'))
+    assert pages['running-now-scrub']['scenario'] == 'surface-tab-pane'
+    assert 'Nozzle scrub' in shown('running-now-scrub')
+    # Waiting on the person: the yellow badge on the status-bar icon and on
+    # the list entry, over another tab (no popup).
+    attention = pages['running-now-scrub-attention']
+    assert attention['scenario'] == 'surface-tab-pane' and 'Nozzle scrub' in shown('running-now-scrub-attention')
+    def colours(node, hidden=False):
+        hidden = hidden or node['hidden']
+        own = [] if hidden or node.get('standin') else [node.get('bg')]
+        return own+[c for child in node['children'] for c in colours(child, hidden)]
+    yellow = [c for layer in attention['layers'] for c in colours(layer) if c == 0xffffd600]
+    assert len(yellow) == 2, yellow
+    assert not any(c == 0xffffd600 for layer in pages['running-now-scrub']['layers'] for c in colours(layer))
+    assert all(page['note'].startswith('Full screen (alert)') for page in surface_pages
+               if page['scenario'] == 'surface-full-screen')
+    # The hint appears only when content overflows.
+    for page_id in ('homing-fixture', 'openace-activity', 'openace-step-message', 'openace-step-message-older', 'openace-hold', 'openace-hold-older', 'stop-result', 'calibration-result') + scrub:
+        assert 'Scroll for more' not in shown(page_id), page_id
     index = (tmp_path/'index.html').read_text()
     for page_id in pages:
         assert 'data-page="%s"' % page_id in index
     assert 'Generic PETG' in index and 'Distance (mm)' in index
+
+
+def test_every_button_caption_fits_one_line(native_lifecycle_binary, tmp_path):
+    """Sweep: every caption of a button-sized clickable widget that the native
+    lifecycle and header scenes render fits its caption box on the lines it
+    has, in its factory font. The fake LVGL records captions when a button is
+    tapped, deleted, or still live at exit (WMP_CAPTION_SWEEP)."""
+    client = ROOT/'analysis/fw_1.1.13_payload/root/home/t13dp/TM_T1/bin/client'
+    if not client.is_file():
+        pytest.skip('exact stock client required for font measurement')
+    pytest.importorskip('unicorn')
+    from native_font_measure import StockFontMeasure
+    runs = {'lifecycle': [str(UI/'fixture.json'),
+                          str(ROOT/'client-preload/openace-compat/screen1113/fixtures/management_structured1080.json')],
+            'headers': ['--header-fit', str(UI/'fixture.json'), str(ROOT/'tests/fixtures/screen_header_scenarios.json')]}
+    captions = {}
+    for name, args in runs.items():
+        output = tmp_path/(name+'.jsonl')
+        subprocess.run([str(native_lifecycle_binary), *args], check=True, stdout=subprocess.DEVNULL,
+                       env={**os.environ, 'WMP_CAPTION_SWEEP': str(output)}, timeout=600)
+        for line in output.read_text().splitlines():
+            row = json.loads(line)
+            captions[(row['text'], row['font'], row['w'], row['h'])] = row
+    texts = {row['text'] for row in captions.values()}
+    # The sweep reaches the header, procedure, guide, jog and dialog buttons.
+    for expected in ('VIEW PROGRESS', 'PAPER GUIDE', 'HIDE GUIDE', 'RE-PROBE', 'STOPPING', 'CLEAN AGAIN',
+                     'SAVE ANYWAY', '+0.005', 'Cancel', 'Confirm', 'PRINT', 'TRY AGAIN',
+                     'Flash the case light to get attention', 'Shake the head to get attention'):
+        assert expected in texts, expected
+    measure = StockFontMeasure(ROOT)
+    failures = []
+    for row in captions.values():
+        if row['font'] not in measure.fonts:
+            failures.append(('unmeasured font', row))
+            continue
+        line = measure.measure(row['font'], 'Ag', 4000)[1]
+        width, height = measure.measure(row['font'], row['text'], max(1, row['w']))
+        if width > row['w'] or height != line*(1+row['text'].count('\n')) or height > row['h']:
+            failures.append((width, height, row))
+    assert not failures, failures

@@ -3,7 +3,6 @@
 #include "ui/form_page.hpp"
 #include "stock_api.hpp"
 #include "../model.hpp"
-#include "stock_dialog_backdrop.hpp"
 #include <algorithm>
 #include <functional>
 #include <string>
@@ -11,8 +10,10 @@
 #include <stdexcept>
 namespace wmp_ui { namespace native {
 // USB profile review in stock content; only Save persists the reviewed records.
+// A frame FormPage (stock card style, no title) fills the content; the review
+// FormPage sits in it, inset by 8 px.
 class StockProfileImport {
- void*root_=nullptr;FormPage form_;
+ FormPage frame_,form_;
  int width_=0,height_=0;Json data_,result_;std::string signature_,pending_,pending_action_;
 public:
  std::function<void()>dismissed;
@@ -46,24 +47,21 @@ public:
   signature_.clear();if(active())render();
  }
 
- bool active()const{return stock_object_valid(root_);}
- void close(){auto*root=root_;root_=nullptr;form_.close();if(stock_object_valid(root))stock_function<void(*)(void*)>(lv_obj_del)(root);}
+ bool active()const{return frame_.active();}
+ void close(){form_.close();frame_.close();}
  bool show(void*parent)try{
   close();if(!stock_object_valid(parent))return false;
-  root_=stock_function<void*(*)(void*)>(lv_obj_create)(parent);if(!root_)return false;
-  if(!lv::on_event<StockProfileImport,&StockProfileImport::deleted>(root_,33,this)){close();return false;}
   const int w=stock_function<int(*)(void*)>(lv_obj_get_content_width)(parent),h=stock_function<int(*)(void*)>(lv_obj_get_content_height)(parent);
-  if(w<400||h<280){close();return false;}
-  lv::add_style(root_,0x463c8d8);stock_dialog_backdrop(root_);stock_object_place(root_,0,0,w,h);
-  stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(root_,lv::theme::panel,0);
-  stock_function<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(root_,255,0);
+  if(w<400||h<280)return false;
+  FormLayout frame;frame.style=0x463c8d8;frame.title=frame.rule=false;
+  if(!frame_.open(parent,0,0,w,h,frame)){close();return false;}
   width_=w-16;height_=h-16;
   FormLayout layout;layout.style=0x463c8f8;
-  layout.title_x=12;layout.title_y=4;layout.title_reserve=248;
+  layout.title_x=12;layout.title_y=4;layout.title_reserve=248;layout.title_h=30;
   layout.rule_x=12;layout.rule_y=35;
   layout.bar_inset=12;layout.bar_y=0;layout.action_w=112;layout.action_h=32;layout.action_gap=4;
   layout.body=true;layout.body_x=8;layout.body_y=40;layout.body_bottom=8;layout.body_scroll=12;
-  if(!form_.open(root_,8,8,width_,height_,layout)){close();return false;}
+  if(!form_.open(frame_.root(),8,8,width_,height_,layout)){close();return false;}
   form_.title("Import from USB");
   pending_.clear();result_=Json::object();render();send("scan");
   return true;
@@ -94,7 +92,6 @@ private:
   }else if(state=="saved")label("Saved "+std::to_string(result_.value("count",0))+" profiles",y,40);
   else label(result_.value("message","Choose a USB profile file"),y,80);
  }
- void deleted(void*e){if(stock_function<void*(*)(void*)>(lv_event_get_target)(e)==root_)root_=nullptr;}
  void pressed(const std::string&id){
   if(!active())return;
   if(id=="back"){auto callback=dismissed;close();if(callback)callback();return;}

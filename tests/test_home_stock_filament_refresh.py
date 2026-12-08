@@ -242,22 +242,84 @@ int main(){
  assert(labels[3].text=="9m left");
  duration=60;refresh_print_captions();assert(labels[2].text=="1m"&&labels[2].writes==2);
  layer=10;refresh_print_captions();assert(labels[4].text=="10/100"&&labels[4].writes==2);
- pos=50;refresh_print_captions();assert(labels[3].text=="1m left"&&bar_writes==2);
+ // Time left is the estimate times the file still to read.
+ pos=50;refresh_print_captions();assert(labels[3].text=="5m left"&&bar_writes==2);
  recovery="True";*reinterpret_cast<int*>(0xe645058)=60;refresh_print_captions();
- assert(labels[2].text=="2m"&&labels[3].text=="2m left");
- *reinterpret_cast<unsigned char*>(0x384e060)=1;refresh_print_captions();assert(full_calls==1&&labels[3].text=="2m left");
+ assert(labels[2].text=="2m"&&labels[3].text=="5m left");
+ *reinterpret_cast<unsigned char*>(0x384e060)=1;refresh_print_captions();assert(full_calls==1&&labels[3].text=="5m left");
+ *reinterpret_cast<unsigned char*>(0x384e060)=0;recovery="False";
  pos=10;*reinterpret_cast<int*>(0xe64552c)=0;
- refresh_print_captions();assert(labels[2].text=="2m"&&labels[3].text=="— left");
- *reinterpret_cast<int*>(0xe64552c)=150;
- refresh_print_captions();assert(labels[3].text=="<1m left");
- *reinterpret_cast<int*>(0xe64552c)=119;
- refresh_print_captions();assert(labels[3].text=="0m left");
+ refresh_print_captions();assert(labels[2].text=="1m"&&labels[3].text=="— left");
+ *reinterpret_cast<int*>(0xe64552c)=600;
+ pos=95;refresh_print_captions();assert(labels[3].text=="<1m left");
+ pos=100;refresh_print_captions();assert(labels[3].text=="0m left");
+ // Live dev-preview-5, WMP_DP5_TOWER_T0: a 6m37s estimate after about 3 min
+ // of START_PRINT preparation. Elapsed includes the preparation; time left
+ // does not.
+ *reinterpret_cast<int*>(0xe64552c)=397;duration=180;
+ pos=0;refresh_print_captions();assert(labels[2].text=="3m"&&labels[3].text=="6m left");
+ duration=240;pos=8;refresh_print_captions();assert(labels[2].text=="4m"&&labels[3].text=="6m left");
+ // Without file progress, estimate minus elapsed.
+ *reinterpret_cast<int*>(0xe645534)=0;refresh_print_captions();assert(labels[3].text=="2m left");
+ *reinterpret_cast<int*>(0xe645534)=100;
+ // Days and hours from 100 h left, at low progress too.
+ duration=60;pos=10;*reinterpret_cast<int*>(0xe64552c)=672000; // 0.9 * 672000 s = 168 h
+ refresh_print_captions();assert(labels[3].text=="7d 0h left");
+ pos=0;*reinterpret_cast<int*>(0xe64552c)=100*3600-60;
+ refresh_print_captions();assert(labels[3].text=="5999m left");
+ *reinterpret_cast<int*>(0xe64552c)=100*3600;
+ refresh_print_captions();assert(labels[3].text=="4d 4h left");
+ *reinterpret_cast<int*>(0xe64552c)=2400*3600;
+ refresh_print_captions();assert(labels[3].text=="100d left");
+ assert(long_remaining_text(100*3600-1).empty());
 }
 ''')
     binary = tmp_path / 'captions'
     subprocess.run(['g++', '-std=c++11', '-Wall', '-Werror', '-I'+str(native),
                     str(source), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+def test_long_remaining_caption_fits_the_stock_box(tmp_path):
+    """Remaining-time captions fit one line of the half-bar box in the stock font."""
+    if not CLIENT.is_file():
+        pytest.skip('retained stock client required')
+    pytest.importorskip('unicorn')
+    import sys
+    sys.path.insert(0, str(ROOT/'tests'))
+    from native_font_measure import StockFontMeasure
+    data = CLIENT.read_bytes()
+    # Stock Home: lv_obj_set_size(bar, 239, 12); remaining label font
+    # MyriadPro_Regular_16 (ADRP/ADD 0x26297a0) before its text colour.
+    for address, word in [(0x51d8b0, 0x52801de1), (0x51d8ac, 0x52800182),
+                          (0x51daec, 0x90010860), (0x51daf0, 0x911e8001)]:
+        assert int.from_bytes(data[address-0x400000:address-0x400000+4], 'little') == word, hex(address)
+    box = 239 // 2
+    native = ROOT / 'client-preload/unified-ui/native'
+    source = tmp_path / 'long.cpp'
+    source.write_text(r'''
+#define WMP_NATIVE_TEST
+#include "stock_print_captions.hpp"
+#include <cstdio>
+#include <limits>
+void* wmp_ui::native::test_resolve(std::uintptr_t){return nullptr;}
+int main(){
+ for(int s:{100*3600,168*3600+59*60,99*24*3600+23*3600,2400*3600,std::numeric_limits<int>::max()})
+  std::printf("%s\n",wmp_ui::native::long_remaining_text(s).c_str());
+}
+''')
+    binary = tmp_path / 'long'
+    subprocess.run(['g++', '-std=c++11', '-Wall', '-Werror', '-I'+str(native),
+                    str(source), '-o', str(binary)], check=True)
+    texts = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout.split('\n')[:-1]
+    assert texts == ['4d 4h', '7d 0h', '99d 23h', '100d', '24855d']
+    measure = StockFontMeasure(ROOT)
+    font = 0x26297a0
+    line = measure.measure(font, 'Ag', 4000)[1]
+    # The stock hours format still fits below 100 h.
+    for text in [t + ' left' for t in texts] + ['99h59m left']:
+        width, height = measure.measure(font, text, box)
+        assert width <= box and height == line, (text, width, height)
 
 
 def test_home_icons_only_write_changed_sources(tmp_path):

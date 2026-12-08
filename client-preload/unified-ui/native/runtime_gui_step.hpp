@@ -10,6 +10,8 @@ inline void Runtime::gui_step()noexcept {
  try {
   const bool filament_visible=stock_filament_.visible();
   const auto&gui_data=gui_snapshot();
+  // Any touch while an alert is active acks it (attention_signal.hpp).
+  try{attention_.tick(gui_data);}catch(...){}
   const bool filament_opened=filament_visible&&!filament_was_visible_;
   filament_was_visible_=filament_visible;
   filament_details_needed_.store(filament_visible||filament_procedure_.visible()||nozzle_editor_.visible());
@@ -19,17 +21,22 @@ inline void Runtime::gui_step()noexcept {
   {std::lock_guard<std::mutex>lock(mutex_);maintenance_reason.swap(maintenance_refusal_);}
   if(!maintenance_reason.empty()){
    auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
-   maintenance_notice_.show(layer,maintenance_reason);
+   maintenance_notice_.show(surface::tab_pane(layer),maintenance_reason);
   }
+  {std::string refusal;{std::lock_guard<std::mutex>lock(mutex_);refusal.swap(openace_refusal_);}
+   if(!refusal.empty()&&!openace_command_error_shown(gui_data,refusal,filament_visible)){
+    auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
+    openace_activity_.refusal(surface::tab_pane(layer),refusal);
+   }}
   if(factory_reset_refused_.exchange(false)&&!factory_reset_notice_.active()){
    auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
-   factory_reset_notice_.show(layer,"To factory reset, first uninstall WM+ with the installer, then use Factory Reset. No settings or files were changed.");
+   factory_reset_notice_.show(surface::tab_pane(layer),"To factory reset, first uninstall WM+ with the installer, then use Factory Reset. No settings or files were changed.");
   }
 
   if(factory_command_refused_.exchange(false)&&!factory_reset_notice_.active()){
    auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
    std::string why;{std::lock_guard<std::mutex>lock(mutex_);why.swap(factory_command_reason_);}
-   factory_reset_notice_.show(layer,why.empty()?"Factory action context changed; no trigger command was sent.":why);
+   factory_reset_notice_.show(surface::tab_pane(layer),why.empty()?"Factory action context changed; no trigger command was sent.":why);
   }
   if(cancel_worker_){
    auto receipt=cancel_worker_->result();
@@ -215,7 +222,7 @@ inline void Runtime::gui_step()noexcept {
   if(service_action=="nozzle"){
    nozzle_editor_.update(gui_data);
    auto*screen=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(stock_function<void*(*)()>(lv_disp_get_default)());
-   nozzle_editor_.show(screen,unsigned(req-30));
+   nozzle_editor_.show(surface::tab_pane(screen),unsigned(req-30));
    return;
   }
   else if(!service_action.empty())req=1+(req-20)%4;
@@ -224,6 +231,7 @@ inline void Runtime::gui_step()noexcept {
   // can replace that receipt.
   diagnostics_.update(gui_data);
   update_bed_level(gui_data);
+  bed_temperature_.follow(gui_data);
   if(probe_editor_panel_.visible()){
    probe_editor_panel_.update(probe_editor_delivery(gui_data));
    if(probe_editor_worker_)probe_editor_worker_->auto_review();
@@ -267,7 +275,8 @@ inline void Runtime::gui_step()noexcept {
    if(activity.is_object()&&filament_procedure_.tracks(activity.value("id",""),activity.value("head","")))tracked=activity.value("id","");
    // Not over another screen dialog or a calibration run (its own tool changes).
    // A Load/Unload dialog left open on its result does not hold it back.
-   const bool dialog=cancel_progress_.active()||recovery_progress_.active()||usb_preview_.active()||stock_preview_.active()||
+   // Print preparation shows a start-up load in its own step list.
+   const bool dialog=print_preparation_.owns()||cancel_progress_.active()||recovery_progress_.active()||usb_preview_.active()||stock_preview_.active()||
     text_keyboard_.active()||nozzle_editor_.active()||(filament_procedure_.active()&&!filament_procedure_.finished());
    openace_activity_.update(gui_data,req<0&&!onboarding_&&!dialog&&!stock_calibration_reserved(),tracked);
   }
@@ -276,6 +285,11 @@ inline void Runtime::gui_step()noexcept {
     !stock_identity_.active()&&!awaiting_resume&&gui_data.value("openace_resuming","").empty());
   }
   update_dock_rehome(gui_data,req<0&&!active()&&!onboarding_&&!machine_busy(gui_data)&&stock_edit_receipt_.empty());
+  update_preload(gui_data,req>=0);
+  {// The scrub changes stage without a status publication (taps, its worker).
+   bool shown=false;const auto scrub=scrub_.running_now(&shown);
+   if(scrub+(shown?" shown":"")!=running_scrub_)update_running_now(gui_data);
+  }
   running_now_view_.update(running_now_,statusbar_?statusbar_():nullptr);
   if(req>=0){usb_preview_.close();stock_preview_.close();if(native_preview_session_)pending_preview_.clear();}
   update_usb_preview();update_stock_preview();

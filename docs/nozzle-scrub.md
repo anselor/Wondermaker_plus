@@ -46,7 +46,7 @@ Source files:
 | `client-preload/unified-ui/native/nozzle_scrub_flow.hpp` | State machine and limits |
 | `client-preload/unified-ui/native/nozzle_scrub_view.hpp` | Screen text for each state |
 | `client-preload/unified-ui/native/nozzle_scrub_status.hpp` | Validation of the two status objects |
-| `client-preload/unified-ui/native/stock_nozzle_scrub.hpp` | The screen: actions and option rows on the shared progress panel (`stock_progress_panel.hpp`) |
+| `client-preload/unified-ui/native/stock_nozzle_scrub.hpp` | The screen: actions and option rows on the shared progress panel (`ui/progress_panel.hpp`) |
 | `client-preload/unified-ui/native/nozzle_scrub_vendor.hpp` | The vendor data the scrub reads and writes |
 | `client-preload/unified-ui/native/nozzle_scrub_coordinator.hpp` | Connection to Maintenance START, calibration admission, the worker's offset stage and the screen refresh |
 | `client-preload/unified-ui/native/stock_calibration_status.hpp` | Result panel |
@@ -164,8 +164,8 @@ the worker reaches the offset stage. Nothing is heated until CONFIRM.
 - Step highlighted: 2. Head 1.
 - Text: "Ready to clean the nozzles." / "Press Confirm to start."
 - Actions: CANCEL, CONFIRM.
-- The case light signal is on until CONFIRM, CANCEL, a touch or a door
-  opening (see [Case light signal](#case-light-signal)).
+- The case light signal is on until CONFIRM or CANCEL (see
+  [Case light signal](#case-light-signal)).
 
 On an offsets-only run the first head is mounted without this prompt.
 
@@ -199,8 +199,8 @@ Sequence for head N:
    dock.
 3. The Scrub state starts when the reported nozzle temperature reaches
    158 °C. The temperature is published to the screen in whole degrees. The
-   case light signal is requested on entry to Scrub and to Cooled; a touch or
-   a door opening releases it (see [Case light signal](#case-light-signal)).
+   case light signal is requested on entry to Scrub and to Cooled and
+   released when the state ends (see [Case light signal](#case-light-signal)).
 4. CONFIRM on Scrub turns off the heater of head N and mounts head N + 1.
    After the last head the Calibrate state follows.
 
@@ -391,7 +391,7 @@ is not held and the run completes as without a re-check.
 - Option row: "Save anyway" / "Keep the offsets as measured."
 - Actions: CANCEL, CONFIRM. Sizes as on Prepare.
 - The case light signal is requested when the screen is entered and is
-  released on any choice, a touch or a door opening. No heater is on. There is no unattended time limit.
+  released on any choice. No heater is on. There is no unattended time limit.
 
 | Choice | Result |
 |---|---|
@@ -785,31 +785,18 @@ and Re-check states, and releases it (`_WMP_SCRUB_ATTENTION VALUE=0`) on
 CONFIRM, cancel, a failure the backend recorded and at the start of the next
 calibration attempt.
 
-While the signal is on, the first of these also releases it:
-
-- A touch anywhere on the screen, on any page. The coordinator reads the
-  display's inactive time (`lv_disp_get_inactive_time`, `0x69725c`) on every
-  GUI tick. The client counts it in its LVGL tick, which is based on
-  `gettimeofday` (`custom_tick_get`, `0x449b80`). A touch is a decrease of
-  that value since the previous GUI tick; it is taken to have happened at
-  the previous tick, and it releases the signal when the signal was
-  requested no later than that. A touch in the same GUI tick interval in
-  which the signal started does not release it. A wall-clock step back
-  smaller than the inactive time also reads as a decrease. The touch is
-  delivered as usual and may also press a control.
-- A door opening: either door switch (`gcode_button Door_button1`,
-  `Door_button2`) going from closed (`PRESSED`) to open (`RELEASED`) between
-  two fresh status snapshots. The screen projects the door state as `doors`
-  (bit n set while door n+1 is open, -1 without door state or while Klipper
-  is not ready); an unknown state in between keeps the last known one. A door
-  already open when the signal is requested does not release it, and neither
-  does a door that opens in the same status snapshot that starts the signal.
+A touch or a door opening does not release it. With `wmp_attention` the
+request is the scrub wait of the common attention alert: any screen touch
+(the screen posts `wmp/attention/ack`) or door opening or closing stops the
+alert, and the alert starts again while the prompt still waits (see
+[Attention signal](../config/README.md#attention-signal)). The screen reads a
+touch from the display's inactive time (`lv_disp_get_inactive_time`,
+`0x69725c`) on every GUI tick; the touch is delivered as usual. In the vendor
+client `lv_disp_trig_activity` is called only from `lvgl_init`, so the
+inactive time is reset only by input.
 
 The release is queued like the other scrub commands and leaves through the
-held vendor worker. The signal is not requested again in the same state; the
-next entry to the return prompt, Scrub, Cooled or Re-check requests it
-again. In the vendor client `lv_disp_trig_activity` is called only from
-`lvgl_init`, so the inactive time is reset only by input. After "Printer status was lost. Calibration stopped." or a failed
+held vendor worker. After "Printer status was lost. Calibration stopped." or a failed
 `_WMP_SCRUB_END` the backend may not have run a release; the signal then
 stays on until the next calibration attempt is admitted or Klipper restarts.
 The signal blinks
@@ -958,7 +945,8 @@ Re-check:
 Light:
 
 - Visibility of the light signal.
-- Release of the signal by a touch on another page and by a door opening.
+- A touch on another page or a door opening stops the alert without a
+  release; the alert starts again while the prompt waits.
 
 ## Vendor worker findings
 

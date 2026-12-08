@@ -103,6 +103,62 @@ int main(){
   f.calibration="result";data["calibration_attempt"]={{"state","failed"}};report_running_now(r,data,f);assert(r.badge()=="failed");
   f.calibration_shown=true;report_running_now(r,data,f);assert(r.empty());
  }
+ // Nozzle scrub: while it reports, its entry stands for the calibration run
+ // (one entry, the calibration icon). A finished scrub clears; a failed one
+ // keeps a badge until seen. The calibration run stays known as running, so
+ // its own failure after the scrub still shows.
+ {
+  RunningNow r;RunningNowFacts f;Json data={{"fresh",true},{"job",{{"state","idle"}}}};
+  f.calibration="running";report_running_now(r,data,f);assert(r.tap()=="calibration");
+  f.scrub="running";report_running_now(r,data,f);
+  assert(r.entries().size()==1&&r.tap()=="nozzle-scrub"&&r.icon()=="calibration"&&r.find("nozzle-scrub")->label=="Nozzle scrub"&&r.badge().empty());
+  f.scrub.clear();report_running_now(r,data,f);assert(r.entries().size()==1&&r.tap()=="calibration");
+  f.calibration="result";data["calibration_attempt"]={{"state","failed"}};report_running_now(r,data,f);assert(r.tap()=="calibration"&&r.badge()=="failed");
+  f.calibration_shown=true;report_running_now(r,data,f);assert(r.empty());
+ }
+ {
+  RunningNow r;RunningNowFacts f;Json data={{"fresh",true},{"job",{{"state","idle"}}}};
+  f.calibration="running";f.scrub="running";report_running_now(r,data,f);assert(r.tap()=="nozzle-scrub");
+  // The scrub stopped while it was not on screen; the worker returned with a failed result.
+  f.calibration="result";f.scrub="failed";data["calibration_attempt"]={{"state","failed"}};report_running_now(r,data,f);
+  assert(r.entries().size()==1&&r.tap()=="nozzle-scrub"&&r.badge()=="failed");
+  // Seen on screen: the badge goes; BACK ends the scrub, and the calibration result is on its page.
+  f.scrub_shown=true;report_running_now(r,data,f);assert(r.empty());
+  f.scrub.clear();f.scrub_shown=false;f.calibration_shown=true;report_running_now(r,data,f);assert(r.empty());
+  // A scrub failure never seen running raises nothing.
+  RunningNow fresh;RunningNowFacts g;g.scrub="failed";report_running_now(fresh,data,g);assert(fresh.empty());
+ }
+ // attention: running and waiting on the person. Badge priority: failed,
+ // then attention, then save. Unreported, it clears like running; a later
+ // failure of the same operation still shows.
+ {
+  RunningNow r;r.begin();r.attention("a","A","calibration");r.end();
+  assert(r.badge()=="attention"&&r.tap()=="a"&&r.icon()=="calibration"&&r.find("a")->state==RunningState::attention);
+  r.begin();r.running("a","A","calibration");r.end();assert(r.badge().empty());
+  r.begin();r.attention("a","A");r.save("s","S");r.end();assert(r.badge()=="attention");
+  r.begin();r.attention("a","A");r.save("s","S");r.running("b","B");r.end();
+  r.begin();r.attention("a","A");r.save("s","S");r.failed("b","B");r.end();assert(r.badge()=="failed");
+  r.viewed("b");assert(r.badge()=="attention");
+  r.begin();r.end();assert(r.empty());
+  r.begin();r.attention("c","C");r.end();r.begin();r.failed("c","C");r.end();assert(r.badge()=="failed");
+ }
+ // The scrub waiting on the person: its entry carries the attention badge.
+ {
+  RunningNow r;RunningNowFacts f;Json data={{"fresh",true},{"job",{{"state","idle"}}}};
+  f.calibration="running";f.scrub="attention";report_running_now(r,data,f);
+  assert(r.entries().size()==1&&r.tap()=="nozzle-scrub"&&r.badge()=="attention");
+  f.scrub="running";report_running_now(r,data,f);assert(r.badge().empty()&&r.tap()=="nozzle-scrub");
+ }
+ // covered(): an operation another entry stands for has no entry of its
+ // own but stays known as running, so its later failure still shows.
+ {
+  RunningNow r;r.begin();r.running("a","A");r.end();
+  r.begin();r.covered("a");r.end();assert(r.empty());
+  r.begin();r.failed("a","A");r.end();assert(r.badge()=="failed");
+  // A failure is not covered: it stays until viewed.
+  r.begin();r.covered("a");r.end();assert(r.badge()=="failed");
+  r.viewed("a");assert(r.empty());
+ }
  // Save calibration: pending calibration sections from configfile, on an
  // idle printer, until discarded; a changed set shows again.
  {

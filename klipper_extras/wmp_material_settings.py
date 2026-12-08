@@ -242,7 +242,7 @@ class MaterialSettings:
         if self.material._print_cancel_active():
             return refuse('The print is being cancelled. Wait for it to stop.')
         if self.material._recovery_attempt_active():
-            return refuse('Power-loss recovery is running. Wait for it to finish.')
+            return refuse('A saved print is being continued. Wait for it to finish.')
         # A completed print_stats state does not overrule pause or SD ownership.
         try:
             if self._identification_pending(now):

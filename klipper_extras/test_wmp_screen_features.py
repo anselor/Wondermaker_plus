@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Real WM feature observations without the legacy material snapshot hot path."""
 import copy
+import os
 import pytest
 from test_status_plan_cache import cached_service
 from test_wm_material import material, sequence_material, service_material
@@ -287,3 +288,324 @@ def test_paused_dock_preflight_refreshes_when_z_reference_changes(cached_service
     valid = False
     assert publish(screen, 2.5)["toolchange_pause"]["dock_rehome"]["state"] == "blocked"
     assert reads == [True, False]
+
+
+class _Material:
+    session_id = '49195ff1'
+    print_submission = {}
+
+
+def _completion_screen():
+    screen = MaterialScreen.__new__(MaterialScreen)  # completion state only
+    screen._completed_file = None
+    screen._finished_submission = None
+    screen._job_submission = None
+    screen._job_running = False
+    screen.material = _Material()
+    return screen
+
+
+def _revision(path):
+    info = os.stat(path)
+    return [info.st_dev, info.st_ino, info.st_size, *divmod(info.st_mtime_ns, 10**9)]
+
+
+def test_completed_print_reports_the_revision_bound_while_printing(tmp_path):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\nG1 X10\n')
+    os.utime(path, ns=(1700000000123456789, 1700000000123456789))
+    screen = _completion_screen()
+    with open(path, 'rb') as stream:
+        assert screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream) == {}
+        assert screen._observe_completion({'state': 'paused', 'filename': 'part.gcode'}, stream) == {}
+    summary = screen._observe_completion({'state': 'complete', 'filename': 'part.gcode',
+                                          'print_duration': 125.5, 'filament_used': 1500.}, None)
+    assert summary == {'filename': 'part.gcode', 'file_revision': _revision(path),
+                       'print_duration': 125.5, 'filament_used': 1500.}
+    assert summary['file_revision'][3:] == [1700000000, 123456789]
+    # Another file's completion carries no revision.
+    assert screen._observe_completion({'state': 'complete', 'filename': 'other.gcode'}, None) == {
+        'filename': 'other.gcode'}
+
+
+def test_completion_keeps_the_submission_until_the_stream_changes(tmp_path):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    with open(path, 'rb') as stream, open(path, 'rb') as reopened:
+        screen.bind_completed_file('part.gcode', stream, 'print_1')
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream)
+        complete = {'state': 'complete', 'filename': 'part.gcode'}
+        assert screen._observe_completion(complete, None)['submission_id'] == 'print_1'
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, reopened)
+        summary = screen._observe_completion(complete, None)
+        assert 'submission_id' not in summary and summary['file_revision'] == _revision(path)
+
+
+@pytest.mark.parametrize('state', ['standby', 'cancelled', 'error'])
+def test_a_job_that_did_not_complete_forgets_the_bound_file(tmp_path, state):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    with open(path, 'rb') as stream:
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream)
+    assert screen._observe_completion({'state': state, 'filename': 'part.gcode'}, None) == {}
+    assert screen._observe_completion({'state': 'complete', 'filename': 'part.gcode'}, None) == {
+        'filename': 'part.gcode'}
+
+
+@pytest.mark.parametrize('value', [-1, float('nan'), float('inf'), True, '60', None])
+def test_completion_values_must_be_finite_non_negative_numbers(value):
+    summary = _completion_screen()._observe_completion(
+        {'state': 'complete', 'filename': 'part.gcode', 'print_duration': value, 'filament_used': value}, None)
+    assert summary == {'filename': 'part.gcode'}
+
+
+def test_empty_or_unreadable_files_are_not_bound(tmp_path):
+    empty = tmp_path / 'empty.gcode'
+    empty.write_text('')
+    screen = _completion_screen()
+    with open(empty, 'rb') as stream:
+        screen._observe_completion({'state': 'printing', 'filename': 'empty.gcode'}, stream)
+    assert screen._completed_file is None
+    screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, object())
+    assert screen._completed_file is None
+    assert screen._observe_completion({'state': 'complete', 'filename': 'empty.gcode'}, None) == {
+        'filename': 'empty.gcode'}
+
+
+# The shape WMP_START_PRINT leaves after a screen start (live dev-preview-5).
+SCREEN_ID = 'wm-2463191007-1841178378-1'
+
+
+def _screen_started(screen, filename):
+    screen.material.print_submission = {'id': SCREEN_ID, 'session': '49195ff1',
+                                        'file': filename, 'state': 'submitted'}
+
+
+def test_a_screen_start_bound_after_dispatch_completes_with_its_submission(tmp_path):
+    """openACE opens the SD stream after WMP_START_PRINT returns, so the
+    explicit bind is skipped; the printing observation adopts the submission."""
+    path = tmp_path / 'WMP_DP5_MESH_T0_60.gcode'
+    path.write_text('G28\nG1 X10\n')
+    screen = _completion_screen()
+    _screen_started(screen, path.name)
+    with open(path, 'rb') as stream:
+        screen._observe_completion({'state': 'printing', 'filename': path.name}, stream)
+    summary = screen._observe_completion({'state': 'complete', 'filename': path.name,
+                                          'print_duration': 1796.5, 'filament_used': 836.5}, None)
+    assert summary == {'filename': path.name, 'file_revision': _revision(path),
+                       'print_duration': 1796.5, 'filament_used': 836.5, 'submission_id': SCREEN_ID}
+    # print_submission stays "submitted"; completion does not change it.
+    assert screen.material.print_submission['state'] == 'submitted'
+
+
+def test_a_reopened_stream_of_the_same_job_keeps_the_submission(tmp_path):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    _screen_started(screen, 'part.gcode')
+    with open(path, 'rb') as stream, open(path, 'rb') as reopened:
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream)
+        screen.material.print_submission = {}
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, reopened)
+    assert screen._observe_completion({'state': 'complete', 'filename': 'part.gcode'},
+                                      None)['submission_id'] == SCREEN_ID
+
+
+@pytest.mark.parametrize('end', ['complete', 'cancelled'])
+def test_a_later_start_elsewhere_of_the_same_file_has_no_submission(tmp_path, end):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    _screen_started(screen, 'part.gcode')
+    with open(path, 'rb') as stream:
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream)
+    screen._observe_completion({'state': end, 'filename': 'part.gcode'}, None)
+    # Fluidd starts the same file; the screen record still says "submitted".
+    with open(path, 'rb') as again:
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, again)
+    summary = screen._observe_completion({'state': 'complete', 'filename': 'part.gcode'}, None)
+    assert 'submission_id' not in summary and summary['file_revision'] == _revision(path)
+
+
+@pytest.mark.parametrize('change', [{'state': 'unknown'}, {'state': 'refused'}, {'file': 'other.gcode'},
+                                    {'session': 'old-session'}, {'id': None}])
+def test_only_a_dispatched_submission_of_this_file_and_session_is_adopted(tmp_path, change):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    _screen_started(screen, 'part.gcode')
+    screen.material.print_submission.update(change)
+    with open(path, 'rb') as stream:
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream)
+    assert 'submission_id' not in screen._observe_completion(
+        {'state': 'complete', 'filename': 'part.gcode'}, None)
+
+
+@pytest.mark.parametrize('end', ['cancelled', 'complete', 'error'])
+def test_a_screen_started_job_that_ends_resolves_its_submission(tmp_path, end):
+    """Live dev-preview-5: STOP during heating left print_submission
+    "submitted" with no outcome, and the screen read it as unconfirmed."""
+    path = tmp_path / 'WMP_DP5_MESH_T0_60.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    _screen_started(screen, path.name)
+    record = screen.material.print_submission
+    with open(path, 'rb') as stream:
+        screen._observe_completion({'state': 'printing', 'filename': path.name}, stream)
+    assert record['job'] == 'printing' and record['state'] == 'submitted'
+    if end == 'cancelled':
+        screen._reset_completed_file()  # virtual_sdcard:reset_file from the cancel
+    screen._observe_completion({'state': end, 'filename': path.name}, None)
+    assert record == {'id': SCREEN_ID, 'session': '49195ff1', 'file': path.name,
+                      'state': 'submitted', 'job': end}
+    screen._observe_completion({'state': 'standby', 'filename': ''}, None)
+    assert record['job'] == end
+
+
+def test_a_start_with_no_job_observed_has_no_outcome(tmp_path):
+    screen = _completion_screen()
+    _screen_started(screen, 'part.gcode')
+    for state in ('standby', 'cancelled'):
+        screen._observe_completion({'state': state, 'filename': 'part.gcode'}, None)
+    assert 'job' not in screen.material.print_submission
+
+
+# Live dev-preview-5 151a091a: WMP_DP5_TOWER_T0.gcode started from the screen
+# completed with no submission_id.
+LIVE_ID = 'wm-1033099410-3565064278-2'
+
+
+@pytest.mark.parametrize('submitted_at', ['printing', 'complete'])
+def test_a_job_seen_printing_while_the_start_is_pending_completes_with_its_submission(
+        tmp_path, caplog, submitted_at):
+    """The SD job runs (file scan, openACE start) before WMP_START_PRINT
+    returns, so the first printing observation sees print_submission still
+    "pending" and binds the stream without an id. It is adopted once the
+    record is "submitted"."""
+    path = tmp_path / 'WMP_DP5_TOWER_T0.gcode'
+    path.write_text('G28\nG1 X10\n')
+    screen = _completion_screen()
+    screen.material.session_id = '3e76ca70'
+    record = {'id': LIVE_ID, 'session': '3e76ca70', 'file': path.name, 'state': 'pending'}
+    screen.material.print_submission = record
+    screen._observe_completion({'state': 'standby', 'filename': ''}, None)
+    with open(path, 'rb') as stream:
+        printing = {'state': 'printing', 'filename': path.name}
+        screen._observe_completion(printing, stream)
+        assert screen._completed_file[3] is None
+        if submitted_at == 'printing':
+            record['state'] = 'submitted'
+            with caplog.at_level('INFO'):
+                screen._observe_completion(printing, stream)
+            assert 'adopted screen submission %s' % LIVE_ID in caplog.text
+            assert record['job'] == 'printing'
+    record['state'] = 'submitted'
+    summary = screen._observe_completion({'state': 'complete', 'filename': path.name,
+                                          'print_duration': 612.3, 'filament_used': 1695.8}, None)
+    assert summary == {'filename': path.name, 'file_revision': _revision(path),
+                       'print_duration': 612.3, 'filament_used': 1695.8, 'submission_id': LIVE_ID}
+    assert record['job'] == 'complete'
+
+
+def test_a_completion_without_a_screen_submission_is_logged_once(tmp_path, caplog):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    with open(path, 'rb') as stream:
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream)
+    with caplog.at_level('INFO'):
+        for _ in range(3):
+            assert 'submission_id' not in screen._observe_completion(
+                {'state': 'complete', 'filename': 'part.gcode'}, None)
+    assert caplog.text.count('has no screen submission') == 1
+
+
+# Live dev-preview-5 65acd15b, WMP_DP5_FAN_T0.gcode: "bound at dispatch",
+# then completion "has no screen submission ... finished=<same id>", job
+# "ended". set_current_file() leaves print_stats in standby with the new
+# filename until openACE resumes the SD job; that standby ended the job.
+FAN_ID = 'wm-353319886-3022034248-1'
+
+
+@pytest.mark.parametrize('reopen', [False, True])
+def test_a_dispatch_bound_job_keeps_its_submission_through_the_standby_before_resume(
+        tmp_path, caplog, reopen):
+    path = tmp_path / 'WMP_DP5_FAN_T0.gcode'
+    path.write_text('G28\nG1 X10\n')
+    screen = _completion_screen()
+    record = {'id': FAN_ID, 'session': '49195ff1', 'file': path.name, 'state': 'submitted'}
+    screen.material.print_submission = record
+    standby = {'state': 'standby', 'filename': path.name}
+    printing = {'state': 'printing', 'filename': path.name}
+    with open(path, 'rb') as stream, open(path, 'rb') as reopened:
+        screen.bind_completed_file(path.name, stream, FAN_ID)  # WMP_START_PRINT, at dispatch
+        for _ in range(3):
+            assert screen._observe_completion(standby, stream) == {}
+        assert record['job'] == 'printing' and screen._completed_file[3] == FAN_ID
+        screen._observe_completion(printing, stream)
+        if reopen:
+            with caplog.at_level('INFO'):
+                screen._sd_reset_file()
+            assert 'dropped by reset_file' in caplog.text
+            screen._observe_completion(printing, reopened)
+        screen._observe_completion(printing, reopened if reopen else stream)
+    summary = screen._observe_completion({'state': 'complete', 'filename': path.name,
+                                          'print_duration': 1085., 'filament_used': 900.}, None)
+    assert summary['submission_id'] == FAN_ID and summary['file_revision'] == _revision(path)
+    assert record['job'] == 'complete'
+    # A later start of the same file elsewhere does not inherit the id.
+    screen._observe_completion({'state': 'standby', 'filename': path.name}, None)
+    with open(path, 'rb') as again:
+        screen._observe_completion(printing, again)
+    later = screen._observe_completion({'state': 'complete', 'filename': path.name}, None)
+    assert 'submission_id' not in later and record['job'] == 'complete'
+
+
+def test_a_running_job_that_returns_to_standby_ends(tmp_path):
+    path = tmp_path / 'part.gcode'
+    path.write_text('G28\n')
+    screen = _completion_screen()
+    _screen_started(screen, 'part.gcode')
+    with open(path, 'rb') as stream:
+        screen.bind_completed_file('part.gcode', stream, SCREEN_ID)
+        screen._observe_completion({'state': 'printing', 'filename': 'part.gcode'}, stream)
+    screen._observe_completion({'state': 'standby', 'filename': 'part.gcode'}, None)
+    assert screen.material.print_submission['job'] == 'ended'
+
+
+def test_preload_is_a_live_screen_field(cached_service):
+    """AUTO-PRELOAD: the subscription carries the same dict as wm_material.preload."""
+    import wmp_preload
+    m, objects, values, plans=cached_service
+    screen=MaterialScreen(m)
+    assert publish(screen, 2.)['preload']==wmp_preload.status_of(m)
+    held={'enabled': True, 'protocol': 1, 'revision': 3, 'holding': True,
+          'heads': [{'head': 'h1', 'state': 'gripped', 'error': '', 'since': 1.0, 'fed': False}],
+          'load': wmp_preload.idle_load()}
+    m._preload=type('Held', (), {'status': lambda self: copy.deepcopy(held)})()
+    assert publish(screen, 2.25)['preload']==held
+
+
+def test_attention_is_a_live_screen_field(cached_service):
+    """ATTENTION-ALERTS: the screen sees when to send wmp/attention/ack on a touch."""
+    from types import SimpleNamespace
+    import wmp_attention
+    m, objects, values, plans=cached_service
+    screen=MaterialScreen(m)
+    assert publish(screen, 2.)['attention']=={'active': False, 'owners': [], 'waits': [], 'shake': False}
+    alert={'active': True, 'owners': ['filament:h2'], 'waits': ['filament:h2'], 'shake': True}
+    objects['wmp_attention']=SimpleNamespace(get_status=lambda now: dict(alert))
+    assert publish(screen, 2.25)['attention']==alert
+
+
+@pytest.mark.parametrize('enabled,usable', [(True, True), (True, False), (False, True)])
+def test_case_light_field_carries_the_attention_setting(cached_service, enabled, usable):
+    """The screen's "Flash the case light" row reads it from the subscribed feed."""
+    from types import SimpleNamespace
+    m, objects, values, plans=cached_service
+    objects['wmp_case_light']=SimpleNamespace(enabled=True, attention_enabled=enabled, attention_usable=usable)
+    screen=MaterialScreen(m)
+    assert publish(screen, 2.)['case_light']=={'enabled': True, 'policy_version': 2,
+                                               'attention_enabled': enabled and usable}

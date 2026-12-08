@@ -129,3 +129,95 @@ def test_real_fault_during_a_calibration_cancel_is_an_error(dispatch):
     with pytest.raises(dispatch.gcode.error):
         dispatch.gcode.run_script('START_PRINT')
     assert dispatch.out.count('!! Probe triggered prior to movement') == 2
+
+
+def openace_quiet(gcode):
+    """openACE int-10's wrapper (klipper/extras/openace.py _quiet_requested_stop)."""
+    original = gcode._respond_error
+    def respond_error(msg, *args, **kwargs):
+        if str(msg).strip() == "openace: stopped":
+            return
+        return original(msg, *args, **kwargs)
+    respond_error._openace_quiet = True
+    gcode._respond_error = respond_error
+
+
+def test_requested_cancel_is_quiet_when_openace_wrapped_the_dispatcher_first(tmp_path):
+    """2026-12-06 on the printer: openACE's respond_error(msg, *args, **kwargs)
+    was installed first, the old one-parameter check skipped WM+'s wrapper, and
+    a screen Stop while heating showed "!!" twice and a red-X notification."""
+    if not VENDOR.is_file():
+        pytest.skip('vendor 1.1.13 gcode.py not extracted')
+    spec = importlib.util.spec_from_file_location('quiet_cancel_vendor_gcode_oa', VENDOR)
+    vendor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vendor)
+    import contextlib
+    gcode = vendor.GCodeDispatch.__new__(vendor.GCodeDispatch)
+    out = []
+    gcode.printer = NS(quick_stop_flag=False, send_event=lambda name: None,
+                       invoke_shutdown=lambda message: pytest.fail(message))
+    gcode.output_callbacks, gcode.is_fileinput, gcode.gcode_handlers = [out.append], False, {}
+    gcode.mutex = contextlib.nullcontext()
+    openace_quiet(gcode)
+    material = NS(printer=NS(lookup_object=lambda name, default=None: gcode if name == 'gcode' else default),
+                  stop_requested=lambda: {'scope': 'print', 'cancel_id': 'c1'})
+    StopPoints(material)._install_quiet_stop_errors()
+    def heat(command):
+        raise gcode.error('Print cancellation requested; stopped while heating Head 1')
+    gcode.gcode_handlers['M109'] = heat
+    gcode.gcode_handlers['START_PRINT'] = lambda command: gcode.run_script_from_command('M109 S220')
+    with pytest.raises(gcode.error):
+        gcode.run_script('START_PRINT')
+    assert out == ['// Print cancelled while heating Head 1']
+    assert not any(line.startswith('!!') for line in out)
+
+
+def test_cancel_binding_retired_during_the_unwind_is_still_quiet(dispatch):
+    """The stop text was raised for a requested cancel (armed at the raise);
+    the cancel binding is gone by the time the dispatcher reports it."""
+    stops = dispatch.stops
+    message = stops._arm('Print cancellation requested; stopped while heating Head 3')
+    dispatch.heat.message = message
+    dispatch.cancel['live'] = False
+    with pytest.raises(dispatch.gcode.error):
+        dispatch.gcode.run_script('START_PRINT')
+    assert dispatch.out == ['// Print cancelled while heating Head 3']
+
+
+def test_openace_wrapping_ours_afterwards_keeps_both_quiet():
+    """openACE's wrapper installed after ours calls ours with (msg, *args, **kwargs)."""
+    if not VENDOR.is_file():
+        pytest.skip('vendor 1.1.13 gcode.py not extracted')
+    spec = importlib.util.spec_from_file_location('quiet_cancel_vendor_gcode_oa2', VENDOR)
+    vendor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vendor)
+    import contextlib
+    gcode = vendor.GCodeDispatch.__new__(vendor.GCodeDispatch)
+    out = []
+    gcode.printer = NS(quick_stop_flag=False, send_event=lambda name: None,
+                       invoke_shutdown=lambda message: pytest.fail(message))
+    gcode.output_callbacks, gcode.is_fileinput, gcode.gcode_handlers = [out.append], False, {}
+    gcode.mutex = contextlib.nullcontext()
+    material = NS(printer=NS(lookup_object=lambda name, default=None: gcode if name == 'gcode' else default),
+                  stop_requested=lambda: {'scope': 'print', 'cancel_id': 'c1'})
+    StopPoints(material)._install_quiet_stop_errors()
+    ours = gcode._respond_error
+    openace_quiet(gcode)
+    assert gcode._respond_error is not ours
+    messages = iter(['Print cancellation requested; stopped while heating Head 1', 'openace: stopped',
+                     'Heater extruder not heating at expected rate'])
+    def fail(command):
+        raise gcode.error(fail.message)
+    gcode.gcode_handlers['M109'] = fail
+    gcode.gcode_handlers['START_PRINT'] = lambda command: gcode.run_script_from_command('M109 S220')
+    for message in messages:
+        fail.message = message
+        with pytest.raises(gcode.error):
+            gcode.run_script('START_PRINT')
+    # Ours: one plain cancel line. Theirs: "openace: stopped" dropped. A real fault: "!!" per level.
+    assert out == ['// Print cancelled while heating Head 1',
+                   '!! Heater extruder not heating at expected rate',
+                   '!! Heater extruder not heating at expected rate']
+    # The dispatcher-style extra arguments reach the vendor method through both wrappers.
+    gcode._respond_error('plain fault', )
+    assert out[-1] == '!! plain fault'

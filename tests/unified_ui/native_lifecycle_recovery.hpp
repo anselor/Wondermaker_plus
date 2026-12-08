@@ -98,10 +98,10 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
     if(l->text=="BACK")back=b;
     assert(l->text!="DISCARD"&&l->text!="REVIEW");
    }
-   for(const auto&n:fake::nodes)if(n->live&&n->text=="PLR could not start.\nReview refused")reason=true;
+   for(const auto&n:fake::nodes)if(n->live&&n->text=="Recovery could not start.\nReview refused")reason=true;
    std::this_thread::yield();
   });
-  assert(back&&reason&&stop.posts==0&&root->children.front()->text=="Power Loss Recovery (PLR)");
+  assert(back&&reason&&stop.posts==0&&root->children.front()->text=="Saved print"&&root->children.front()->font_address==MyriadPro_Bold_24);
   root=fake::top->children.back();fake::del(root);assert(!r.active());
   clock.now+=1000;status.on_get=[](const std::string&){throw std::runtime_error("Disconnected");};
   r.worker_step(clock.now);assert(!r.select_recovery(1,"other.gcode","plr_dataB.ini",std::string(16,'a'),std::string(16,'b')));
@@ -194,18 +194,18 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
    auto&current=wire.extra_status["wm_material"]["recovery_attempt"];
    current["state"]="complete";current["continuation"]={{"state",transition.first}};
    clock.now+=1000;r.worker_step(clock.now);r.gui_step();
-   bool shown=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find(transition.second=="unknown"?"PLR stopped.":transition.second=="paused"?"Print paused.":transition.second=="printing"?"Print resumed.":"Power Loss Recovery in progress...")!=std::string::npos)shown=true;
+   bool shown=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find(transition.second=="unknown"?"Recovery stopped.":transition.second=="paused"?"Print paused.":transition.second=="printing"?"Print resumed.":"Power Loss Recovery in progress...")!=std::string::npos)shown=true;
    assert(shown&&fake::nodes.size()==count&&posts==0);
   }
   clock.now+=1000;wire.extra_status["wm_material"]["recovery_attempt"]["state"]="abandoned";
   r.worker_step(clock.now);r.gui_step();assert(r.active()&&posts==0&&!caption("DISCARD"));
-  bool abandoned=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Saved PLR discarded.")!=std::string::npos)abandoned=true;assert(abandoned);
+  bool abandoned=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Saved print discarded.")!=std::string::npos)abandoned=true;assert(abandoned);
   // A delayed pre-resolution snapshot must not restore DISCARD or replace the
   // terminal result for the same restored attempt and backend session.
   clock.now+=1000;wire.extra_status["wm_material"]["recovery_attempt"]=attempt;
   r.worker_step(clock.now);r.gui_step();
   assert(!caption("DISCARD")&&posts==0&&fake::nodes.size()==count);
-  abandoned=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Saved PLR discarded.")!=std::string::npos)abandoned=true;assert(abandoned);
+  abandoned=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Saved print discarded.")!=std::string::npos)abandoned=true;assert(abandoned);
   // A new backend session is a new review context, not frozen old authority.
   clock.now+=1000;wire.extra_status["wm_material"]["session_id"]="newer";
   r.worker_step(clock.now);r.gui_step(); // new session is rediscovered within this poll
@@ -265,7 +265,11 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
    assert(r.request_native_discard([&]{++dismissed;}));assert(r.native_discard_active());}
   r.worker_step(clock.now);r.gui_step();assert(r.active()&&control.commands==0&&control.reviews<=1);
   auto*root=fake::top->children.back();auto count=fake::nodes.size();
-  auto caption=[&](const std::string&text){for(auto*b:root->children)if(!(b->flags&1))for(auto*l:b->children)if(l->text==text)return b;return static_cast<fake::Node*>(nullptr);};
+  // Full page: actions on the root. Compact dialog: on the card inside the blocker.
+  auto caption=[&](const std::string&text){
+   for(auto*parent:{root,root->children.empty()?root:root->children.front()})
+    for(auto*b:parent->children)if(!(b->flags&1))for(auto*l:b->children)if(l->text==text)return b;
+   return static_cast<fake::Node*>(nullptr);};
   assert(!caption("REVIEW"));
   if(!native_cancel){
    assert(caption("BACK")&&!caption("DISCARD")&&control.reviews==0&&control.commands==0);
@@ -326,9 +330,10 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   Json offer={{"id","saved-print"},{"saved_print_offer",true},{"retirement_mode",true},
               {"fresh",true},{"can_continue",true},{"file","part.gcode"},{"message","part.gcode"}};
   assert(panel.open(parent,offer));
-  auto*root=parent->children.back();
+  // The compact dialog: a FormPage card on a transparent blocker.
+  auto*card=parent->children.back()->children.front();
   fake::Node* go=nullptr;
-  for(auto*button:root->children)for(auto*label:button->children)
+  for(auto*button:card->children)for(auto*label:button->children)
    if(label->text=="CONTINUE")go=button;
   assert(go&&!(go->flags&1));
   fake::send(go,7);
@@ -345,24 +350,27 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   Json result={{"id","invalid-record"},{"fresh",true},{"state","review"},{"retirement_mode",true},
                {"retirement",{{"available",true}}}};
   assert(panel.open(parent,result));auto*root=parent->children.back();const auto count=fake::nodes.size();
-  auto caption=[&](const std::string&text){for(auto*b:root->children)if(!(b->flags&1))for(auto*l:b->children)if(l->text==text)return b;return static_cast<fake::Node*>(nullptr);};
-  auto*card=root->children.front();auto*title=root->children.at(1);assert(title->text=="Discard PLR");
-  assert(root->w==800&&root->h==480&&(root->flags&2));
-  assert(card->w==704&&card->h==260&&card->x==48&&card->y==110);
-  assert(caption("CLOSE")->w==160&&caption("CLOSE")->h==56);
+  // A transparent blocker holding the FormPage card: title, rule, body and
+  // the bottom ActionBar (STOP, CLOSE, REVIEW right to left, 160x56).
+  auto*card=root->children.front();auto*title=card->children.front();assert(title->text=="Discard saved print");
+  auto caption=[&](const std::string&text){for(auto*b:card->children)if(!(b->flags&1))for(auto*l:b->children)if(l->text==text)return b;return static_cast<fake::Node*>(nullptr);};
+  assert(root->w==800&&root->h==480&&(root->flags&2)&&root->children.size()==1);
+  assert(card->w==704&&card->h==260&&card->x==48&&card->y==110&&card->background_opacity==255);
+  assert(title->x==16&&title->y==8&&title->w==704-32&&title->h==36);
+  assert(caption("CLOSE")->w==160&&caption("CLOSE")->h==56&&caption("CLOSE")->x==704-360&&caption("CLOSE")->y==260-72);
   auto*large_caption=caption("CLOSE")->children.front();
-  assert(large_caption->font_address==MyriadPro_Bold_24&&large_caption->h==40);
-  assert(title->font_address==MyriadPro_Regular_22&&root->background_opacity==0);
-  assert(caption("CLOSE")->y+56<=card->y+card->h);
+  assert(large_caption->font_address==MyriadPro_Bold_24&&large_caption->h==40&&large_caption->w==148&&large_caption->x==6&&large_caption->y==8);
+  assert(title->font_address==MyriadPro_Bold_24&&root->background_opacity==0);
+  assert(caption("CLOSE")->y+56<=card->h);
   auto stage_colour=[&](const std::string&text){
-   for(const auto&node:fake::nodes)if(node->live&&!(node->flags&1)&&node->text==text)return node->text_color;
+   for(const auto&node:fake::nodes)if(node->live&&&*node!=title&&!(node->flags&1)&&node->text==text)return node->text_color;
    return std::uint32_t(0);
   };
   assert(stage_colour("Checking saved print...")!=0U); // Current summary, not a numbered stage.
-  assert(stage_colour("Discard saved PLR")==0U);
+  assert(stage_colour("Discard saved print")==0U);
   assert(stage_colour("Verify archived result")==0U);
-  result["retirement_mode"]=false;panel.update(result);assert(title->text=="Power Loss Recovery (PLR)");
-  result["retirement_mode"]=true;panel.update(result);assert(title->text=="Discard PLR"&&fake::nodes.size()==count);
+  result["retirement_mode"]=false;panel.update(result);assert(title->text=="Saved print");
+  result["retirement_mode"]=true;panel.update(result);assert(title->text=="Discard saved print"&&fake::nodes.size()==count);
   result["retirement_previous"]=true;panel.update(result);assert(!caption("RESULT")&&!caption("REVIEW"));
   assert(results==0&&reviews==0&&confirms==0&&refreshes==0);
   result["retirement_previous"]=false;panel.update(result);
@@ -371,13 +379,13 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
                          {"message","Discard recovery for this saved print?"}};
   panel.update(result);panel.update(result);assert(fake::nodes.size()==count&&confirms==0);
   result["state"]="refused";result["message"]="Checkpoint hash changed: selected A does not match.";
-  panel.update(result);assert(title->text=="Power Loss Recovery (PLR)"&&caption("DISCARD")&&caption("CLOSE")&&!caption("CANCEL"));
+  panel.update(result);assert(title->text=="Saved print"&&caption("DISCARD")&&caption("CLOSE")&&!caption("CANCEL"));
   bool refusal_visible=false;for(const auto&node:fake::nodes)if(node->live&&node->text.find("Checkpoint hash changed: selected A does not match.")!=std::string::npos)refusal_visible=true;
   assert(refusal_visible&&confirms==0);
   result["state"]="review";result.erase("message");panel.update(result);
   auto*action=caption("DISCARD");assert(action&&caption("CANCEL"));
   assert(stage_colour("Checking saved print...")==0U);
-  assert(stage_colour("Discard saved PLR")==0U);
+  assert(stage_colour("Discard saved print")==0U);
   result["retirement"]["available"]=false;panel.update(result);fake::send(action,7);assert(confirms==0);
   result["retirement"]["available"]=true;panel.update(result);fake::send(action,7);fake::send(action,7);assert(confirms==1);
   result["retirement"]["state"]="unknown";panel.update(result);assert(!caption("REFRESH"));
@@ -385,7 +393,7 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   assert(refreshes==0&&confirms==1);
   result["message"]="Closing this review keeps the saved print.";
   result["retirement"]["state"]="complete";panel.update(result);assert(action->state&128);
-  for(const auto*name:{"Checking saved print...","Discard saved PLR","Verify archived result"})
+  for(const auto*name:{"Checking saved print...","Discard saved print","Verify archived result"})
    assert(stage_colour(name)==0U);
   for(const auto&node:fake::nodes)if(node->live)assert(node->text.find("Closing this review keeps the saved print.")==std::string::npos);
   fake::send(action,7);assert(confirms==1&&refreshes==0);
@@ -407,6 +415,8 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   status.extra_status["print_stats"]={{"filename","cancel.gcode"},{"state","paused"}};
   r.worker_step(clock.now);assert(r.route_print_cancel());assert(!r.active());r.gui_step();assert(r.active());
   auto*root=fake::top->children.back();const auto count=fake::nodes.size();assert(r.route_print_cancel());r.gui_step();assert(fake::nodes.size()==count);
+  {std::function<fake::Node*(fake::Node*)>find=[&](fake::Node*n)->fake::Node*{if(n->text=="Cancel print")return n;for(auto*c:n->children)if(auto*f=find(c))return f;return nullptr;};
+   auto*title=find(root);assert(title&&title->font_address==MyriadPro_Bold_24);}
   test_wait([&]{return control.posts.load()>=1;});
   assert(control.posts==1);
   fake::Node*close=nullptr;for(auto*b:root->children)for(auto*l:b->children)if(l->text=="CLOSE")close=b;
@@ -576,10 +586,10 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   Json result={{"id","terminal-history"},{"state","complete"},{"fresh",true}};
   assert(panel.open(parent,result));auto*root=parent->children.back();
   auto contains=[&](const std::string&value){for(const auto&n:fake::nodes)if(n->live&&n->text==value)return true;return false;};
-  assert(contains("PLR complete."));
-  result["fresh"]=false;panel.update(result);assert(contains("PLR complete."));
+  assert(contains("Recovery complete."));
+  result["fresh"]=false;panel.update(result);assert(contains("Recovery complete."));
   assert(!contains("Waiting for printer status..."));
-  result["state"]="abandoned";panel.update(result);assert(contains("Saved PLR discarded."));
+  result["state"]="abandoned";panel.update(result);assert(contains("Saved print discarded."));
   result["retirement_mode"]=true;result["retirement"]={{"state","complete"},{"available",false}};
   panel.update(result);assert(contains("Saved print discarded."));
   result.erase("retirement_mode");result.erase("retirement");
@@ -602,7 +612,7 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   auto*step=find("1. Check saved print");assert(step&&step->text_color==0xffff6600U);
   const auto count=fake::nodes.size();step->parent->scroll=30;
   result["state"]="refused";result["message"]="Saved format lacks required coordinates";panel.update(result);
-  assert((step->flags&1)&&find("PLR could not start.\nSaved format lacks required coordinates"));
+  assert((step->flags&1)&&find("Recovery could not start.\nSaved format lacks required coordinates"));
   assert(fake::nodes.size()==count&&step->parent->scroll==30);
   result["state"]="pending";result["review"]=Json::object();panel.update(result);
   assert(find("1. Check saved print")==step&&step->text_color==0xff888888U);
@@ -739,6 +749,28 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
    const auto manual=openace_filament_progress_view(data,"current","h1",false);
    assert(manual["heading"]==motion.second&&manual["steps"].size()==1);
   }
+  // step_message: openACE's running sentence is the step line, with no
+  // wording or attempt count of the screen's own beside it.
+  data["openace_progress"]["operation"]["detail"]="repush";
+  data["openace_progress"]["operation"]["message"]="Pushing B1 again";
+  data["openace_progress"]["operation"]["step"]="repush";
+  {
+   // An openACE without the step_message feature: the message stays the
+   // instruction, beside the motion wording and the attempt count.
+   const auto manual=openace_filament_progress_view(data,"current","h1",false);
+   assert(manual["heading"]=="Retrying filament feed"&&manual["instruction"]=="Pushing B1 again"&&!manual.contains("step_message"));
+   assert(print_preparation_view(data)["instruction"]=="Retrying filament feed · Attempt 2 of 5");
+  }
+  data["openace_step_message"]=true;
+  {
+   const auto manual=openace_filament_progress_view(data,"current","h1",false);
+   assert(manual["heading"]=="Pushing B1 again"&&manual["instruction"]=="");
+   assert(print_preparation_view(data)["instruction"]=="Pushing B1 again");
+  }
+  data["openace_progress"]["operation"]["message"]="";
+  data["openace_progress"]["operation"].erase("step");
+  data["openace_progress"]["operation"].erase("detail");
+  assert(openace_filament_progress_view(data,"current","h1",false).value("heading","")=="");
   data["openace_progress"]["operation"]["result"]="complete";
   assert(openace_motion_detail(data["openace_progress"]["operation"]).empty());
   data["print_preparation"]["phase"]="nozzle";
@@ -787,6 +819,32 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   ace["openace_progress"]["operation"]["attempt"]=2;
   ace["openace_progress"]["operation"]["of"]=5;
   assert(openace_home_operation_caption(ace)=="Changing filament: retrying filament feed (attempt 2/5)");
+  // openACE with step messages: the running message names the step, not the
+  // purge phase; older openACE keeps the phase wording.
+  ace["openace_progress"]["operation"]={{"kind","select"},{"result",nullptr},{"message","Pushing A2 to the nozzle of Head 2"},
+   {"phases",Json::array({{{"key","purge"},{"state","active"}}})}};
+  assert(openace_home_operation_caption(ace)=="Changing filament: purging");
+  ace["openace_step_message"]=true;
+  assert(openace_home_operation_caption(ace)=="Changing filament: pushing A2 to the nozzle of Head 2");
+  {const auto view=openace_operation_progress_view(ace["openace_progress"]["operation"],true);
+   assert(view["steps"].size()==1&&view["steps"][0]["label"]=="Push and purge"&&view["heading"]=="Pushing A2 to the nozzle of Head 2");
+   const auto older=openace_operation_progress_view(ace["openace_progress"]["operation"],false);
+   assert(older["steps"][0]["label"]=="Purge nozzle");}
+  ace["openace_progress"]["operation"]["result"]="ok";
+  assert(openace_home_operation_caption(ace)!="Changing filament: pushing A2 to the nozzle of Head 2");
+  // openACE int-18 free_tail is a step (operation.step), not a phase: with
+  // step messages its sentence is the step line in the activity view and on
+  // the Home resuming line.
+  {auto tail=ace;
+   tail["openace_progress"]["operation"]={{"kind","select"},{"result",nullptr},{"step","free_tail"},{"message","Freeing the end of the A1 spool"},
+    {"phases",Json::array({{{"key","feed"},{"state","active"}}})}};
+   const auto view=openace_operation_progress_view(tail["openace_progress"]["operation"],true);
+   assert(view["heading"]=="Freeing the end of the A1 spool"&&view.value("step_message",false));
+   for(const auto&row:view["steps"])assert(row.value("label","").find("free")==std::string::npos);
+   assert(openace_home_operation_caption(tail)=="Changing filament: freeing the end of the A1 spool");
+   tail["job"]["state"]="paused";tail["openace_resuming"]="filament";
+   assert(openace_home_operation_caption(tail)=="Resuming: freeing the end of the A1 spool");}
+  ace.erase("openace_step_message");
   ace.erase("openace_progress");
   ace["print_preparation"]={{"active",true},{"phase","bed"},{"temperatures",{{"bed",{{"actual",41.},{"target",35.}}}}}};
   assert(openace_home_operation_caption(ace)=="Cooling bed: 41 / 35 C");
@@ -880,6 +938,9 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   assert(card->w<=560&&card->h<=280&&card->x==(fake::screen->w-card->w)/2&&card->y==(fake::screen->h-card->h)/2);
   assert(overlay->w==fake::screen->w&&overlay->h==fake::screen->h&&(overlay->flags&2)&&overlay->background_opacity==0);
   assert(title()->font_address==MyriadPro_Regular_22&&button("LOAD")->children[0]->font_address==MyriadPro_Bold_24&&button("LOAD")->children[0]->h==40);
+  overlay_box(button("LOAD"),16,card->h-72,card->w/2-24,56);overlay_box(button("CANCEL"),card->w/2+8,card->h-72,card->w/2-24,56);
+  overlay_box(title(),16,16,card->w-32,36);
+  for(auto*n:card->children)for(auto*l:n->children)if(l->text.find("The print is paused.")==0){overlay_box(n,16,58,card->w-32,card->h-146);assert((n->flags&16)&&l->w==card->w-40&&l->label_long_mode==0);}
   const auto count=fake::nodes.size();prompt.update(paused);assert(fake::nodes.size()==count);
   auto*retained=button("LOAD");auto stale=paused;stale["fresh"]=false;prompt.update(stale);
   assert(title()&&button("LOAD")==retained&&(retained->state&128)&&fake::nodes.size()==count);
@@ -911,7 +972,7 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
    }
   }
   prompt.update(paused);assert(title());auto*old=button("LOAD");
-  auto*previous=fake::screen;fake::screen=fake::make(nullptr);fake::send(old,7);assert(reviews==1&&!title());fake::screen=previous;
+  auto*previous=fake::screen;fake::screen=fake::make(nullptr);fake::send(old,7);assert(reviews==1&&title());prompt.update(paused);assert(!title());fake::screen=previous;
   prompt.close();
   unsigned resumes=0;prompt.resume=[&]{++resumes;return true;};
   auto ace=paused;ace["owner"]="openace";
@@ -937,6 +998,81 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   assert(visible("RESUME")&&visible("Check the ACE unit."));
   prompt.close();
  }
+ // Hand-fed M600: LOAD or UNLOAD from the head's live state beside RESUME,
+ // no review step.
+ {
+  fake::DeferredSizes deferred_layout;
+  StockPausePrompt prompt;unsigned loads=0,unloads=0,resumes=0,selected=99;
+  prompt.review=[&](unsigned head){++loads;selected=head;};
+  prompt.unload=[&](unsigned head){++unloads;selected=head;};
+  bool accept=true;prompt.resume=[&]{++resumes;return accept;};
+  auto paused=data;paused["fresh"]=true;paused["owner"]="standalone";paused["session"]="m600-session";
+  paused["job"]={{"state","paused"}};paused["filament_operation"]=Json::object();paused["toolhead_operation"]=Json::object();
+  paused["heads"]=Json::array({{{"id","h2"},{"loaded",{{"state","loaded"}}}}});
+  paused["paused_filament"]={{"available",true},{"head","h2"},{"serviced",false},{"filament_change",true},
+   {"declared_filament",{{"id",7},{"file_tool",2},{"material","PLA"},{"color","#112233"},{"name","Galaxy Black"}}},
+   {"declaration_note",""},
+   {"origin",{{"head","h2"},{"session","m600-session"},{"id",std::string(32,'a')},{"file_position",80}}}};
+  auto live=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->text==text)return n.get();return static_cast<fake::Node*>(nullptr);};
+  auto title=[&]{return live("Filament change for Head 3");};
+  auto button=[&](const std::string&caption){auto*t=title();if(!t)return static_cast<fake::Node*>(nullptr);for(auto*b:t->parent->children)for(auto*l:b->children)if(l->live&&l->text==caption)return b;return static_cast<fake::Node*>(nullptr);};
+  const std::string unload_text="Unload this head, then load the new filament. Use Resume when ready.";
+  const std::string load_text="Load the new filament into this head, then use Resume when ready.";
+  prompt.update(paused);
+  assert(title()&&button("UNLOAD")&&button("RESUME")&&button("CANCEL")&&!button("LOAD")&&!live("Filament needed - Head 3"));
+  assert(live("Galaxy Black (PLA) #112233\n"+unload_text));
+  // The alert keeps the whole screen; three 56 px actions in one row inside the card.
+  auto*card=title()->parent;auto*overlay=card->parent;assert(overlay->w==fake::screen->w&&overlay->h==fake::screen->h);
+  {
+   const int third=(card->w-48)/3;
+   overlay_box(button("UNLOAD"),16,card->h-72,third,56);overlay_box(button("RESUME"),24+third,card->h-72,third,56);
+   overlay_box(button("CANCEL"),32+2*third,card->h-72,third,56);
+   assert(third>=120&&32+3*third<=card->w-16);
+   assert(button("RESUME")->children[0]->font_address==MyriadPro_Bold_24);
+  }
+  // RESUME: one tap sends one resume; a refusal keeps the card; stale status sends nothing.
+  accept=false;fake::send(button("RESUME"),7);assert(resumes==1&&title()&&button("RESUME"));
+  auto stale=paused;stale["fresh"]=false;prompt.update(stale);
+  assert(button("RESUME")->state&128);fake::send(button("RESUME"),7);assert(resumes==1&&title());
+  prompt.update(paused);assert(!(button("RESUME")->state&128));
+  accept=true;fake::send(button("RESUME"),7);assert(resumes==2&&!title()&&loads==0&&unloads==0);
+  prompt.update(paused);assert(!title());
+  paused["paused_filament"]["origin"]["id"]=std::string(32,'c');resumes=0;
+  prompt.update(paused);assert(title()&&button("UNLOAD"));
+  paused["paused_filament"]["declaration_note"]="Slicer filament not read: Invalid M600 filament IDs.";
+  prompt.update(paused);
+  assert(live("Galaxy Black (PLA) #112233\nSlicer filament not read: Invalid M600 filament IDs.\n"+unload_text));
+  // UNLOAD goes straight to the Unload page for the head; no review prompt follows.
+  fake::send(button("UNLOAD"),7);assert(!title()&&unloads==1&&loads==0&&resumes==0&&selected==2);
+  prompt.update(paused);assert(!title());
+  // The live state decides the action: an empty head after the unload offers LOAD.
+  paused["heads"][0]["loaded"]["state"]="empty";paused["paused_filament"]["serviced"]=true;
+  paused["paused_filament"]["declared_filament"].erase("name");paused["paused_filament"]["declaration_note"]="";
+  prompt.update(paused);
+  assert(title()&&button("LOAD")&&button("RESUME")&&button("CANCEL")&&!button("UNLOAD")&&live("PLA #112233\n"+load_text));
+  fake::send(button("LOAD"),7);assert(!title()&&loads==1&&unloads==1&&resumes==0&&selected==2);
+  // Loaded after the service: the prompt stays away so the stock Resume is reachable.
+  paused["heads"][0]["loaded"]["state"]="loaded";prompt.update(paused);assert(!title());
+  // Without a declaration or note only the guidance shows.
+  paused["paused_filament"]["serviced"]=false;paused["paused_filament"]["declared_filament"]=nullptr;
+  paused["paused_filament"]["origin"]["id"]=std::string(32,'b');
+  prompt.update(paused);assert(title()&&button("UNLOAD")&&live(unload_text));
+  // Unknown filament state shows nothing; operations in flight hide the prompt.
+  paused["heads"][0]["loaded"]["state"]="unknown";prompt.update(paused);assert(!title());
+  paused["heads"][0]["loaded"]["state"]="empty";paused["filament_operation"]={{"state","running"}};prompt.update(paused);assert(!title());
+  paused["filament_operation"]=Json::object();prompt.update(paused);assert(title()&&button("LOAD"));
+  // Not a filament change: the original prompt, title and LOAD-only eligibility.
+  paused["paused_filament"]["filament_change"]=false;prompt.update(paused);
+  assert(!title()&&live("Filament needed - Head 3")&&live("The print is paused. Load filament into this head, then use Resume when ready."));
+  {auto*t=live("Filament needed - Head 3");bool resume_shown=false;for(auto*b:t->parent->children)for(auto*l:b->children)if(l->live&&l->text=="RESUME")resume_shown=true;assert(!resume_shown);}
+  paused["heads"][0]["loaded"]["state"]="loaded";prompt.update(paused);assert(!live("Filament needed - Head 3"));
+  prompt.close();assert(resumes==0);
+  // The helper reads only a live standalone M600 pause for its own head.
+  paused["paused_filament"]["filament_change"]=true;
+  paused["paused_filament"]["declared_filament"]={{"id",7},{"file_tool",2},{"material","PETG"},{"color","#abcdef"}};
+  assert(declared_filament_line(paused,"h2")=="PETG #abcdef"&&declared_filament_line(paused,"h1").empty());
+  paused["paused_filament"]["filament_change"]=false;assert(declared_filament_line(paused,"h2").empty());
+ }
  // Progressive enhancement follows definitive ownership only on the visible page.
  {
   setenv("WMP_RELEASE_IDENTITY","r4@12345678",1);
@@ -947,6 +1083,10 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   supported_mapping["owner"]="openace";
   assert(StockDiagnostics::describe(supported_mapping).find("Filament system: openACE")!=std::string::npos);
   assert(StockDiagnostics::describe(supported_mapping).find("Version: r4@12345678")==0);
+  assert(StockDiagnostics::describe(supported_mapping).find("openACE settings")==std::string::npos);
+  supported_mapping["openace_config_notice"]={{"message","openACE ignored 1 setting; see the list."},{"detail","feed_retries is not used by this version."}};
+  assert(StockDiagnostics::describe(supported_mapping).find("openACE settings: openACE ignored 1 setting; see the list.\nfeed_retries is not used by this version.")!=std::string::npos);
+  supported_mapping.erase("openace_config_notice");
   for(const auto*internal:{"ms ago","Advertised","Supported","Deferred","/tmp/"})
    assert(StockDiagnostics::describe(supported_mapping).find(internal)==std::string::npos);
   setenv("WMP_RELEASE_IDENTITY","r5@0123456789abcdef0123",1);
@@ -962,6 +1102,9 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   auto find=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->text==text)for(auto*p=n->parent;p;p=p->parent)if(p==content)return n->parent;return static_cast<fake::Node*>(nullptr);};
   auto*entry=find("WonderMaker+");assert(entry&&entry->parent==list&&entry->y==0&&entry->h==56&&stock_label->live);
   assert(find("r4@12345678")==entry);
+  // A SettingsRow: title, value, chevron and separator, none of which takes the tap.
+  assert(entry->children.size()==4&&entry->children[2]->kind=="line"&&entry->children[3]->h==1);
+  for(auto*child:entry->children)assert(!(child->flags&2));
   assert(list->children.front()==entry);
   for(unsigned i=1;i<=6;++i)assert(list->children[i]->y==int(i)*57);
   for(auto*child:entry->children)if(child->is_label)assert(child->text_color==0xffffffffU);

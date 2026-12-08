@@ -1142,9 +1142,19 @@
       "name": "stock_warning_label",
       "address": "0x386f7f8",
       "symbol": "_ZL13warning_label"
+    },
+    {
+      "name": "auto_check_rows",
+      "address": "0x385fae0",
+      "symbol": "_ZL3btn"
     }
   ],
   "sender_returns": [
+    {
+      "name": "bed_level_send",
+      "address": "0x4b7828",
+      "call": "calibration_sender_0"
+    },
     {
       "name": "offset_home",
       "address": "0x4b7fbc",

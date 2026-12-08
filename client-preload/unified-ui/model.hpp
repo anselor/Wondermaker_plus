@@ -7,6 +7,7 @@
 #include <functional>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 #include <locale>
@@ -145,6 +146,18 @@ inline bool paused_filament_for(const Json&data,const std::string&head=""){
   pause.value("available",false)&&physical.size()==2&&physical[0]=='h'&&physical[1]>='0'&&physical[1]<='3'&&permitted&&
   origin.value("head","")==physical&&!data.value("session","").empty()&&origin.value("session","")==data.value("session","")&&
   id.size()==32&&id.find_first_not_of("0123456789abcdef")==std::string::npos;
+}
+// Hand-fed M600: the slicer's replacement for the paused head as one plain
+// line, "name (material) colour"; "" when the pause names none.
+inline std::string declared_filament_line(const Json&data,const std::string&head=""){
+ if(!paused_filament_for(data,head))return "";
+ const auto pause=data.value("paused_filament",Json::object());
+ const auto declared=pause.value("declared_filament",Json());
+ if(!pause.value("filament_change",false)||!declared.is_object()||(!head.empty()&&pause.value("head","")!=head))return "";
+ auto text=[&](const char*key){const auto value=declared.value(key,Json());return value.is_string()?value.get<std::string>():std::string();};
+ const auto name=text("name"),material=text("material"),colour=text("color");
+ if(material.empty())return "";
+ return (name.empty()?material:name+" ("+material+")")+(colour.empty()?"":" "+colour);
 }
 inline bool paused_direct_filament_for(const Json&data,const std::string&head="",const std::string&action=""){
  if(!data.value("fresh",false)||!mode_of(data).openace()||
@@ -332,7 +345,7 @@ public:
    }
   }
   data_=std::move(snapshot);
-  if(busy()&&(operation_.value("owner","")!=data_.value("owner","")||operation_.value("session","")!=data_.value("session",""))) {operation_["state"]="unknown";operation_["allowed_actions"]=Json::array();notice_="The printer restarted. Check the result before trying again.";}
+  if(busy()&&(operation_.value("owner","")!=data_.value("owner","")||operation_.value("session","")!=data_.value("session",""))) {operation_["state"]="unknown";operation_["allowed_actions"]=Json::array();operation_["message"]="The printer restarted. Check the result before trying again.";}
   // Acknowledgement alone never clears pending work; only a matching receipt.
   if (unresolved(operation_) && data_.contains("receipts") && data_["receipts"].is_object()) {
    auto id=operation_.value("id", "");
@@ -343,7 +356,7 @@ public:
      auto result=r.value("state", "unknown");
      if(result!="pending"&&result!="partial"&&result!="unknown"&&result!="complete"&&result!="refused"&&result!="failed")result="unknown";
      operation_["state"]=result;operation_["message"]=r.value("message", "");operation_["allowed_actions"]=r.value("allowed_actions",Json::array());
-     notice_=operation_.value("action","")+" · "+result+" · "+r.value("message", "");
+     // Shown in plain words by operation_notice(), for its own file only.
     }
    }
   }
@@ -365,8 +378,8 @@ public:
     {"route",route?*route:Json()},{"source",source?*source:Json()},
     {"eligible",route&&eligible(*route,id)}});
   }
-  auto reason=preview_problem();if(reason.empty())reason=unavailable("start_print");
-  auto notice=notice_;
+  const auto reason=start_problem();
+  auto notice=notice_.empty()?operation_notice():notice_;
   if(notice.empty()&&reason.empty()&&file&&!file->value("usage_known",true))notice="Usage unavailable; all filament presets are shown.";
   return {{"file",file?*file:Json()}, {"rows",rows},{"mapping_summary",mapping_summary()},{"options",options_},
    {"timelapse_available",timelapse_available_},{"fresh",data_.value("fresh",false)},
@@ -389,7 +402,10 @@ public:
   out["picker_route_source"]=modal_=="routes"?source_:"";
   return out;
  }
- void loading_preview(const std::string&path){material_review_=Json();file_=path;selection_=Json::object();navigate("preview-loading");}
+ // reprint: fill the mapping from the last WM+ print of this file when it
+ // still applies (see reuse_last_mapping); otherwise auto-colour as usual.
+ void loading_preview(const std::string&path,bool reprint=false){material_review_=Json();file_=path;reprint_=reprint;selection_=Json::object();navigate("preview-loading");}
+ bool reprint_pending()const{return reprint_;}
  std::string unavailable(const std::string& action) const {
   if(!data_.value("fresh",false))return "Printer status is unavailable: fresh=false. Refresh before making changes.";
   if(mode_of(data_).unknown())return "Printer control owner is unknown.";
@@ -405,7 +421,11 @@ public:
   notice_.clear();
   if(id=="source-picker-back"){if(modal_=="routes"){modal_="sources";source_.clear();}return;}
   if (id=="close") {modal_.clear();return;}
-  if (id.compare(0,5,"file:")==0) {file_=id.substr(5);selection_=Json::object();preview_revision_=data_.value("revision","");navigate("preview");if(page_=="preview")suggest_mapping();return;}
+  if (id.compare(0,5,"file:")==0) {
+   file_=id.substr(5);selection_=Json::object();preview_revision_=data_.value("revision","");navigate("preview");
+   if(page_=="preview"&&!(reprint_&&reuse_last_mapping()))suggest_mapping();
+   reprint_=false;return;
+  }
   if (id.compare(0,4,"map:")==0) {
    auto file=find("files",file_);bool found=false;if(file)for(const auto&row:file->value("sliced",Json::array()))if(row.value("id","")==id.substr(4))found=true;
    if(page_!="preview"||!found||!preview_state().value("editable",false))return;
@@ -416,7 +436,7 @@ public:
   if (id=="leveling" || id=="timelapse") {if(id=="timelapse"&&!timelapse_available_)return;options_[id]=!options_.value(id,false);return;}
   if(id=="material-review-cancel"){material_review_=Json();return;}
   if(id=="start"||id=="material-review-confirm"){
-   auto reason=preview_problem();if(reason.empty())reason=unavailable("start_print");
+   const auto reason=start_problem();
    if(!reason.empty()){material_review_=Json();notice_=reason;return;}
    const bool confirm=id=="material-review-confirm";
    if(confirm&&(material_review_.is_null()||material_review_!=material_binding())){material_review_=Json();notice_="Print context changed. Review the filament selection again.";return;}
@@ -430,7 +450,9 @@ private:
  Backend& backend_;
  Json material_review_;
  Json data_={{"revision",""},{"owner","unknown"},{"fresh",false},{"heads",Json::array()},{"sources",Json::array()},{"units",Json::array()}},operation_=Json::object(),selection_=Json::object(),options_=Json::object();
- bool timelapse_available_=true;
+ bool timelapse_available_=true,reprint_=false;
+ // The mapping of the last start_print this App submitted, for Re-print.
+ Json last_print_;
  std::string page_="home",modal_,notice_,source_,file_,row_,preview_revision_,picker_revision_;
  static bool valid(const Json&s) {
   try {
@@ -449,7 +471,7 @@ private:
      if(row.contains("identity")){if(!row["identity"].is_object())return false;for(auto it=row["identity"].begin();it!=row["identity"].end();++it)if(!(s["owner"]=="standalone"&&(it.key()=="brand"||it.key()=="color"))&&!(it.key()=="additional_colors"&&filament_colour_list(it.value()))&&!it.value().is_string()&&!((it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp")&&it.value().is_number()))return false;}
      if(row.contains("loaded")){const auto&l=row["loaded"];if(!l.is_object()||!l.at("state").is_string())return false;if(l.contains("source")&&!l["source"].is_string())return false;if(l.contains("identity")){if(!l["identity"].is_object())return false;for(auto it=l["identity"].begin();it!=l["identity"].end();++it)if(!(s["owner"]=="standalone"&&(it.key()=="brand"||it.key()=="color"))&&!(it.key()=="additional_colors"&&filament_colour_list(it.value()))&&!it.value().is_string()&&!((it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp")&&it.value().is_number()))return false;}}
      if(row.contains("assignments")){if(!row["assignments"].is_object())return false;for(const auto&v:row["assignments"])if(!v.is_string())return false;}
-     if(row.contains("sliced")){if(!row["sliced"].is_array())return false;for(const auto&v:row["sliced"]){if(!v.is_object())return false;for(auto it=v.begin();it!=v.end();++it){if(it.key()=="filament_used_g"||it.key()=="filament_used_mm"){if(!it.value().is_number()||!std::isfinite(it.value().get<double>())||it.value().get<double>()<0)return false;}else if(it.key()=="color_known"){if(!it.value().is_boolean())return false;}else if(!it.value().is_string())return false;}}}
+     if(row.contains("sliced")){if(!row["sliced"].is_array())return false;for(const auto&v:row["sliced"]){if(!v.is_object())return false;for(auto it=v.begin();it!=v.end();++it){if(it.key()=="filament_used_g"||it.key()=="filament_used_mm"){if(!it.value().is_number()||!std::isfinite(it.value().get<double>())||it.value().get<double>()<0)return false;}else if(it.key()=="color_known"||it.key()=="out_of_range"){if(!it.value().is_boolean())return false;}else if(!it.value().is_string())return false;}}}
      if(row.contains("sliced_rows")){if(!row["sliced_rows"].is_array())return false;for(const auto&v:row["sliced_rows"])if(!v.is_string())return false;}
     }
    }
@@ -481,6 +503,63 @@ private:
   if(receipt.state!="pending"&&receipt.state!="unknown")receipt.state="unknown";
   operation_={{"id",receipt.id},{"owner",data_.value("owner","")},{"session",data_.value("session","")},{"action",action},{"arguments",args},{"origin",origin},{"state",receipt.state},{"message",receipt.message}};
   modal_.clear();page_="operation";
+  if(action=="start_print")remember_print_mapping(receipt.id);
+ }
+ // Re-print reuse is bound to the exact file revision and, per row, to the
+ // route, source, head and filament identity that were printed.
+ Json reuse_binding(const std::string&row,const std::string&route_id)const {
+  const auto route=find("routes",route_id);if(!route||!eligible(*route,row))return Json();
+  const auto source=find("sources",route->value("source",""));
+  if(!source||(ace_source(*source)&&source->value("present",Json())!=true))return Json();
+  const auto head=find("heads",source->value("head",""));if(!head)return Json();
+  const auto loaded=head->value("loaded",Json::object());
+  return {{"route",route_id},{"tool",route->value("tool",Json())},{"source",source->value("id","")},
+   {"head",source->value("head","")},{"identity",source->value("identity",Json::object())},
+   {"loaded",{{"state",loaded.value("state","")},{"source",loaded.value("source","")},{"identity",loaded.value("identity",Json::object())}}}};
+ }
+ Json reuse_bindings(const Json&routes)const {
+  const auto file=find("files",file_);if(!file||!routes.is_object())return Json();
+  const auto rows=file->value("sliced",Json::array());
+  // Every tool the file selects must be covered, and nothing else.
+  if(rows.empty()||rows.size()!=routes.size())return Json();
+  Json bindings=Json::object();
+  for(const auto&slice:rows){
+   const auto id=slice.value("id","");
+   if(!routes.contains(id)||!routes[id].is_string())return Json();
+   auto binding=reuse_binding(id,routes[id].get<std::string>());
+   if(binding.is_null())return Json();
+   bindings[id]=std::move(binding);
+  }
+  return bindings;
+ }
+ void remember_print_mapping(const std::string&submission){
+  last_print_=Json();
+  const auto file=find("files",file_);if(!file)return;
+  const auto revision=file->value("file_revision",Json());
+  auto bindings=reuse_bindings(selection_);
+  if(!revision.is_array()||revision.size()!=5||bindings.is_null())return;
+  last_print_={{"submission",submission},{"owner",data_.value("owner","")},{"session",data_.value("session","")},
+   {"file",file_},{"file_revision",revision},{"routes",selection_},{"bindings",std::move(bindings)},{"options",options_}};
+ }
+ // The backend's completion record names the submission that printed this
+ // exact file. Any change to the file, a head or its filament falls back.
+ bool reuse_last_mapping(){
+  if(!last_print_.is_object()||!preview_state().value("editable",false))return false;
+  const auto file=find("files",file_);if(!file)return false;
+  const auto done=data_.value("completed_print",Json());
+  if(!done.is_object()||done.value("submission_id","")!=last_print_.value("submission","")
+     ||done.value("filename","")!=file_||last_print_.value("file","")!=file_
+     ||last_print_.value("owner","")!=data_.value("owner","")||last_print_.value("session","")!=data_.value("session","")
+     ||done.value("file_revision",Json())!=last_print_.at("file_revision")
+     ||file->value("file_revision",Json())!=last_print_.at("file_revision"))return false;
+  const auto&routes=last_print_.at("routes");
+  if(reuse_bindings(routes)!=last_print_.at("bindings"))return false;
+  selection_=routes;notice_="Using the filament mapping from the last print of this file.";
+  // The print options of that run come back with it (leveling, timelapse).
+  const auto options=last_print_.value("options",Json::object());
+  for(const auto*key:{"leveling","timelapse"})if(options.contains(key)&&options[key].is_boolean())options_[key]=options[key];
+  if(!timelapse_available_)options_["timelapse"]=false;
+  return true;
  }
  // A metadata revision does not invalidate unrelated selected print rows.
  // Compare the selected row's binding, not live temperature or other heads.
@@ -529,10 +608,16 @@ private:
  void suggest_mapping(){
   const auto file=find("files",file_);
   if(!file||!file->value("metadata_error","").empty()||!preview_state().value("editable",false))return;
+  // openACE: file tool Tn prints on virtual tool Tn when that route fits.
+  if(mode_of(data_).openace())for(const auto&slice:file->value("sliced",Json::array())){
+   const auto row=slice.value("id","");const auto route=find("routes","T"+row);
+   if(route&&eligible(*route,row))selection_[row]=route->at("id");
+  }
   struct Match {std::string row,source,route;int distance;};
   std::vector<Match> matches;
   for(const auto&slice:file->value("sliced",Json::array())){
    const auto row=slice.value("id","");
+   if(selection_.contains(row))continue;
    const auto family=mapping_family(slice.value("material",""));
    const int colour=mapping_rgb(slice);
    if(family.empty()||colour<0)continue;
@@ -621,16 +706,41 @@ private:
   const int mean_red=((first>>16)+(second>>16))/2;
   return (512+mean_red)*red*red+1024*green*green+(767-mean_red)*blue*blue;
  }
+ // An unconfirmed, refused or failed start of this file, in plain words. A
+ // start for another file never shows on this file's preview.
+ std::string operation_notice()const {
+  if(operation_.value("action","")!="start_print"||operation_.value("arguments",Json::object()).value("file","")!=file_)return "";
+  const auto state=operation_.value("state","");
+  if(state!="unknown"&&state!="refused"&&state!="failed")return "";
+  const auto message=operation_.value("message","");
+  if(!message.empty())return message;
+  return state=="unknown"?"The print start was not confirmed. Check the print screen before starting again.":"The print was not started.";
+ }
+ // A paired printer's unresolved operation is named plainly; Start stays
+ // disabled until it settles and re-enables without reopening the preview.
+ std::string start_problem()const {
+  if(busy()&&mode_of(data_).openace())return "Wait for the current openACE operation to finish.";
+  auto reason=preview_problem();if(reason.empty())reason=unavailable("start_print");
+  return reason;
+ }
+ // openACE preview: a plain reason for a file metadata error.
+ static std::string openace_metadata_problem(const std::string&error){
+  if(error=="Loading file metadata")return error;
+  for(const auto*tools:{"Unsupported tool command","Invalid inspected tool"})
+   if(error.compare(0,std::strlen(tools),tools)==0)return "This file uses tools the printer can't map.";
+  return "This file's filament information can't be read.";
+ }
  std::string preview_problem()const {
   if(preview_revision_!=data_.value("revision",""))return "Configuration changed. Review the filament mapping again.";
   auto f=find("files",file_);if(!f)return "File is unavailable.";
-  if(!f->value("metadata_error","").empty())return mode_of(data_).standalone()?f->value("metadata_error",""):"File metadata is unavailable. Refresh the preview before starting.";
+  const auto error=f->value("metadata_error","");
+  if(!error.empty())return mode_of(data_).standalone()?error:openace_metadata_problem(error);
   if(f->value("sliced",Json::array()).empty())return "No sliced filament metadata available.";
   if(mode_of(data_).standalone())for(const auto&s:f->value("sliced",Json::array())){
    const auto id=s.value("id","");
    if(id.size()!=1||id[0]<'0'||id[0]>'3')return "Standalone: reslice using tools T0–T3.";
   }
-  for(const auto&s:f->value("sliced",Json::array())) {auto id=s.value("id","");if(!selection_.contains(id))return f->value("usage_known",true)?"Choose a source for every sliced filament.":"Usage unavailable. Choose a source for every preset.";auto r=find("routes",selection_[id]);if(!r||!eligible(*r,id))return "A selected source is no longer eligible.";}
+  for(const auto&s:f->value("sliced",Json::array())) {auto id=s.value("id","");if(!selection_.contains(id)&&!s.value("tool_problem","").empty())return s.value("tool_problem","");if(!selection_.contains(id))return f->value("usage_known",true)?"Choose a source for every sliced filament.":"Usage unavailable. Choose a source for every preset.";auto r=find("routes",selection_[id]);if(!r||!eligible(*r,id))return "A selected source is no longer eligible.";}
   return "";
  }
 };

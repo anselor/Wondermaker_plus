@@ -133,19 +133,18 @@ class NozzleScrubCommands:
         self._require_active(gcmd)
         head = gcmd.get_int('T', minval=0, maxval=3)
         self.head, self.phase, self.error = head, 'mounting', ''
-        now = self.printer.get_reactor().monotonic()
-        axes = self.printer.lookup_object('toolhead').get_status(now)['homed_axes']
-        if any(axis not in axes for axis in 'xyz'):
-            error = gcmd.error('Home X, Y and Z before the nozzle scrub: homed axes are "%s"' % axes)
-            self._fail('The printer must be homed first.', error)
-            raise error
         # The Z move below runs before the tool change, so it needs the guards
-        # the tool change would apply: a valid Z reference and no recorded fault.
-        recovery = self.printer.lookup_object('wmp_recovery', None)
-        if recovery is None or not recovery.get_status(now).get('z_reference_valid', False):
-            error = gcmd.error('The Z reference is not valid before the nozzle scrub; home Z first')
-            self._fail('The printer must be homed first.', error)
-            raise error
+        # the tool change would apply: homed axes, a valid Z reference and no
+        # recorded fault. A printer that lost its home (for example motors
+        # turned off by the idle timeout) is homed here, only when needed.
+        lost = 'The printer lost its home position. Press Clean again to home and continue.'
+        if not self._homed():
+            self._step(lost, 'G28')
+            if not self._homed():
+                error = gcmd.error(lost)
+                self._fail(lost, error)
+                raise error
+        now = self.printer.get_reactor().monotonic()
         mount = 'Head %d did not mount.' % (head + 1)
         self._check_fail_flag(gcmd, now, mount)
         self._heat(head)
@@ -163,6 +162,13 @@ class NozzleScrubCommands:
                    '_WMP_XY_TRAVEL X=%s Y=%s HOT=1' % (self._format(self.x), self._format(self.y)),
                    'M400')
         self.phase = 'heating'
+
+    def _homed(self):
+        now = self.printer.get_reactor().monotonic()
+        axes = self.printer.lookup_object('toolhead').get_status(now)['homed_axes']
+        recovery = self.printer.lookup_object('wmp_recovery', None)
+        return (all(axis in axes for axis in 'xyz') and recovery is not None
+                and recovery.get_status(now).get('z_reference_valid', False))
 
     def _check_fail_flag(self, gcmd, now, sentence):
         flag = self.printer.lookup_object('save_variables').get_status(now)['variables'].get('fail_flag', 0)
@@ -208,6 +214,11 @@ class NozzleScrubCommands:
         self.head, self.phase, self.error = -1, 'ended', ''
 
     def _set_attention(self, value):
+        attention = self.printer.lookup_object('wmp_attention', None)
+        if attention is not None:
+            # The common alert: case light, head LED, shake, ack and re-alert.
+            attention.set_external('scrub', value, head=self.head if value and self.head >= 0 else None)
+            return
         light = self.printer.lookup_object('wmp_case_light', None)
         method = getattr(light, 'request_attention' if value else 'release_attention', None)
         if not callable(method):

@@ -178,3 +178,60 @@ def test_identification_check_reads_live_identification_only(publication):
     del recovery.identification_status
     recovery.get_status = lambda now: {'identification': {'state': 'running'}}
     assert settings._identification_pending(1.)
+
+
+def _ui_context(publication, monkeypatch, status):
+    import wmp_openace_adapter
+    owner, *_ = publication
+    derived = []
+    original = wmp_openace_adapter._derive_ui_context
+    def counting(state):
+        derived.append(state.get('revision'))
+        return original(state)
+    monkeypatch.setattr(wmp_openace_adapter, '_derive_ui_context', counting)
+    owner.printer.objects['openace_ui'] = NS(get_status=lambda now: status)
+    def observe(idle=False):
+        return wmp_openace_adapter.openace_screen_context(owner.printer, idle_status=idle)
+    return owner, derived, observe
+
+
+UI = dict(schema=1, revision=5, session='42', config_revision=3, units=[dict(id='ace0')],
+          busy={'kind': 'load'}, job=dict(active=False))
+
+
+def test_screen_context_same_ui_revision_is_not_derived_again(publication, monkeypatch):
+    owner, derived, observe = _ui_context(publication, monkeypatch, dict(UI))
+    first = observe()
+    idle = observe(True)
+    assert derived == [5]
+    assert first == dict(session=42, lifetime='42', config_revision=3, units=['ace0'])
+    assert idle == dict(session_id=42, config_revision=3, operation={'kind': 'load'}, job=dict(active=False))
+    idle['operation']['kind'] = 'changed'  # callers may enrich their copy
+    assert observe(True)['operation'] == {'kind': 'load'} and derived == [5]
+
+
+def test_screen_context_new_ui_revision_is_derived_again(publication, monkeypatch):
+    status = dict(UI)
+    owner, derived, observe = _ui_context(publication, monkeypatch, status)
+    observe()
+    status.update(revision=6, config_revision=4, busy=None)
+    assert observe()['config_revision'] == 4 and observe(True)['operation'] is None
+    assert derived == [5, 6]
+
+
+@pytest.mark.parametrize('replaced', ['openace', 'openace_ui'])
+def test_screen_context_replaced_openace_objects_are_derived_again(publication, monkeypatch, replaced):
+    owner, derived, observe = _ui_context(publication, monkeypatch, dict(UI))
+    observe()
+    objects = owner.printer.objects
+    objects[replaced] = (NS(get_status=lambda now: dict(UI, session='43')) if replaced == 'openace_ui'
+                         else NS(get_status=objects['openace'].get_status))
+    observe()
+    assert derived == [5, 5]
+
+
+def test_screen_context_without_revision_is_derived_every_time(publication, monkeypatch):
+    status = {k: v for k, v in UI.items() if k != 'revision'}
+    owner, derived, observe = _ui_context(publication, monkeypatch, status)
+    observe(); observe(True)
+    assert derived == [None, None]

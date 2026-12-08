@@ -33,7 +33,10 @@ public:
  std::string unavailable(const std::string&action)const override {
   std::lock_guard<std::mutex> lock(mutex_);return reason(action);
  }
+ // A non-empty answer refuses the request before anything is staged.
+ std::function<std::string(const Request&)> refusal;
  Receipt submit(const Request&incoming)override {
+  if(refusal){const auto why=refusal(incoming);if(!why.empty())return {"","refused",why};}
   std::lock_guard<std::mutex> lock(mutex_);
   auto r=incoming;
   if(r.action=="save_identity"&&r.arguments.is_object()&&r.arguments.contains("draft")&&r.arguments["draft"].is_object()
@@ -97,6 +100,8 @@ public:
     auto state=job.value("state","");
     if(matched&&result.value("state","")=="refused")finish("refused","Print was refused before preparation; nothing started.");
     else if(matched&&result.value("state","")=="not_started")finish("refused",(std::string("Print was not started. ")+result.value("error","").substr(0,240)).c_str());
+    else if(matched&&result.value("state","")=="submitted"&&ended_job(result))finish("complete",ended_job(result));
+    else if(matched&&result.value("state","")=="pending"&&snapshot_.value("fresh",false)){readbacks_=0;waiting_=true;receipt_["state"]="pending";receipt_["message"]="Reading/processing G-code.";}
     else if(matched&&result.value("state","")=="submitted"&&job.value("id","")==arguments_.value("file","")&&(state=="printing"||state=="paused")&&ace_job.is_object()&&ace_job.value("active",false)&&ace_job.value("source","")=="override"&&ace_job.value("file","")==arguments_.value("file","")&&ace_job.value("pairs",Json())==print_pairs_&&ace_job.value("config_revision",Json())==print_ace_revision_)finish("complete","Print started.");
     else if(matched&&result.value("state","")=="unknown"){
      auto message=std::string("The print start was not confirmed. Check the print screen before starting again.");
@@ -116,6 +121,7 @@ public:
      // Do not expire it after ten polls or resend a start whose reply was lost.
      readbacks_=0;waiting_=true;receipt_["state"]="pending";receipt_["message"]="Reading/processing G-code.";
     }
+    else if(matched&&result.value("state","")=="submitted"&&ended_job(result))finish("complete",ended_job(result));
     else if(matched&&result.value("state","")=="submitted"&&job.value("id","")==arguments_.value("file","")&&(state=="printing"||state=="paused"||state=="complete"))finish("complete","Print started.");
     else if((matched&&result.value("state","")=="unknown")||++readbacks_>=10)finish("unknown","The print start was not confirmed. Check the print screen before starting again.");
    }
@@ -246,6 +252,9 @@ public:
   if(!immediate)openace_stop_now_["intent"]="stop";
   return true;
  }
+ // Stop the filament procedure Klipper runs now, whoever started it (an
+ // auto-preload load): Klipper stops the procedure running at that moment.
+ bool stop_live_filament(){std::lock_guard<std::mutex>lock(mutex_);live_filament_stop_=true;return true;}
  bool stop_live_step(const Json&record){
   if(!record.is_object())return false;
   const auto state=record.value("state","");
@@ -482,11 +491,12 @@ private:
   refresh_sent_=false;
   receipt_["message"]=accepted?"Waiting for recorded movement status.":"The movement result was not confirmed. Check the filament.";
  }
- Json live_stop_,openace_stop_now_;
+ Json live_stop_,openace_stop_now_;bool live_filament_stop_=false;
  void deliver_live_stop(wmp_openace::HttpPort&http){
-  Json payload,now;
-  {std::lock_guard<std::mutex>lock(mutex_);payload=std::move(live_stop_);live_stop_=Json();now=std::move(openace_stop_now_);openace_stop_now_=Json();}
+  Json payload,now;bool filament=false;
+  {std::lock_guard<std::mutex>lock(mutex_);payload=std::move(live_stop_);live_stop_=Json();now=std::move(openace_stop_now_);openace_stop_now_=Json();std::swap(filament,live_filament_stop_);}
   if(now.is_object())try{(void)http.post("/printer/openace/abort",now.dump());}catch(...){}
+  if(filament)try{(void)http.post("/printer/wmp/filament/cancel","{}");}catch(...){}
   if(payload.is_object())try{(void)http.post("/printer/wmp/extruder/cancel",payload.dump());}catch(...){}
  }
  bool cancel_queued_=false,cancel_sent_=false;
@@ -530,6 +540,13 @@ private:
  static std::string instance_prefix(){std::random_device random;return "wm-"+std::to_string(random())+"-"+std::to_string(random())+"-";}
  std::string prefix_=instance_prefix();std::function<bool(const Json&)>prepare_print_;std::function<void(const std::string&)>settle_print_;
  mutable std::mutex mutex_;Json snapshot_,arguments_,receipt_,print_pairs_,print_ace_revision_,print_request_;std::string nozzle_session_,resume_refusal_,print_helper_session_,id_,session_,owner_,revision_,action_;unsigned serial_=0,readbacks_=0;bool delivery_inflight_=false,queued_=false,waiting_=false,delivering_=false,print_prepared_=false;
+ // print_submission.job (wmp_screen_features): the SD job of this submission
+ // was observed and has ended, so the start happened. Null otherwise.
+ static const char*ended_job(const Json&submission){
+  const auto job=submission.value("job","");
+  return job=="complete"?"Print started and finished.":job=="cancelled"?"Print started and was cancelled.":
+   job=="error"?"Print started and stopped with an error.":job=="ended"?"Print started and has ended.":nullptr;
+ }
  void finish(const char*state,const char*message){waiting_=false;receipt_["state"]=state;receipt_["message"]=message;if(action_=="start_print"&&print_prepared_&&settle_print_){settle_print_(state);if(std::string(state)=="complete"||std::string(state)=="refused")print_prepared_=false;}}
  bool idle_hand_fed(const Json&args)const{
   const auto state=snapshot_.value("job",Json::object()).value("state","");

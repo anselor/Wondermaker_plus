@@ -79,9 +79,9 @@ def test_logs_distinct_start_trigger_halt_without_changing_reference_or_motion(r
             for p in self.stepper_positions:
                 p.start_pos=1000
                 p.trig_pos=1000+p.trig_pos/.00625
-                # Deliberately inconsistent halt/history evidence is diagnostic
-                # only: it must not replace the established trigger checks.
-                p.halt_pos=995 if p.stepper_name=='stepper_x' else 1005
+                # Halt beyond trigger (ordinary overshoot) is diagnostic only:
+                # it must not replace the established trigger checks.
+                p.halt_pos=p.trig_pos-5 if p.stepper_name=='stepper_x' else p.trig_pos+5
                 def distance(name=p.stepper_name):
                     reads.append(name)
                     return .00625
@@ -93,9 +93,9 @@ def test_logs_distinct_start_trigger_halt_without_changing_reference_or_motion(r
     for r,travel in zip(records,[3.4625,4.98,5.01]):
         x,tap,observed,delta,positions,trigger_y,halt_y=r.args
         assert x==298 and observed==pytest.approx(travel)
-        assert positions['stepper_x']==dict(start=1000,trigger=1000-travel/.00625,halt=995,step_dist_mm=.00625)
-        assert positions['stepper_y']==dict(start=1000,trigger=1000+travel/.00625,halt=1005,step_dist_mm=.00625)
-        assert trigger_y==pytest.approx(-travel) and halt_y==pytest.approx(-.03125)
+        assert positions['stepper_x']==dict(start=1000,trigger=1000-travel/.00625,halt=1000-travel/.00625-5,step_dist_mm=.00625)
+        assert positions['stepper_y']==dict(start=1000,trigger=1000+travel/.00625,halt=1000+travel/.00625+5,step_dist_mm=.00625)
+        assert trigger_y==pytest.approx(-travel) and halt_y==pytest.approx(-travel-.03125)
     assert rig.position==[298.,0.,42.,7.] and rig.limits[1]==(-3,350)
 
 
@@ -222,3 +222,79 @@ def test_print_cancel_generation_fence_records_owned_axis_boundary(rig,change):
     assert recorded==([('xy_homing','after Y homing')] if change=='owned' else [])
     assert [c for c in rig.calls if c[0]=='home']==[('home','Y')]
     assert rig.position[2:]==[42.,7.] and rig.limits[1]==(1.,-1.)
+
+
+# Untimed contacts: the vendor MCU can report a trigger time after the steps it
+# actually ran, so the trigger maps beyond the halt (2026-12-04 14:50:59).
+def untimed_rig(rig):
+    """A travel given as ('untimed', halt) halted at that travel but its trigger
+    maps to the end of the 10 mm seek."""
+    class Move(rig.Move):
+        def homing_move(self,target,speed):
+            entry=rig.travels[0]
+            if isinstance(entry,tuple):
+                rig.travels[0]=10.
+                super().homing_move(target,speed)
+                for p in self.stepper_positions:
+                    p.halt_pos=entry[1] if p.stepper_name=='stepper_y' else -entry[1]
+            else:
+                super().homing_move(target,speed)
+    rig.Move=Move
+    return rig
+
+
+def untimed_warnings(caplog):
+    return [r for r in caplog.records if r.levelname=='WARNING' and 'could not be timed' in r.getMessage()]
+
+
+def test_untimed_first_tap_is_repeated_and_clean_taps_verify(rig,caplog):
+    untimed_rig(rig).travels[:]=[('untimed',6.8375),4.99,4.99,5.]
+    with caplog.at_level('INFO'):execute(rig)
+    assert len([c for c in rig.calls if c[0]=='tap'])==4
+    assert len(untimed_warnings(caplog))==1
+    report=[c[1] for c in rig.calls if c[0]=='report'][-1]
+    assert 'first reference travel 4.99000 mm; repeat travel 4.99000 / 5.00000 mm' in report
+    assert rig.limits[1]==(-3,350) and rig.position==[298.,0.,42.,7.]
+
+
+@pytest.mark.parametrize('where',[1,2])
+def test_untimed_confirmation_tap_is_repeated_and_not_compared(rig,caplog,where):
+    taps=[4.9,5.,5.1]
+    taps.insert(where,('untimed',7.))
+    untimed_rig(rig).travels[:]=taps
+    with caplog.at_level('INFO'):execute(rig)
+    assert len([c for c in rig.calls if c[0]=='tap'])==4 and len(untimed_warnings(caplog))==1
+    assert 'repeat travel 5.00000 / 5.10000 mm' in [c[1] for c in rig.calls if c[0]=='report'][-1]
+
+
+def test_three_untimed_contacts_refuse_plainly(rig,caplog):
+    untimed_rig(rig).travels[:]=[('untimed',6.),('untimed',6.),('untimed',6.),5.]
+    with caplog.at_level('INFO'),pytest.raises(ValueError,match='^Y homing failed: the Y endstop contact could not be timed. Home again.$'):
+        execute(rig)
+    assert len([c for c in rig.calls if c[0]=='tap'])==3 and len(untimed_warnings(caplog))==3
+    assert rig.limits[1]==(1.,-1.)
+    after=rig.calls[max(i for i,c in enumerate(rig.calls) if c[0]=='tap')+1:]
+    assert not any(c[0] in ('home','tap') for c in after)
+    assert all(c[1][0]==298. and c[1][2:]==[42.,7.] for c in rig.calls if c[0] in ('move','set'))
+
+
+def test_clean_sequence_takes_exactly_three_taps_without_warnings(rig,caplog):
+    with caplog.at_level('INFO'):execute(rig)
+    assert len([c for c in rig.calls if c[0]=='tap'])==3 and untimed_warnings(caplog)==[]
+
+
+def test_full_seek_without_contact_keeps_the_existing_refusal(rig,caplog):
+    rig.travels[:]=[10.,5.,5.]  # trigger == halt == full 10 mm: no early stop
+    with caplog.at_level('INFO'),pytest.raises(ValueError,match='no valid movement'):execute(rig)
+    assert untimed_warnings(caplog)==[] and rig.limits[1]==(1.,-1.)
+
+
+def test_switch_still_triggered_before_a_repeat_keeps_the_existing_refusal(rig):
+    untimed_rig(rig).travels[:]=[('untimed',6.),5.,5.,5.]
+    original=rig.Move.homing_move
+    def stuck_after(self,target,speed):
+        original(self,target,speed)
+        rig.sensor['stuck']=True
+    rig.Move.homing_move=stuck_after
+    with pytest.raises(ValueError,match='remained triggered'):execute(rig)
+    assert len([c for c in rig.calls if c[0]=='tap'])==1 and rig.limits[1]==(1.,-1.)

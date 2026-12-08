@@ -21,7 +21,7 @@ namespace wmp_ui { namespace native {
 // No replacement root, sidebar or Settings navigation is created here.
 class StockFilamentNative : public StockGeometryPort {
 public:
- StockFilamentNative(){ace_.focus_head=[this](unsigned head){tool_head_=head;ace_filter_=true;if(select_tool)select_tool(head);};tools_.select_head=[this](unsigned head){
+ StockFilamentNative(){ace_.focus_head=[this](unsigned head){tool_head_=head;ace_filter_=true;if(select_tool)select_tool(head);};tools_.refused=[this](const std::string&line){notice_.show(line,live_signature(tool_data_));};tools_.select_head=[this](unsigned head){
   if(tool_mode_&&!blocked_&&!import_view_.active()&&visible()&&fresh_&&head<count_&&select_tool){notice_.clear();select_tool(head);}
  };import_view_.dismissed=[this](){ace_.interaction_blocked(false);};}
  bool import_active()const{return import_view_.active();}
@@ -77,6 +77,7 @@ public:
  void material_entry(std::function<bool(unsigned)> callback){material_entry_=std::move(callback);}
  void colour_entry(std::function<bool(unsigned)> callback){colour_entry_=std::move(callback);}
  void message(std::string value){ace_.unit_message(value);notice_.show(std::move(value),live_signature(tool_data_));}
+ const std::string&message_text()const{return notice_.text();}
  // What is running right now, from live status, for the Tools banner.
  static std::string live_activity(const Json&d,unsigned selected){
   auto head_name=[](const std::string&h){return h.size()==2&&h[0]=='h'&&h[1]>='0'&&h[1]<='3'?head_label(h):std::string("the head");};
@@ -187,32 +188,10 @@ public:
    for(unsigned i=0;i<count_;++i){auto&s=slots_[i];
     if(!valid(s.card)||parent(s.card)!=content_)return;
     if(tool_mode_){
-     const bool chosen=i==tool_head_;
-     stock_function<void(*)(void*,unsigned)>(chosen?lv_obj_clear_flag:lv_obj_add_flag)(s.card,1);
-     if(chosen){
-      place(s.card,{12,80,180,height-182});
-      place(s.colour,{4,0,83,83});
-      place(s.material,{8,height-231,164,22});
-      place(s.material_label,{0,0,164,22});
-      stock_function<void(*)(void*,const void*,unsigned)>(lv_obj_set_style_text_font)(s.material_label,reinterpret_cast<void*>(MyriadPro_Regular_16),0);
-      stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(s.number,1);
-      stock_function<void(*)(void*,unsigned)>(lv_obj_clear_flag)(s.colour,1);
-      const auto identity=StockToolheadView::identity_for(tool_data_,i);
-      bool loaded=false;for(const auto&head:tool_data_.value("heads",Json::array()))if(head.value("id","")=="h"+std::to_string(i))loaded=head.value("loaded",Json::object()).value("state","")=="loaded";
-      const auto material=identity.value("material","Unknown");
-      stock_function<void(*)(void*,const char*)>(lv_label_set_text)(s.material_label,material.c_str());
-      stock_function<void(*)(void*,unsigned)>(loaded?lv_obj_clear_flag:lv_obj_add_flag)(s.material,1);
-      std::uint32_t tint=0;const bool known=stock_rgb(identity_display_text(identity,"color",""),tint);
-      stock_function<void(*)(void*,unsigned)>(known?lv_obj_clear_flag:lv_obj_add_flag)(s.colour,1);
-#if defined(__aarch64__) || defined(WMP_NATIVE_TEST)
-      if(known)for(int state=0;state<2;++state){
-       const auto*white=stock_white_filament_asset();
-       stock_function<void(*)(void*,int,const void*,const void*,const void*)>(lv_imgbtn_set_src)(s.colour,state,nullptr,white,nullptr);
-       stock_function<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_img_recolor)(s.colour,tint,state?0x20:0);
-       stock_function<void(*)(void*,unsigned char,unsigned)>(lv_obj_set_style_img_recolor_opa)(s.colour,255,state?0x20:0);
-      }
-#endif
-     }
+     // The Tools view draws the selected head's filament as its own tile;
+     // the stock cards stay hidden (their colour/material taps still edit
+     // through intercept()).
+     stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(s.card,1);
      continue;
     }
     place(s.card,{12+int(i)*(width-24)/4,4,(width-24)/4-8,40});
@@ -230,7 +209,9 @@ public:
     if(valid(tips_))stock_function<void(*)(void*,unsigned)>(lv_obj_add_flag)(tips_,1);
     update_navigation(height);ace_.mount(content_);auto data=tool_data_;data["fresh"]=fresh_;
     const bool head_tabs=!data.value("units",Json::array()).empty();data["head_tabs_visible"]=head_tabs;
-    ace_.update(data,head_tabs&&ace_filter_?"h"+std::to_string(tool_head_):"",width,height,46);
+    // The bottom 46 px hold FINISH and its notice during setup only; otherwise
+    // the trays use the full content height.
+    ace_.update(data,head_tabs&&ace_filter_?"h"+std::to_string(tool_head_):"",width,height,onboarding_?finish_footer:0);
     // The editor is inset within stock content; hide the overview tabs rather
     // than allowing their selected borders to peek around the modal edges.
     for(unsigned i=0;i<count_;++i)
@@ -349,6 +330,7 @@ private:
  std::array<const char*,4> colours_{{nullptr,nullptr,nullptr,nullptr}};
  std::array<std::uint32_t,4> tints_{{0,0,0,0}};
  StockProfileImport import_view_;void*import_button_=nullptr;
+ static constexpr int finish_footer=46;
  void*finish_=nullptr,*finish_notice_=nullptr;bool onboarding_=false;Binding*navigation_binding_=nullptr;
  void update_navigation(int height){
   if(onboarding_&&!finish_){

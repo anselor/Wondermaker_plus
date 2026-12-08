@@ -128,7 +128,7 @@ def test_service_completion_requires_heater_off_and_sensor_readback(service_mate
         assert 'M400' in calls
         assert len(off_attempts) == (1 if fault in ("purge", "wipe") or (fault == "sensor" and action == "load") else 2)
     if action == 'load' and fault == 'none':
-        assert feeds == ['G1 E55 F400', 'G1 E50 F400']
+        assert feeds == ['G1 E80 F400', 'G1 E50 F400']
         assert 'WIPE_NOZZLE XY_ONLY=1\nM400' in calls
         assert material._filament_state()._load_filament_flags()['h2'] is True
     if fault == 'purge':
@@ -484,7 +484,7 @@ def test_filament_service_mount_failure_turns_early_heating_off(service_material
 def test_load_recipe_distances_are_bound_to_plan_and_wipe_is_required(service_material):
     material, objects, state = service_material
     first = material._filament_plan(2, 'load', 1)
-    assert (first['feed_mm'], first['purge_mm']) == (55, 50)
+    assert (first['feed_mm'], first['purge_mm']) == (80, 50)
     material.load_purge_mm = 75
     second = material._filament_plan(2, 'load', 1)
     assert second['purge_mm'] == 75
@@ -669,7 +669,7 @@ def test_paused_load_preserves_origin_and_resume_uses_live_sensor(paused_origin_
         material._standalone_filament()._execute_filament(FakeCommand(), 2, 'load', plan)
         material.cmd_CHECK_RESUME(FakeCommand())
         assert material._pause_origin['ready'] is True
-        assert feeds == ['G1 E55 F400', 'G1 E50 F400']
+        assert feeds == ['G1 E80 F400', 'G1 E50 F400']
         assert calls.count('WIPE_NOZZLE XY_ONLY=1\nM400') == 1
     else:
         with pytest.raises(ValueError): material._standalone_filament()._execute_filament(FakeCommand(), 2, 'load', plan)
@@ -939,13 +939,15 @@ def test_load_plan_binds_transition_target_and_explanation(service_material):
     material._record_hotend_material('h2', old, purged=True)
     material.cmd_SET_FILAMENT(profile_command(material, PROFILE=json.dumps(new).encode().hex()))
     plan = material._filament_plan(2, 'load', 1)
-    assert plan['target'] == 240
-    assert 'Material transition: 240 C' in plan['description']
+    # Different families with overlapping ranges load at the middle of the
+    # overlap (owner spec, R5-MATERIAL-FAMILY-PURGE): PETG 220-260, PLA 190-240.
+    assert plan['target'] == 230
+    assert 'loading at 230 C, the middle of the shared 220–240 C range' in plan['description']
     assert plan['previous_material']['materials'] == [old]
     # Bounds and history are part of the reviewed token, not an unreviewed override.
     material._record_hotend_material('h2', dict(old, nozzle_temp_min=240, nozzle_temp_max=242), purged=True)
     changed = material._filament_plan(2, 'load', 1)
-    assert changed['target'] == 240
+    assert changed['target'] == 230
 
 
 @pytest.mark.parametrize('incoming,previous,target,expected', [
@@ -1159,13 +1161,13 @@ def test_sunlu_simulated_pla_petg_round_trip_plans(service_material):
     material._record_hotend_material('h3', other, purged=True)
     material._record_hotend_material('h2', pla, purged=True)
     for incoming, load_target, unload_target, shaping in (
-            (petg, 220, 250, 'petg'), (pla, 240, 220, 'pla')):
+            (petg, 230, 250, 'petg'), (pla, 230, 220, 'pla')):  # middle of PLA/PETG overlap
         material.cmd_SET_FILAMENT(profile_command(
             material, PROFILE=json.dumps(incoming).encode().hex()))
         load = material._filament_plan(2, 'load', 1)
         assert load['target'] == load_target
         assert load['identity'] == incoming
-        assert load['feed_mm'] == 55 and load['purge_mm'] == 50
+        assert load['feed_mm'] == 80 and load['purge_mm'] == 50
         assert 'wipe' in load['description']
         # Simulated successful feed/purge and sensor input, not physical evidence.
         material._record_hotend_material('h2', incoming, purged=True)
@@ -1217,7 +1219,7 @@ def test_cross_material_purge_setting_selects_and_binds_review(service_material)
     material._record_hotend_material('h2', dict(incoming, material='PETG'), purged=True)
     cross = material._filament_plan(2, 'load', 1)
     assert cross['purge_mm'] == 95 and cross['purge_source'] == 'cross_material'
-    assert cross['feed_mm'] == same['feed_mm'] == 55
+    assert cross['feed_mm'] == same['feed_mm'] == 80
     assert 'purge 95 mm' in cross['description']
     material.cross_material_purge_mm = 110
     changed = material._filament_plan(2, 'load', 1)
@@ -1391,7 +1393,7 @@ def test_public_service_load_uses_managed_sequence_once(sequence_material, monke
     monkeypatch.setattr('wm_material.run_standalone_extrusion_sequence', lambda printer, script: scripts.append(script))
     command = FakeCommand(ACTION='load', HEAD='2', ID='public-load')
     material.cmd_FILAMENT_SERVICE(command)
-    assert scripts == ['G1 E55 F400', 'G1 E50 F400']
+    assert scripts == ['G1 E80 F400', 'G1 E50 F400']
     assert material.filament_operation['head'] == 'h2'
     assert material.filament_operation['id'] == 'public-load'
     assert material.filament_operation['state'] == 'complete'
@@ -1456,3 +1458,37 @@ def test_public_service_does_not_choose_an_ace_slot(print_material):
         material.cmd_FILAMENT_SERVICE(FakeCommand(ACTION='load', HEAD='2'))
     assert not objects['gcode'].scripts
     assert material.filament_operation['state'] == 'refused'
+
+
+def test_insert_timeout_offers_the_same_load_again_and_alerts_while_waiting(service_material, monkeypatch):
+    """ATTENTION-ALERTS: the insert wait drives the alert (and its head shake from
+    inside the Load); a timeout names its reason and the Load to retry. The
+    heater stays off until Retry."""
+    from types import SimpleNamespace
+    material, objects, state = service_material
+    calls, waits = [], []
+    heater = {'temperature': 250, 'target': 0, 'can_extrude': True}
+    clock = [1.]
+    material.filament_operation = dict(id='timeout-test', session=material.session_id, head='h2', state='running')
+    def pause(deadline):
+        clock[0] = deadline + 1.
+    material.printer.get_reactor = lambda: SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    material._attention = SimpleNamespace(in_wait=lambda: waits.append(material.filament_operation.get('phase')))
+    objects['extruder2'] = SimpleNamespace(get_status=lambda now: dict(heater))
+    state['toolhead']['extruder'] = 'extruder2'
+    def run(script):
+        calls.append(script)
+        if 'TARGET=' in script:
+            heater['target'] = float(script.split('TARGET=')[1])
+    objects['gcode'] = SimpleNamespace(run_script_from_command=run)
+    material._filament_planning()._prepare_service = lambda head, context: run(
+        "SET_HEATER_TEMPERATURE HEATER=extruder%d TARGET=%.3f" % (head, context["heat_target"]))
+    plan = {'service': {}, 'target': 250, 'head': 'h2', 'class': 'pla',
+            'identity': material._profiles()[0]['h2']}
+    with pytest.raises(ValueError, match='No filament detected at Head 3 in 3 minutes'):
+        material._standalone_filament()._execute_filament(FakeCommand(), 2, 'load', plan)
+    operation = material.filament_operation
+    assert operation['reason'] == 'insert_timeout'
+    assert operation['retry'] == {'head': 'h2', 'action': 'load', 'source': None}
+    assert operation['state'] == 'failed' and heater['target'] == 0
+    assert waits and set(waits) == {'inserting'}

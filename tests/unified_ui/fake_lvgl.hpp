@@ -13,7 +13,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
+#include <set>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -61,16 +64,46 @@ struct DeferredSizes {DeferredSizes(){defer_sizes=true;}~DeferredSizes(){defer_s
 void pos(void*p,int x,int y){auto*n=static_cast<Node*>(p);n->x=x;n->y=y;}void size(void*p,int w,int h){auto*n=static_cast<Node*>(p);n->w=w;n->h=h;n->width_fixed=true;n->height_fixed=true;if(defer_sizes)n->pending_layout=true;}
 void align(void*p,int anchor,int x,int y){assert(anchor==1);pos(p,x,y);}
 int width(void*p){auto*n=static_cast<Node*>(p);return n->pending_layout?0:n->w-n->inset_x;}int height(void*p){auto*n=static_cast<Node*>(p);return n->pending_layout?0:n->h-n->inset_y;}
-void coords(void*p,void*out){auto*n=static_cast<Node*>(p);auto*a=static_cast<short*>(out);a[0]=n->x;a[1]=n->y;a[2]=n->x+n->w-1;a[3]=n->y+n->h-1;}
+// lv_obj_get_coords: the node's own position, or with screen_coords set its
+// screen position (the sum of its ancestors' positions), as on the device.
+bool screen_coords=false;
+void coords(void*p,void*out){auto*n=static_cast<Node*>(p);int x=n->x,y=n->y;if(screen_coords)for(auto*a=n->parent;a;a=a->parent){x+=a->x;y+=a->y;}
+ auto*a=static_cast<short*>(out);a[0]=x;a[1]=y;a[2]=x+n->w-1;a[3]=y+n->h-1;}
 unsigned count(void*p){return static_cast<Node*>(p)->children.size();}void*child(void*p,int i){return static_cast<Node*>(p)->children.at(i);}void*parent(void*p){return static_cast<Node*>(p)->parent;}
-void send(Node*n,int code){auto callbacks=n->callbacks;for(auto cb:callbacks)if(cb.code==code||cb.code==0){Event e{n,code,cb.data};cb.fn(&e);}}
+// Button-caption sweep (tests/test_unified_ui.py): with WMP_CAPTION_SWEEP set,
+// each distinct caption of a button-sized clickable widget is written as one
+// JSON line when the button is tapped, when it is deleted and at exit.
+struct CaptionSweep {
+ std::FILE*out=nullptr;std::set<std::string>seen;
+ CaptionSweep(){if(const char*path=std::getenv("WMP_CAPTION_SWEEP"))out=std::fopen(path,"w");}
+ ~CaptionSweep(){if(!out)return;for(const auto&n:nodes)if(n->live)button(n.get());std::fclose(out);}
+ static std::string quoted(const std::string&text){std::string q="\"";for(char c:text){if(c=='"'||c=='\\')q+='\\';if(c=='\n'){q+="\\n";continue;}q+=c;}return q+"\"";}
+ void button(const Node*b){
+  if(!out||!b||!(b->flags&2)||b->h>80||b->w>400)return;
+  for(const auto*c:b->children)caption(b,c);
+ }
+ // One caption label of a clickable widget; also for wide rows whose
+ // caption box is the label's own (setting rows).
+ void caption(const Node*b,const Node*c){
+  if(!out||!b||!c)return;
+  if(c->live&&c->is_label&&!c->text.empty()){
+   char line[256];std::snprintf(line,sizeof(line),",\"font\":%lu,\"w\":%d,\"h\":%d,\"mode\":%d,\"button_w\":%d,\"button_h\":%d}\n",
+    static_cast<unsigned long>(c->font_address),c->w,c->h,c->label_long_mode,b->w,b->h);
+   auto row="{\"text\":"+quoted(c->text)+line;
+   if(seen.insert(row).second)std::fputs(row.c_str(),out);
+  }
+ }
+};
+CaptionSweep caption_sweep;
+void send(Node*n,int code){if(code==7)caption_sweep.button(n);auto callbacks=n->callbacks;for(auto cb:callbacks)if(cb.code==code||cb.code==0){Event e{n,code,cb.data};cb.fn(&e);}}
 int event_send(void*p,int code,void*){assert(static_cast<Node*>(p)->live);send(static_cast<Node*>(p),code);return 1;}
 // Vendor maintenance bytes read by the nozzle scrub (nozzle_scrub_vendor.hpp).
 unsigned char vendor_rapid_mode=1,vendor_selected[4]={0,0,0,0},vendor_pairing_failed=0;std::uint32_t vendor_heads=4;
+void*vendor_rows[6]={}; // auto_check_rows: the Maintenance auto_check_prepare_page row buttons
 unsigned char guide_selected[4]={0,0,0,0};std::uint32_t vendor_calibration_status=0;
 // lv_disp_get_inactive_time: milliseconds since the last touch. 0 is a touch now.
 std::uint32_t inactive_ms=3600000;std::uint32_t inactive(void*){return inactive_ms;}
-void del(void*p){auto*n=static_cast<Node*>(p);assert(n->live);send(n,33);auto children=n->children;for(auto*c:children)del(c);n->live=false;n->callbacks.clear();if(n->parent){auto&v=n->parent->children;v.erase(std::remove(v.begin(),v.end(),n),v.end());}}
+void del(void*p){auto*n=static_cast<Node*>(p);assert(n->live);caption_sweep.button(n);send(n,33);auto children=n->children;for(auto*c:children)del(c);n->live=false;n->callbacks.clear();if(n->parent){auto&v=n->parent->children;v.erase(std::remove(v.begin(),v.end(),n),v.end());}}
 void clean(void*p){auto children=static_cast<Node*>(p)->children;for(auto*c:children)del(c);}
 bool unbind(void*p,void(*fn)(void*)){auto&v=static_cast<Node*>(p)->callbacks;for(auto it=v.begin();it!=v.end();++it)if(it->fn==fn){v.erase(it);return true;}return false;}
 const char*get_text(void*p){return static_cast<Node*>(p)->text.c_str();}
@@ -110,7 +143,47 @@ void move_to_index(void*obj,int index){
  assert(from!=children.end()&&index>=0&&static_cast<std::size_t>(index)<children.size());
  children.erase(from);children.insert(children.begin()+index,node);
 }
-void remove_style(void*,void*,unsigned){}void style(void*,int,int){}void color(void*p,std::uint32_t v,int){static_cast<Node*>(p)->line_color=v;}void one_int(void*,int){}void text(void*p,const char*value){++text_writes;static_cast<Node*>(p)->text=value;}void update(void*p){auto*n=static_cast<Node*>(p);++n->layout_updates;n->pending_layout=false;for(auto*c:n->children)update(c);if(layout_hook)layout_hook(n);}
+void remove_style(void*,void*,unsigned){}void style(void*,int,int){}void color(void*p,std::uint32_t v,int){static_cast<Node*>(p)->line_color=v;}void one_int(void*,int){}void text(void*p,const char*value){++text_writes;static_cast<Node*>(p)->text=value;}// A label nobody sized gets the height LVGL measures on a layout update:
+// lines times its font's line height. A wrapping label (LV_LABEL_LONG_WRAP,
+// the default) with a set width wraps at spaces, with glyphs taken as half
+// the font size wide; other long modes and unsized widths keep one line per
+// newline. Fonts other than the stock Myriad Pro sizes count as Regular 16.
+void label_font(std::uintptr_t font,int&px,int&line){
+ struct F{std::uintptr_t a;int px,line;};
+ static const F fonts[]={{MyriadPro_Bold_20,20,MyriadPro_Bold_20_line_height},{MyriadPro_Bold_24,24,MyriadPro_Bold_24_line_height},
+  {MyriadPro_Bold_30,30,MyriadPro_Bold_30_line_height},{MyriadPro_Regular_16,16,MyriadPro_Regular_16_line_height},
+  {MyriadPro_Regular_20,20,MyriadPro_Regular_20_line_height},{MyriadPro_Regular_22,22,MyriadPro_Regular_22_line_height},
+  {MyriadPro_Regular_24,24,MyriadPro_Regular_24_line_height}};
+ px=16;line=MyriadPro_Regular_16_line_height;for(const auto&f:fonts)if(f.a==font){px=f.px;line=f.line;}
+}
+int label_lines(const std::string&text,int columns){
+ int lines=0;std::size_t start=0;
+ while(true){
+  const auto end=text.find('\n',start);const auto segment=text.substr(start,end==std::string::npos?std::string::npos:end-start);
+  int used=0,count=1;std::size_t i=0;
+  while(i<segment.size()){
+   while(i<segment.size()&&segment[i]==' ')++i;
+   int word=0;while(i<segment.size()&&segment[i]!=' '){if((static_cast<unsigned char>(segment[i])&0xc0)!=0x80)++word;++i;}
+   if(!word)break;
+   const int need=used?used+1+word:word;
+   if(need<=columns){used=need;continue;}
+   if(used){++count;used=0;}
+   while(word>columns){++count;word-=columns;}
+   used=word;
+  }
+  lines+=count;
+  if(end==std::string::npos)break;
+  start=end+1;
+ }
+ return lines;
+}
+void measure_label(Node*n){
+ if(!n->is_label||n->height_fixed)return;
+ int px=16,line=0;label_font(n->font_address,px,line);
+ const bool wrap=n->label_long_mode<=0&&n->width_fixed;
+ n->h=line*label_lines(n->text,wrap?std::max(1,n->w*2/px):1<<20);
+}
+void update(void*p){auto*n=static_cast<Node*>(p);++n->layout_updates;n->pending_layout=false;for(auto*c:n->children)update(c);measure_label(n);if(layout_hook)layout_hook(n);}
 const void*image_source(void*p){return static_cast<Node*>(p)->image.c_str();}
 int image_type(const void*p){return p&&*static_cast<const char*>(p)?1:3;}
 bool decoder_fails=false;
@@ -142,6 +215,7 @@ void*test_resolve(std::uintptr_t a){
 if(a==0x38626e8){static const std::string asset("stock-white-filament.bin");return const_cast<std::string*>(&asset);}
  if(a==is_rapid_mode)return &fake::vendor_rapid_mode;
  if(a==auto_check_selected)return fake::vendor_selected;
+ if(a==auto_check_rows)return fake::vendor_rows;
  if(a==calibration_selected)return fake::guide_selected;
  if(a==auto_checking_status)return &fake::vendor_calibration_status;
  if(a==current_thr_number)return &fake::vendor_heads;
@@ -176,3 +250,28 @@ if(a==0x38626e8){static const std::string asset("stock-white-filament.bin");retu
 #undef MAP
 }
 }}
+namespace fake {
+// The first live, shown head icon under root (TileArt::head_icon): head 0..3
+// the stock circled number image, -1 the struck ring (a box holding a ring
+// and a two-point line). Null when there is none.
+inline Node*head_icon(Node*root,int head){
+ for(const auto&n:nodes){
+  if(!n->live)continue;
+  bool under=false,shown=true;for(auto*p=n.get();p;p=p->parent){if(p->flags&1)shown=false;if(p==root){under=true;break;}}
+  if(!under||!shown)continue;
+  if(head>=0&&n->image.find("number_icon_"+std::to_string(head+1)+"_re.bin")!=std::string::npos)return n.get();
+  if(head<0&&n->children.size()==2&&n->children[1]->line_point_count==2&&n->children[0]->radius==0x7fff)return n.get();
+ }
+ return nullptr;
+}
+// Live, shown labels under root whose text is "Head 1".."Head 4" or "Detached".
+inline unsigned head_words(Node*root){
+ unsigned count=0;
+ for(const auto&n:nodes){
+  if(!n->live||!n->is_label)continue;
+  bool under=false,shown=true;for(auto*p=n.get();p;p=p->parent){if(p->flags&1)shown=false;if(p==root){under=true;break;}}
+  if(under&&shown&&((n->text.size()==6&&n->text.compare(0,5,"Head ")==0)||n->text=="Detached"))++count;
+ }
+ return count;
+}
+}

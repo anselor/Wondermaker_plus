@@ -818,6 +818,24 @@ int main(){
   context["print_submission"]={{"id",result.id},{"session","helper-1"},{"file","part.gcode"},{"state","submitted"}};
   context["job"]["state"]="paused";context["ace_job"]={{"active",true},{"source","override"},{"file","part.gcode"},{"pairs",payload["pairs"]},{"config_revision",7}};
   lost.observe(context);assert(context["receipts"][result.id]["state"]=="complete");
+  // Live dev-preview-5: STOP during heating. The start went unconfirmed, the
+  // job ran and was cancelled, then standby. The backend's job outcome
+  // resolves it as a start that happened; nothing is sent again.
+  for(const auto*outcome:{"cancelled","complete","error"}){
+   StandaloneBackend stopped;Http slow;slow.fail=true;stopped.print_context([](const Json&){return true;});
+   context["job"]={{"state","idle"},{"id",""}};context["print_submission"]=Json::object();context["ace_job"]=nullptr;stopped.observe(context);
+   auto ticket=stopped.submit(request);stopped.deliver(slow);stopped.deliver(slow);
+   // A preparation still in progress is not counted against the readback limit.
+   context["print_submission"]={{"id",ticket.id},{"session","helper-1"},{"file","part.gcode"},{"state","pending"}};
+   for(int i=0;i<20;++i)stopped.observe(context);
+   assert(context["receipts"][ticket.id]["state"]=="pending");
+   context["print_submission"]["state"]="submitted";
+   for(int i=0;i<10;++i)stopped.observe(context);
+   assert(context["receipts"][ticket.id]["state"]=="unknown");
+   context["print_submission"]["job"]=outcome;context["job"]={{"state","standby"},{"id",""}};stopped.observe(context);
+   assert(context["receipts"][ticket.id]["state"]=="complete"&&slow.posts==1);
+   assert(context["receipts"][ticket.id]["message"].get<std::string>().find("Print started")==0);
+  }
   StandaloneBackend failed;Http error;error.fail=true;std::string terminal;
   failed.print_context([](const Json&){return true;},[&](const std::string&s){terminal=s;});
   context["job"]["state"]="idle";context["print_submission"]=Json::object();context["ace_job"]=nullptr;failed.observe(context);

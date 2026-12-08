@@ -11,6 +11,7 @@ class XYHoming:
     CORNER_DISTANCE = 10.
     BACKOFF = 5.
     REPEAT_TOLERANCE = .25
+    UNTIMED_REPEATS = 2
 
     def __init__(self, printer):
         self.printer = printer
@@ -116,7 +117,12 @@ class XYHoming:
             # must NOT be compared with that discarded datum. Two subsequent
             # contacts verify the new reference at the same fixed X position.
             # Every approach is bounded to 10 mm at the stock slower speed.
-            for tap in range(3):
+            # The vendor MCU can report a contact time later than the steps it
+            # ran, so the trigger maps beyond the halt. Such a tap stopped at
+            # the switch but has no usable travel: repeat it, never use halt.
+            untimed = 0
+            tap = 0
+            while tap < 3:
                 move_to(y=toolhead.get_position()[1] + self.BACKOFF)
                 toolhead.dwell(1.)
                 toolhead.wait_moves()
@@ -148,6 +154,14 @@ class XYHoming:
                              'motor_positions_steps=%s trigger_y_delta_mm=%.6f halt_y_delta_mm=%s',
                              reference_x, tap + 1, travel, delta, motor_positions,
                              (delta['stepper_x'] - delta['stepper_y']) * .5, halt_y_delta)
+                if any(p['halt'] is not None and abs(p['halt'] - p['start']) < abs(p['trigger'] - p['start'])
+                       for p in motor_positions.values()):
+                    untimed += 1
+                    logging.warning('Fixed-X Y home tap=%d contact could not be timed (trigger beyond halt); '
+                                    'repeat %d of %d: %s', tap + 1, untimed, self.UNTIMED_REPEATS, motor_positions)
+                    if untimed > self.UNTIMED_REPEATS:
+                        raise gcmd.error('Y homing failed: the Y endstop contact could not be timed. Home again.')
+                    continue
                 if hmove.check_no_movement() is not None or not .01 <= travel < 10.:
                     raise gcmd.error('Y homing failed: no valid movement before reference contact (%.5f mm)' % travel)
                 if tap and not 4. <= travel <= 6.:
@@ -155,6 +169,7 @@ class XYHoming:
                 travels.append(travel)
                 if tap == 2 and abs(travels[2] - travels[1]) > self.REPEAT_TOLERANCE:
                     raise gcmd.error('Y homing failed: repeat contacts differ by %.5f mm' % abs(travels[2] - travels[1]))
+                tap += 1
             state.trigger_mcu_pos = {sp.stepper_name: sp.trig_pos for sp in hmove.stepper_positions}
             state.adjust_pos = {}
             printer.send_event('homing:home_rails_end', state, [yrail])

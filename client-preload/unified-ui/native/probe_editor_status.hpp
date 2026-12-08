@@ -112,6 +112,10 @@ inline Json probe_editor_status(const Json&raw,const std::string&session,bool st
    if(!raw["stop_protocol"].is_number_integer()||raw["stop_protocol"]!=1)return unavailable("Unsupported probe stop protocol.");
    out["stop_protocol"]=1;
   }
+  if(raw.contains("reprobe_protocol")&&raw["reprobe_protocol"]==1)out["reprobe_protocol"]=1;
+  // Current Z minus measured contact. Shown only while a finite value is published.
+  if(raw.contains("contact_gap")&&raw["contact_gap"].is_number()&&std::isfinite(raw["contact_gap"].get<double>()))
+   out["contact_gap"]=raw["contact_gap"];
   if(raw.contains("stop_requested")){
    if(!raw["stop_requested"].is_boolean())return unavailable("Invalid probe stop status.");
    out["stop_requested"]=raw["stop_requested"];

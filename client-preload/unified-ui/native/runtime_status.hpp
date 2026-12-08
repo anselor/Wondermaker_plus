@@ -139,8 +139,7 @@ inline void Runtime::worker_step(std::int64_t now)noexcept {
     auto&helper=status.at("wm_material");
     for(auto field=screen.begin();field!=screen.end();++field){
      const auto&name=field.key();
-     if(name.compare(0,13,"maintenance__")==0){
-      if(!field.value().is_null())status["wmp_recovery"][name.substr(13)]=field.value();
+     if(screen_maintenance_field(status,name,field.value())){
      }else if(name=="case_light")status["wmp_case_light"]=field.value();
      else if(name=="door_1"||name=="door_2"){
       if(!field.value().is_null())status["gcode_button Door_button"+name.substr(4)]["state"]=field.value();
@@ -155,7 +154,8 @@ inline void Runtime::worker_step(std::int64_t now)noexcept {
    auto material_query=material_poll_.bound()?(compact_receipts?MaterialPoll::compact_query():MaterialPoll::live_query()):MaterialPoll::initial_query();
    query+="&"+(present?MaterialPoll::with_openace(material_query):material_query);
   }
-  if(std::find(objects.begin(),objects.end(),"wmp_case_light")!=objects.end())query+="&wmp_case_light=enabled,policy_version";
+  if(std::find(objects.begin(),objects.end(),"wmp_case_light")!=objects.end())query+="&wmp_case_light=enabled,policy_version,attention_enabled";
+  if(std::find(objects.begin(),objects.end(),"wmp_attention")!=objects.end())query+="&wmp_attention";
   if(std::find(objects.begin(),objects.end(),"configfile")!=objects.end())query+="&configfile=save_config_pending,save_config_pending_items";
   for(const auto*door:{"gcode_button Door_button1","gcode_button Door_button2"})
    if(std::find(objects.begin(),objects.end(),door)!=objects.end())query+="&gcode_button%20"+std::string(door+13)+"=state";
@@ -498,10 +498,6 @@ inline void Runtime::reconcile_operation(Json&out,const std::shared_ptr<const wm
   out["receipts"][op.value("id","")]={{"owner",out["owner"]},{"session",out["session"]},{"action","remove_unit"},{"state",state},{"message",message}};return;
  }
  if(op.value("action","")=="remove_unit"&&state=="unknown")state="pending";
- if(op.value("action","")=="accept_replacement"&&state!="refused"&&
-    snapshot->status_generation>snapshot->delivery.status_generation&&AceAdoption::replacement_accepted(out,op.value("arguments",Json::object())))state="complete";
- const bool replacement_save_failed=op.value("action","")=="accept_replacement"&&snapshot->status_generation>snapshot->delivery.status_generation&&out.value("unit_identity_persistence","")=="failed";
- if(replacement_save_failed&&state!="refused")state="unknown";
- out["receipts"][op.value("id","")]={{"owner",out["owner"]},{"session",out["session"]},{"action",op.value("action","")},{"state",state},{"message",replacement_save_failed?"Replacement identity could not be saved. Check unit status before retrying.":snapshot->delivery_message}};
+ out["receipts"][op.value("id","")]={{"owner",out["owner"]},{"session",out["session"]},{"action",op.value("action","")},{"state",state},{"message",snapshot->delivery_message}};
 }
 }}

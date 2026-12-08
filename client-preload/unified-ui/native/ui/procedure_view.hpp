@@ -4,7 +4,7 @@
 // from the shared step panel inside a PageShell (title, rule, ActionBar), with
 // one state map:
 //   running  -> STOP (when the procedure can be stopped)
-//   stopping -> STOPPING... (disabled), or STOP NOW while the stop is held
+//   stopping -> STOPPING (disabled), or STOP NOW while the stop is held
 //   failed   -> RECOVER (when there is a recovery) and the acknowledge
 //               action (CLOSE by default)
 //   done     -> closes silently
@@ -12,7 +12,7 @@
 #include "lv.hpp"
 #include "action_bar.hpp"
 #include "page_shell.hpp"
-#include "../stock_progress_panel.hpp"
+#include "progress_panel.hpp"
 #include "../running_now.hpp"
 #include <functional>
 #include <string>
@@ -66,6 +66,11 @@ public:
   rendered_.clear();
   return true;
  }
+ // On a surface (normally surface::tab_pane).
+ bool open(const surface::Area&area){
+  if(!area.valid()){close();return false;}
+  return open(area.parent,area.x,area.y,area.w,area.h);
+ }
  void close(){panel_.close();shell_.close();message_=nullptr;rendered_.clear();}
  // Draws the procedure; done closes the view. Returns false once closed.
  // The procedure last described, kept after the view closes so RunningNow
@@ -78,7 +83,7 @@ public:
   std::vector<ActionBar::Action> actions;
   switch(p.state){
    case ProcedureState::running:if(p.stoppable)actions.push_back({"stop","STOP",true});break;
-   case ProcedureState::stopping:actions.push_back({"stopping","STOPPING...",false});break;
+   case ProcedureState::stopping:actions.push_back({"stopping","STOPPING",false});break;
    case ProcedureState::held:actions.push_back({"stop-now","STOP NOW",true});break;
    case ProcedureState::failed:
     actions.push_back({"acknowledge",p.acknowledge,true});
@@ -99,8 +104,8 @@ public:
   lv::hidden(message_,steps);
   return true;
  }
- // While a stop is being delivered: STOPPING... until the next update.
- void stopping_shown(){shell_.actions({ActionBar::Action("stopping","STOPPING...",false)});}
+ // While a stop is being delivered: STOPPING until the next update.
+ void stopping_shown(){shell_.actions({ActionBar::Action("stopping","STOPPING",false)});}
  void*action(const std::string&id)const{return shell_.action(id);}
 private:
  void*message_=nullptr;

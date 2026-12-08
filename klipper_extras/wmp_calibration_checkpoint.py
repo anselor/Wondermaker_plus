@@ -24,8 +24,10 @@ class Checkpoints:
         if attempt is None or any(self.calibration.printer.lookup_object(owner, None) is not None
                                   for owner in ('openace', 'AFC')):
             return nullcontext()  # External owners retain their original persistence policy.
-        if command == 'G29':
-            scope = ('mesh', 'bed_mesh default', None)
+        mesh = re.fullmatch(r'G29(?: BED=([0-9]{2,3}))?', command)
+        if mesh is not None:
+            # Bed Leveling saves the same mesh as default and as bed_<C>.
+            scope = ('mesh', ('bed_mesh default', 'bed_mesh bed_%d' % int(mesh[1] or 55)), None)
         elif command == 'SHAPER_CALIBRATE':
             scope = ('vibration', 'input_shaper',
                      {'shaper_type_x', 'shaper_freq_x', 'shaper_type_y', 'shaper_freq_y'})
@@ -66,7 +68,8 @@ def _apply(snapshot, event):
 class Stage:
     def __init__(self, calibration, attempt, command, scope):
         self.calibration, self.attempt, self.command = calibration, attempt, command
-        self.kind, self.section, self.options = scope
+        self.kind, sections, self.options = scope
+        self.sections = sections if isinstance(sections, tuple) else (sections,)
         self.printer, self.gcode = calibration.printer, calibration.gcode
         self.config = self.printer.lookup_object('configfile')
         self.tracker = calibration._heater_ownership
@@ -90,7 +93,7 @@ class Stage:
                 and self.calibration._current_attempt is self.attempt)
 
     def _allowed(self, section, option=None):
-        return section == self.section and (option is None or self.options is None or option in self.options)
+        return section in self.sections and (option is None or self.options is None or option in self.options)
 
     def _patch(self, name):
         config = self.config
@@ -203,8 +206,9 @@ class Stage:
             if not owned:
                 snapshot = _apply(snapshot, event)
         if completed:
-            for option, value in owned_values.items():
-                snapshot = _apply(snapshot, ('set', self.section, option, value, True))
+            for section, options in owned_values.items():
+                for option, value in options.items():
+                    snapshot = _apply(snapshot, ('set', section, option, value, True))
         parser, pending, dirty = snapshot
         self.config.autosave.fileconfig = parser
         self.config.status_save_pending = pending
@@ -218,15 +222,16 @@ class Stage:
         autosave values are unchanged.
         """
         pending = dict(self.config.status_save_pending)
-        entry = pending.get(self.section)
-        if not isinstance(entry, dict):
-            return
-        remaining = {option: value for option, value in entry.items()
-                     if owned_values.get(option) != value}
-        if remaining:
-            pending[self.section] = remaining
-        else:
-            del pending[self.section]
+        for section, options in owned_values.items():
+            entry = pending.get(section)
+            if not isinstance(entry, dict):
+                continue
+            remaining = {option: value for option, value in entry.items()
+                         if options.get(option) != value}
+            if remaining:
+                pending[section] = remaining
+            else:
+                del pending[section]
         self.config.status_save_pending = pending
         self.config.save_config_pending = bool(pending)
 
@@ -254,7 +259,7 @@ class Stage:
             raise ValueError('Previous vibration settings restoration was not confirmed')
 
     def _values(self):
-        values = {}
+        result = {section: {} for section in self.sections}
         if self.foreign_shaping:
             raise ValueError('Another command changed the vibration settings')
         for action, section, option, value, owned in self.events:
@@ -263,9 +268,19 @@ class Stage:
             if owned and not self._allowed(section, option):
                 raise ValueError('Calibration changed settings outside its completed type')
             if owned and action == 'remove':
-                values.clear()
+                result[section].clear()
             elif owned and action == 'set':
-                values[option] = value
+                result[section][option] = value
+        # The first section is the result; later ones (bed_<C>) are copies the
+        # command may also save, checked the same way when present.
+        for section in self.sections[1:]:
+            if not result[section]:
+                del result[section]
+        for values in result.values():
+            self._check(values)
+        return result
+
+    def _check(self, values):
         required = self.options if self.options is not None else {'version', 'points', 'x_count', 'y_count'}
         if not required.issubset(values):
             raise ValueError('Calibration did not produce a complete owned result')
@@ -287,7 +302,6 @@ class Stage:
             if (x_count < 2 or y_count < 2 or len(rows) != y_count
                     or any(len(row) != x_count or not all(math.isfinite(point) for point in row) for row in rows)):
                 raise ValueError('Completed mesh result is invalid')
-        return {self.section: values}
 
     def __exit__(self, error_type, error, tb):
         try:
@@ -296,11 +310,11 @@ class Stage:
                 return False
             self._authority()
             values = self._values()
-            self._restore_pending(completed=True, owned_values=values[self.section])
+            self._restore_pending(completed=True, owned_values=values)
             digest = publish(self.config, self.gcode, self.path, values, expected=self.disk_before)
             self._authority()
             self.record.update(state='saved', sha256=digest)
-            self._clear_saved_pending(values[self.section])
+            self._clear_saved_pending(values)
             return False
         except Exception as failed:
             error = failed

@@ -67,6 +67,27 @@ int main(){
  assert(!flow.act(data,"DISCARD").empty());
  op["sequence"]=3;op["state"]="discarded";flow.observe(data);assert(!flow.pending());
  assert(flow.act(data,"SAVE").empty());
+ // Re-probe acts on the open adjustment, then follows the new preparation:
+ // Stop applies to it and the next jog uses the new receipt token.
+ {
+  ProbeEditorFlow f;
+  auto d=data;auto&edit=d["probe_editor"];
+  edit["state"]="idle";
+  assert(!f.begin(d,request,true).empty());
+  edit["state"]="editing";edit["request"]=request;edit["sequence"]=0;edit["token"]=token;
+  f.observe(d);
+  assert(f.act(d,"REPROBE").empty()&&f.message()=="This printer does not support Re-probe.");
+  edit["reprobe_protocol"]=1;edit["stop_protocol"]=1;
+  assert(f.act(d,"REPROBE")=="_WMP_PROBE_EDITOR SESSION="+session+" REQUEST="+request+" SEQ=1 ACTION=REPROBE TOKEN="+token);
+  assert(f.act(d,"REPROBE").empty()&&f.pending());
+  edit["state"]="aborting";edit["sequence"]=1;f.observe(d);assert(f.pending()&&f.stop_request(d).is_null());
+  edit["state"]="preparing";edit.erase("token");f.observe(d);
+  assert(f.pending()&&f.stop_request(d)["request"]==request);
+  edit["state"]="editing";edit["token"]=std::string(32,'e');
+  f.observe(d);
+  assert(!f.pending()&&f.act(d,"JOG","0.1").find("SEQ=2 ACTION=JOG TOKEN="+std::string(32,'e'))!=std::string::npos);
+  edit["state"]="jogging";edit["sequence"]=2;f.observe(d);assert(f.act(d,"REPROBE").empty());
+ }
  // Stock ACCEPT can reject an unadjusted position by finalizing with no value.
  // Explain that outcome without turning it into a successful calibration.
  {

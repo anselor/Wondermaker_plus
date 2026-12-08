@@ -505,3 +505,56 @@ def test_stop_during_g29_homing_is_one_plain_line():
     with pytest.raises(RuntimeError):
         gcode.run_script('G999')
     assert out == ['// Calibration cancelled before Y homing']
+
+
+# R5-CAL-SKIP-HOMED: calibration does not re-home axes that are already homed
+# with a valid reference. Stock G29 homes by design and is unchanged.
+
+def _render(name, printer):
+    import jinja2
+    body = _macro(name).split('gcode:', 1)[1]
+    script = '\n'.join(line.split('#', 1)[0] for line in body.splitlines())
+    return [line.strip() for line in jinja2.Environment('{%', '%}', '{', '}').from_string(script)
+            .render(printer=printer, params={}).splitlines() if line.strip()]
+
+
+def _probe_printer(**change):
+    printer = {'print_stats': {'state': 'standby'},
+               'save_variables': {'variables': {'fail_flag': 0, 'probe_tool': 0}},
+               'gcode_macro Z_HOMING': {'z_raise': 5},
+               'toolhead': {'homed_axes': 'xyz'},
+               'wmp_recovery': {'z_reference_valid': True},
+               'wm_material': {'attachment': {'state': 'attached', 'head': 'h0'}}}
+    for key, value in change.items():
+        if key == 'probe_tool':
+            printer['save_variables']['variables']['probe_tool'] = value
+        elif key == 'homed':
+            printer['toolhead']['homed_axes'] = value
+        elif key == 'z_valid':
+            printer['wmp_recovery']['z_reference_valid'] = value
+        elif key == 'head':
+            printer['wm_material']['attachment']['head'] = value
+    return printer
+
+
+def test_probe_calibration_skips_homing_with_head1_already_homed():
+    assert 'G28 P0' not in _render('_WMP_PROBE_CALIBRATE', _probe_printer())
+
+
+@pytest.mark.parametrize('change', [dict(homed='xy'), dict(z_valid=False), dict(head='h2'), dict(probe_tool=2)])
+def test_probe_calibration_homes_when_the_head1_datum_is_not_current(change):
+    assert 'G28 P0' in _render('_WMP_PROBE_CALIBRATE', _probe_printer(**change))
+
+
+def test_stock_g29_still_homes():
+    printer = _probe_printer()
+    assert 'G28 P0' in _render('G29', printer)
+
+
+@pytest.mark.parametrize('homed,valid,skipped', [('xyz', True, True), ('xy', True, False), ('xyz', False, False)])
+def test_stock_worker_g28_is_skipped_only_when_already_homed(homed, valid, skipped):
+    p, runner = setup()
+    p.objects['toolhead'] = SimpleNamespace(get_status=lambda now: {'homed_axes': homed})
+    p.objects['wmp_recovery'] = SimpleNamespace(get_status=lambda now: {'z_reference_valid': valid})
+    runner.cmd_run(Command('G28'))
+    assert p.sent == ([] if skipped else ['G28']) and not runner.failure

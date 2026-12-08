@@ -14,9 +14,13 @@ import stat
 try:
     from .wmp_screen_state import ScreenState, StaleMetadata
     from .wmp_screen_files import ScreenFiles
+    from . import wmp_attention
+    from . import wmp_preload
 except ImportError:
     from wmp_screen_state import ScreenState, StaleMetadata
     from wmp_screen_files import ScreenFiles
+    import wmp_attention
+    import wmp_preload
 
 # JSON operation records already owned by WM+. No parallel operation authority.
 RECORDS = {
@@ -27,11 +31,11 @@ RECORDS = {
     'recovery_temperatures': '_recovery_temperatures', 'resume_progress': '_resume_progress',
     'nozzle_save': 'nozzle_save',
 }
-MAINTENANCE = ('bed_clearance', 'bed_clearance_protocol', 'bed_raise_available', 'bed_mesh_discard_available', 'platform_stall_recovery_pending', 'z_reference_valid', 'homing', 'calibration_failed', 'calibration_active',
+MAINTENANCE = ('bed_clearance', 'bed_clearance_protocol', 'bed_raise_available', 'bed_mesh_discard_available', 'bed_temperature_max', 'platform_stall_recovery_pending', 'z_reference_valid', 'homing', 'calibration_failed', 'calibration_active',
                'calibration_active_reason', 'probe_editor', 'calibration_session',
                'calibration_checkpoint', 'calibration_save_result', 'calibration_attempt_protocol',
-               'calibration_ticket_protocol', 'calibration_cancel_protocol', 'homing_operation_protocol',
-               'homing_raw_protocol', 'calibration_checkpoint_protocol', 'calibration_next_ticket',
+               'calibration_cancel_protocol', 'homing_operation_protocol',
+               'homing_raw_protocol', 'calibration_checkpoint_protocol',
                'calibration_attempt', 'nozzle_scrub', 'xy_probe_height', 'calibration_progress', 'nozzle_touch', 'identification')
 
 
@@ -50,6 +54,8 @@ def schema():
                   recovery_restore_error='', saved_print_offer={}, print_preparation={}, completed_print={}, paused_filament={},
                   paused_toolhead_actions={}, toolchange_pause={}, filament_position={},
                   physical_mapping=[], case_light={}, door_1=None, door_2=None,
+                  attention={'active': False, 'owners': [], 'waits': [], 'shake': False},
+                  preload=wmp_preload.status_of(None),
                   nozzle_edit_ready=False, nozzle_edit_reason='')
     values.update(('maintenance__'+key, None) for key in MAINTENANCE)
     return values
@@ -68,13 +74,16 @@ class MaterialScreen:
         self._meta_epoch = 0
         self._last_error = None
         self._completed_file = None
+        self._finished_submission = None
+        self._job_submission = None
+        self._job_running = False
         self.state = ScreenState(material.session_id, schema(), {'core': self._core,
             'filament': lambda: material._material_status().screen_details()})
 
     def install(self):
         self.printer.add_object('wmp_screen', self)
         self.printer.lookup_object('webhooks').register_endpoint('wmp/screen/metadata', self.handle_metadata)
-        self.printer.register_event_handler('virtual_sdcard:reset_file', self._reset_completed_file)
+        self.printer.register_event_handler('virtual_sdcard:reset_file', self._sd_reset_file)
         self.printer.register_event_handler('klippy:ready', self.ready)
         for event in ('klippy:shutdown', 'klippy:disconnect'):
             self.printer.register_event_handler(event, self.stop)
@@ -180,6 +189,14 @@ class MaterialScreen:
     def _reset_completed_file(self, *args):
         self._completed_file = None
 
+    def _sd_reset_file(self, *args):
+        current = self._completed_file
+        if current is not None and current[3] is not None:
+            # The job's submission is kept apart and re-attached when the
+            # job is observed again (_dispatched_submission).
+            logging.info('WM+ stream binding of screen submission %s dropped by reset_file', current[3])
+        self._reset_completed_file()
+
     def bind_completed_file(self, filename, stream, submission_id=None):
         self._reset_completed_file()
         if not filename or stream is None:
@@ -193,26 +210,120 @@ class MaterialScreen:
             self._completed_file = (stream, filename,
                                     [info.st_dev, info.st_ino, info.st_size, sec, nsec],
                                     submission_id)
+            if submission_id is not None and submission_id != self._job_submission:
+                self._job_submission = submission_id
+                self._job_running = False
+                self._publish_job(submission_id, 'printing')
+
+    def _publish_job(self, submission_id, job):
+        """Record on print_submission what became of its SD job.
+
+        "printing" once the job is observed, then "complete", "cancelled",
+        "error" or "ended". The screen reads any of these as a confirmed
+        start; state stays "submitted" for older readers.
+        """
+        record = getattr(getattr(self, 'material', None), 'print_submission', None)
+        if isinstance(record, dict) and record.get('id') == submission_id:
+            record['job'] = job
+
+    def _end_job(self, state):
+        if self._job_submission is None:
+            return
+        outcome = state if state in ('complete', 'cancelled', 'error') else 'ended'
+        logging.info('WM+ screen submission %s job %s', self._job_submission, outcome)
+        self._publish_job(self._job_submission, outcome)
+        self._finished_submission = self._job_submission
+        self._job_submission = None
+        self._job_running = False
+
+    def _dispatched_submission(self, filename):
+        """The screen submission whose SD start this stream may be.
+
+        An openACE (or deferred) start can open the SD stream after
+        WMP_START_PRINT returns, so the explicit bind there misses it. A
+        submission is adopted once: after its job completes or ends it is
+        never attached to a later stream of the same file.
+        """
+        material = getattr(self, 'material', None)
+        record = getattr(material, 'print_submission', None)
+        if (isinstance(record, dict) and record.get('state') == 'submitted'
+                and record.get('file') == filename
+                and record.get('session') == getattr(material, 'session_id', None)
+                and isinstance(record.get('id'), str) and record['id'] != self._finished_submission):
+            return record['id']
+        return None
+
+    def _adopt_submission(self, filename, seen):
+        current = self._completed_file
+        if current is None or current[1] != filename or current[3] is not None:
+            return
+        adopted = self._dispatched_submission(filename)
+        record = getattr(getattr(self, 'material', None), 'print_submission', None)
+        if adopted is None:
+            if seen == 'complete' and getattr(self, '_unadopted_logged', None) is not current[0]:
+                self._unadopted_logged = current[0]
+                record = record if isinstance(record, dict) else {}
+                logging.info('WM+ completion of %s has no screen submission: id=%s state=%s file=%s '
+                             'session_matches=%s finished=%s', filename, record.get('id'),
+                             record.get('state'), record.get('file'),
+                             record.get('session') == getattr(self.material, 'session_id', None),
+                             self._finished_submission)
+            return
+        self._completed_file = current[:3] + (adopted,)
+        self._job_submission = adopted
+        self._job_running = seen == 'printing'
+        self._publish_job(adopted, 'printing')
+        logging.info('WM+ adopted screen submission %s for %s (%s)', adopted, filename, seen)
 
     def _observe_completion(self, stats, stream):
         state, filename = stats.get('state'), stats.get('filename')
         if state in ('printing', 'paused') and filename:
             current = self._completed_file
             if stream is not None and (current is None or current[0] is not stream):
-                self.bind_completed_file(filename, stream)
+                # A reopened stream of the same unfinished job keeps its submission.
+                kept = (current[3] if current is not None and current[1] == filename
+                        and current[3] != self._finished_submission else None)
+                adopted = None if kept else self._dispatched_submission(filename)
+                self.bind_completed_file(filename, stream, kept or adopted)
+                if adopted is not None:
+                    logging.info('WM+ adopted screen submission %s for %s (stream)', adopted, filename)
+            # The job may be observed printing while WMP_START_PRINT is still
+            # "pending" (file scan, openACE start); adopt once it is submitted.
+            self._adopt_submission(filename, 'printing')
+            current = self._completed_file
+            if current is not None and current[3] is not None and current[3] == self._job_submission:
+                self._job_running = True
         elif state == 'complete' and filename:
             summary = {'filename': filename}
+            self._adopt_submission(filename, 'complete')
             current = self._completed_file
             if current is not None and current[1] == filename:
                 summary['file_revision'] = current[2]
                 if current[3] is not None:
                     summary['submission_id'] = current[3]
+                    self._finished_submission = current[3]
+            self._end_job('complete')
             for field in ('print_duration', 'filament_used'):
                 value = stats.get(field)
                 if type(value) in (int, float) and math.isfinite(value) and value >= 0:
                     summary[field] = value
             return summary
         else:
+            # print_stats.set_current_file() resets the state to standby with
+            # the new filename, and an openACE start resumes the SD job later.
+            # A submission bound at dispatch is not ended by that standby:
+            # only a job observed printing ends on standby.
+            current = self._completed_file
+            if (state == 'standby' and self._job_submission is not None and not self._job_running
+                    and current is not None and current[3] == self._job_submission):
+                return {}
+            # virtual_sdcard:reset_file (a cancel) may already have dropped
+            # the stream binding; the job's submission is tracked apart.
+            current = self._completed_file
+            if current is not None and current[3] is not None:
+                self._finished_submission = current[3]
+            if state in ('standby', 'cancelled', 'error'):
+                self._end_job(state)
             self._reset_completed_file()
         return {}
 
@@ -333,7 +444,8 @@ class MaterialScreen:
                               maintenance.get('maintenance__z_reference_valid'),
                               getattr(self.printer, 'quick_stop_flag', False),
                               m._print_cancel_active(), m._recovery_attempt_active(), mapping)
-        pause_key = (context, {k: origin.get(k) for k in ('id', 'head', 'serviced', 'ready', 'filament_required')},
+        pause_key = (context, {k: origin.get(k) for k in ('id', 'head', 'serviced', 'ready', 'filament_required',
+                     'filament_change', 'declared_filament', 'declaration_note')},
                      id(getattr(self.printer.lookup_object('virtual_sdcard', None), 'current_file', None)),
                      repair.get('state'), dock_preflight)
         changes.update(self._cached('paused', pause_key, lambda: dict(
@@ -352,7 +464,7 @@ class MaterialScreen:
                   changes['paused_filament'], maintenance.get('maintenance__identification'),
                   ace_live.get('tag_revision'), ace_live.get('slot_presence'),
                   ace_material.get('filament_repair'), ace_live.get('recovery_pending'),
-                  getattr(m, 'load_feed_mm', 55.), getattr(m, 'load_purge_mm', 50.),
+                  getattr(m, 'load_feed_mm', 80.), getattr(m, 'load_purge_mm', 50.),
                   getattr(m, 'cross_material_purge_mm', None))
         previous = self._memo.get('filament_review')
         if previous != review:
@@ -361,7 +473,11 @@ class MaterialScreen:
                 self.state.invalidate_metadata('filament')
         changes['physical_mapping'] = [saved.get('box_modify_t%d' % i) for i in range(4)]
         light = self.printer.lookup_object('wmp_case_light', None)
-        changes['case_light'] = dict(enabled=light.enabled, policy_version=2) if light is not None else {}
+        changes['case_light'] = dict(enabled=light.enabled, policy_version=2,
+            attention_enabled=bool(getattr(light, 'attention_enabled', False) and getattr(light, 'attention_usable', False))
+        ) if light is not None else {}
+        changes['attention'] = wmp_attention.status_of(self.printer)
+        changes['preload'] = wmp_preload.status_of(m)
         for index in (1, 2):
             changes['door_%d' % index] = self._object('gcode_button Door_button%d' % index, now).get('state')
         return changes

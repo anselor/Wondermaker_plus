@@ -55,10 +55,12 @@ struct ScrubFacts {
 // evidence: status of another attempt, such as the previous one's failure
 // before the backend has admitted this run, changes nothing.
 //
-// Attention signal: requested on entry to ReturnPrompt, Scrub, Cooled and
-// Recheck. While it is on, a screen touch after it started (touched) or
-// either door going from closed to open in fresh status releases it; it is
-// not requested again until the next such entry.
+// Attention signal: requested (VALUE=1) on entry to ReturnPrompt, Scrub,
+// Cooled and Recheck and released (VALUE=0) when the flow leaves them by
+// CONFIRM or a cancel. A failure or an out-of-band cancel drops it unsent: the
+// backend's END or failure cleanup releases it. A touch or a door edge does
+// not release it: the shared ack (attention_signal.hpp) and Klipper's door
+// handling stop the alert, and Klipper alerts again while the wait lasts.
 //
 // Re-check: when the worker reaches its park send (park_reached) on a brush
 // run and fresh status for the bound request flags heads, the worker stays
@@ -85,8 +87,6 @@ class NozzleScrubFlow {
  ScrubStop stop_ = ScrubStop::None;
  unsigned heads_ = 0, head_ = 0;
  bool combined_ = false, brush_ = true, fresh_ = false, attention_ = false;
- double attention_since_ = 0;                      // the signal was last requested
- int doors_ = -1;                                  // open doors in the latest fresh status that had them; -1 none yet
  // Heat for head_ confirmed by the backend; only then is a zero target a clear.
  bool heat_acked_ = false, reheat_sent_ = false;
  std::string session_, latest_session_, request_, reheat_command_, error_;
@@ -131,19 +131,10 @@ class NozzleScrubFlow {
 
  static std::string number(unsigned value) { return std::to_string(value); }
  void queue(const std::string& command) { queue_.push_back(command); }
- void set_attention(bool on, double now) {
+ void set_attention(bool on, double) {
   if (on == attention_) return;
   attention_ = on;
-  if (on) attention_since_ = now;
   queue(std::string("_WMP_SCRUB_ATTENTION VALUE=") + (on ? "1" : "0"));
- }
- // Bit n set while door n+1 is open. A door that opens releases the signal;
- // one already open when it started does not.
- void observe_doors(const Json& snapshot, double now) {
-  const int doors = integer(snapshot, "doors", -1);
-  if (doors < 0 || doors > 3) return;
-  if (doors_ >= 0 && (doors & ~doors_)) set_attention(false, now);
-  doors_ = doors;
  }
  void begin_cancelling(double now) {
   if (state_ != ScrubState::Cancelling) {
@@ -546,11 +537,6 @@ class NozzleScrubFlow {
   if (restore && rapid_sent_) { cancel_wanted_ = true; return; }
   end_scrub(now, restore);
  }
- // A screen touch at the flow clock time at. It releases the signal when the
- // signal started no later than the touch.
- void touched(double at) {
-  if (attention_ && at >= attention_since_) set_attention(false, at);
- }
  // The worker is at its final park send.
  void park_reached(double now) {
   if (state_ != ScrubState::Calibrate || deciding_) return;
@@ -591,9 +577,6 @@ class NozzleScrubFlow {
   else if (!stale_) { stale_ = true; stale_since_ = now; }
   // The clock alone ends an unattended scrub, whatever the status.
   if (state_ == ScrubState::Scrub && now - scrub_since_ >= kUnattended) cool(now);
-  // Before the state changes: a door opening in the status that starts the
-  // signal is not an opening after it.
-  if (fresh_) observe_doors(snapshot, now);
   if (fresh_) observe_fresh(snapshot, now);
   // The worker is never held without a bound. A cancel that the backend does
   // not report as ended stops the run; status that stays stale, or that is
