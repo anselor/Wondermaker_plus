@@ -54,6 +54,11 @@ class FilamentState:
                 if not callable(original) or name in guarded:
                     continue
                 def notify(original=original, head=head, name=name):
+                    operation = getattr(self.material, "filament_operation", {}) or {}
+                    if (name.startswith("filament") and operation.get("action") == "unload"
+                            and operation.get("state") in ("pending", "running")
+                            and operation.get("head") == "h%d" % head):
+                        return  # WM+'s own Unload of this head: the sensor clearing is expected.
                     if any(self.material.printer.lookup_object(owner, None) is not None
                            for owner in ("openace", "AFC")):
                         return original()

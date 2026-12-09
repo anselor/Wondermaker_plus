@@ -8,6 +8,15 @@
 #include <cmath>
 #include "../openace-compat/screen1113/source/client/worker_bridge.hpp"
 namespace wmp_ui {
+// The COLOR an identity is written back with. openACE publishes a clear slot
+// as its RGB plus transparent=true; sending the RGB alone would record an
+// opaque colour, so a clear identity is sent as RRGGBB00 (openACE COLOR-01).
+inline Json openace_identity_colour(const Json&identity){
+ const auto colour=identity.at("color");
+ if(identity.value("transparent",Json())!=Json(true)||!colour.is_string())return colour;
+ auto text=colour.get<std::string>();if(!text.empty()&&text.front()=='#')text.erase(0,1);
+ return text.size()==6?Json(text+"00"):colour;
+}
 // Existing typed command path; no raw G-code and no direct network I/O here.
 // Caller supplies the normalized revision and fresh raw status on the GUI thread.
 // ScreenWorker revalidates the generated command/session at delivery time.
@@ -65,7 +74,7 @@ public:
      auto temperature=profile.value("nozzle_temp",double(filament_default_temperature(material)));
      if(!std::isfinite(temperature)||temperature<1||temperature>350||std::trunc(temperature)!=temperature)
       return {"","refused","Enter a whole-number loading temperature from 1 to 350 C."};
-     request["fields"]={{"material",material},{"color",profile.at("color")},{"vendor",profile.at("brand")},{"nozzle_temp",int(temperature)}};
+     request["fields"]={{"material",material},{"color",openace_identity_colour(profile)},{"vendor",profile.at("brand")},{"nozzle_temp",int(temperature)}};
     }else{
      const auto&draft=r.arguments.at("draft");
      const auto unit=draft.at("id").get<std::string>();
@@ -97,7 +106,7 @@ public:
    }
    else if(r.action=="save_identity") {
     const auto&draft=r.arguments.at("draft");const auto&id=draft.at("identity");
-    request={{"action","set_filament"},{"fields",{{"material",id.at("material")},{"color",id.at("color")}}}};
+    request={{"action","set_filament"},{"fields",{{"material",id.at("material")},{"color",openace_identity_colour(id)}}}};
     std::string key;
     if(draft.value("kind","")=="ace") {request["unit"]=draft.at("unit");request["slot"]=draft.at("slot");key=draft.at("unit").get<std::string>()+":"+std::to_string(draft.at("slot").get<int>());}
     else {request["head"]=draft.at("head");key=draft.at("head").get<std::string>();}

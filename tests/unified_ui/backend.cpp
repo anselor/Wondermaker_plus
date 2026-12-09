@@ -71,6 +71,29 @@ int main(int argc,char**argv){
  raw["management"]["units"]["ace1"]=Json::object();raw["management"]["source_settings"]["ace1:0"]=Json::object();raw["management"]["identity_settings"]["ace1:0"]=raw["management"]["identity_settings"]["h0"];
  backend.update(raw,"rev",true);edit.arguments["draft"]={{"id","ace1:0"},{"kind","ace"},{"unit","ace1"},{"slot",0},{"identity",draft["identity"]}};
  receipt=backend.submit(edit);assert(receipt.state=="pending");q=channel.take();assert(q.command.find("UNIT=\"ace1\" SLOT=0")!=std::string::npos);channel.settle(q.ticket);
+ // openACE clear filament: an unchanged clear colour goes back as RRGGBB00,
+ // never the bare RGB that would record white.
+ {
+  auto clear=edit;auto&identity=clear.arguments["draft"]["identity"];identity["color"]="#FFFFFF";identity["transparent"]=true;
+  assert(backend.submit(clear).state=="pending");q=channel.take();
+  assert(q.command.find("COLOR=FFFFFF00 ")!=std::string::npos&&q.command==wmp_openace::management_command(raw,q.request));channel.settle(q.ticket);
+  identity["color"]="#A0B0C0";assert(backend.submit(clear).state=="pending");q=channel.take();
+  assert(q.command.find("COLOR=A0B0C000 ")!=std::string::npos);channel.settle(q.ticket);
+  identity.erase("transparent");identity["color"]="#123456";assert(backend.submit(clear).state=="pending");q=channel.take();
+  assert(q.command.find("COLOR=123456 ")!=std::string::npos);channel.settle(q.ticket);
+  identity["color"]="#FFFFFF";identity["transparent"]=false;assert(backend.submit(clear).state=="pending");q=channel.take();
+  assert(q.command.find("COLOR=FFFFFF ")!=std::string::npos);channel.settle(q.ticket);
+  identity["transparent"]=nullptr;assert(backend.submit(clear).state=="pending");q=channel.take();
+  assert(q.command.find("COLOR=FFFFFF ")!=std::string::npos);channel.settle(q.ticket);
+  // Only alpha 00 is a colour word; other lengths and alphas are refused.
+  for(const auto*bad:{"FFFFFF80","#FFFFFFFF","FFFFF","FFFFFFF00"}){
+   bool refused=false;
+   try{(void)wmp_openace::management_command(raw,{{"action","set_filament"},{"unit","ace1"},{"slot",0},{"fields",{{"material","PLA"},{"color",bad}}}});}
+   catch(const std::runtime_error&){refused=true;}
+   assert(refused);
+  }
+  assert(wmp_openace::management_command(raw,{{"action","set_filament"},{"unit","ace1"},{"slot",0},{"fields",{{"material","PLA"},{"color","#ffffff00"}}}}).find("COLOR=ffffff00 ")!=std::string::npos);
+ }
  // Rename with complete assignment inventory only; omitted or changed assignments refuse.
  raw["default_tool_map"]={{"0",{{"unit","ace1"},{"slot",0},{"head","h0"}}},{"1",{{"unit",nullptr},{"slot",nullptr},{"head","h1"}}}};
  backend.update(raw,"rev",true);Request rename={"save_unit","rev","openace",{{"draft",{{"id","ace1"},{"name","Front ACE"},{"assignments",{{"ace1:0","h0"}}}}}}};
@@ -180,4 +203,27 @@ int main(int argc,char**argv){
  assert(backend.submit(mapping).state=="pending");
  q=channel.take();assert(q.ticket&&q.command==wmp_openace::management_command(modern,q.request));channel.settle(q.ticket);
 
+ // The openACE editor path (OPENACE_SET_FILAMENT with EXPECT_SESSION) for a
+ // slot and a hand-fed head: the same clear rule.
+ {
+  wmp_openace::UiChannel editor_channel;OpenAceBackend editor_backend(editor_channel);
+  const Json editor_raw=Json::parse(R"({"session_id":4,"editor":{"write_fence":1,"session":"4","revision":7,
+   "heads":{"h2":{"filament":{}}},
+   "units":{"ace0":{"slots":[{"index":1,"filament":{"material":"PLA","color":"#FFFFFF","transparent":true}}]}}}})");
+  editor_backend.update(editor_raw,"rev",true);
+  Json slot={{"id","ace0:1"},{"kind","ace"},{"unit","ace0"},{"slot",1},{"identity",{{"brand","Generic"},{"material","PLA"},{"color","#FFFFFF"},{"transparent",true},{"nozzle_temp",210}}}};
+  Json head={{"id","external:h2"},{"kind","external"},{"head","h2"},{"identity",slot["identity"]}};
+  for(auto draft_case:{slot,head}){
+   const std::string address=draft_case.value("kind","")=="ace"?"UNIT=\"ace0\" SLOT=1":"HEAD=\"h2\"";
+   Request save={"save_identity","rev","openace",{{"draft",draft_case}}};
+   assert(editor_backend.submit(save).state=="pending");auto e=editor_channel.take();
+   assert(e.command=="OPENACE_SET_FILAMENT "+address+" MATERIAL=\"PLA\" COLOR=FFFFFF00 TEMP=210 VENDOR=\"Generic\" EXPECT_SESSION=4 EXPECT_REVISION=7");editor_channel.settle(e.ticket);
+   save.arguments["draft"]["identity"].erase("transparent");save.arguments["draft"]["identity"]["color"]="#00FF00";
+   assert(editor_backend.submit(save).state=="pending");e=editor_channel.take();
+   assert(e.command.find(" COLOR=00FF00 ")!=std::string::npos);editor_channel.settle(e.ticket);
+   save.arguments["draft"]["identity"]["color"]="#FFFFFF";save.arguments["draft"]["identity"]["transparent"]=false;
+   assert(editor_backend.submit(save).state=="pending");e=editor_channel.take();
+   assert(e.command.find(" COLOR=FFFFFF ")!=std::string::npos);editor_channel.settle(e.ticket);
+  }
+ }
 }

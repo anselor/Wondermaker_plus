@@ -435,7 +435,7 @@ inline void StockAceFilaments::render_source(int width){
   for(unsigned i=0;i<material_options_.size();++i){if(i)options+="\n";options+=material_options_[i];if(material_options_[i]==current)selected=i;}
   dropdown(materials,options,selected);
   bind(materials,"material-dropdown");enabled(materials,editable);
-  const auto colour_text=source_colour_.empty()?identity_display_text(identity,"color",""):source_colour_;
+  const auto colour_text=filament_clear(identity)?std::string("Clear"):source_colour_.empty()?identity_display_text(identity,"color",""):source_colour_;
   label(pane_,colour_text,256,168+dy,width-268,28);
   auto*swatch=panel(pane_,156,156+dy,88,48);std::uint32_t colour=lv::theme::muted;
   stock_rgb(source_colour_.empty()?identity_display_text(identity,"color",""):source_colour_,colour);

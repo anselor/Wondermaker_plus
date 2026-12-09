@@ -11,27 +11,35 @@ inline void clip_appearance(void*object,int radius=-1){
 struct AppearanceTile {int x,y,w,h;std::uint32_t colour;};
 // Fill the entire swatch. Native rounded-corner clipping trims partial edge
 // cells smoothly; never discard whole cells to approximate a curved outline.
-inline std::vector<AppearanceTile> translucent_tiles(const Json&identity,int width,int height){
+// Checker of light (235) and mid (155) grey cells; `tinted` mixes the colour
+// in 4:1, untinted is the plain grey checker.
+inline std::vector<AppearanceTile> checker_tiles(unsigned long rgb,bool tinted,int width,int height){
  std::vector<AppearanceTile> result;
- if(identity_display_text(identity,"appearance","standard")!="translucent")return result;
- const auto hex=identity_display_text(identity,"color","#888888");
- const auto rgb=std::stoul(hex.substr(1),nullptr,16);
  const int cell=width<40?4:8;
  for(int y=0;y<height;y+=cell)for(int x=0;x<width;x+=cell){
   const int w=std::min(cell,width-x),h=std::min(cell,height-y);
   const unsigned neutral=((x/cell+y/cell)%2)?155:235;
   std::uint32_t shade=0xff000000U;
-  for(unsigned shift:{0u,8u,16u})shade|=((((rgb>>shift)&255u)*4+neutral)/5)<<shift;
+  for(unsigned shift:{0u,8u,16u})shade|=(tinted?((((rgb>>shift)&255u)*4+neutral)/5):neutral)<<shift;
   result.push_back({x,y,w,h,shade});
  }
  return result;
 }
+inline std::vector<AppearanceTile> translucent_tiles(const Json&identity,int width,int height){
+ if(identity_display_text(identity,"appearance","standard")!="translucent")return {};
+ const auto hex=identity_display_text(identity,"color","#888888");
+ return checker_tiles(std::stoul(hex.substr(1),nullptr,16),true,width,height);
+}
+// Clear filament (openACE "transparent"): the untinted checker, whatever its
+// recorded RGB or appearance.
+inline bool filament_clear(const Json&identity){return identity.is_object()&&identity.value("transparent",Json())==Json(true);}
 // Additional colours (beyond "color") each appearance allows: Gradient 4
 // (5 in total), Co-extrusion 2 (3 in total), Standard and Translucent none.
 inline unsigned filament_extra_colour_limit(const std::string&appearance){
  return appearance=="gradient"?4u:appearance=="co-extrusion"?2u:0u;
 }
 inline std::vector<AppearanceTile> filament_appearance_tiles(const Json&identity,int width,int height){
+ if(filament_clear(identity))return width<1||height<1?std::vector<AppearanceTile>():checker_tiles(0,false,width,height);
  const auto appearance=identity_display_text(identity,"appearance","standard");
  if(appearance=="translucent")return translucent_tiles(identity,width,height);
  if((appearance!="gradient"&&appearance!="co-extrusion")||width<1||height<1)return {};

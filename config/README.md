@@ -388,7 +388,7 @@ on the user:
 | Wait | Alert starts |
 |---|---|
 | Hand-fed Load | the nozzle is hot and filament is expected at the head sensor |
-| Hand-fed Unload on an openACE external head | the filament is to be pulled out |
+| Hand-fed Unload | the tip is formed and the filament is to be pulled out |
 | Pause | M600, a runout on the paused head, or a head change fault |
 | openACE | `openace_ui.attention` is set |
 | Calibration | an attempt has waited for review for 10 s |
@@ -396,7 +396,7 @@ on the user:
 | Nozzle scrub | the scrub prompt (`_WMP_SCRUB_ATTENTION VALUE=1`) |
 
 While a wait alerts, the case light blinks, the waiting head's RGB LED
-(`T<N>_RGB`) flashes amber, and the head shakes once (below). When the alert
+(`T<N>_RGB`) flashes amber, and the head shakes (below). When the alert
 ends the LED shows the vendor colour for that head's filament sensor: blue
 with filament, red without. While `printer.openace.operation` or
 `openace_ui.busy` is set, openACE drives the head LEDs, so no head LED flashes
@@ -410,20 +410,40 @@ The ack only stops these signals; openACE's own attention record is unchanged.
 `printer.wmp_attention` and the `wmp_screen` field `attention` report
 `active`, `owners` (waits alerting), `waits` and `shake`.
 
-The head shake moves the mounted head ±0.3 mm along X (Y when X has less than
-1 mm margin to its limits) about 20 times, about 0.5 s, at no more than the
-configured `max_accel`, and ends where it started. It runs at the start of an
-alert and on each re-alert, with `M400` before and after, and is logged. It
-does not run unless X and Y are homed, a head is mounted and locked, and no
-print is running or paused, no head change, homing, calibration or openACE
-operation runs, and no Load or Unload is moving. Turn it off or on with:
+The head shake moves the mounted head back and forth along X (Y when X has
+less than 1 mm margin to its limits) at 34 Hz in two bursts of 16 strokes
+(about 0.25 s each) with `M400` and a 200 ms dwell between them; each burst
+ends where it started. Each stroke is `accel / (16 × 34²)` mm, run with
+`MINIMUM_CRUISE_RATIO=0`; the acceleration and cruise ratio in use are restored
+straight after, also when a move fails. Input shaping is left on. The owner
+chose 34 Hz and the pattern by ear (2026-12-09); at 45 Hz the frame resonates
+and the whole printer shakes. The shake acceleration is above the printing
+`max_accel` and never above 12000 mm/s².
+
+| Strength | Acceleration | Stroke |
+|---|---|---|
+| `low` | 8000 mm/s² | 0.43 mm (±0.22 mm) |
+| `normal` (default) | 10000 mm/s² | 0.54 mm (±0.27 mm) |
+| `high` | 12000 mm/s² | 0.65 mm (±0.32 mm) |
+
+The shake repeats every 2.5 s, once per case-light flash cycle, until the
+alert stops; a shake that cannot run within 1 s (another command holds the
+G-code queue) is skipped, not made up. Each shake has `M400` before and after
+and is logged. It does not run unless X and Y are homed, a head is mounted and
+locked, and no print is running or paused, no head change, homing, calibration
+or openACE operation runs, and no Load or Unload is moving.
 
 ```gcode
 SET_ATTENTION_SHAKE ENABLE=0
 SET_ATTENTION_SHAKE ENABLE=1
+SET_ATTENTION_SHAKE STRENGTH=low
+SET_ATTENTION_SHAKE STRENGTH=normal
+SET_ATTENTION_SHAKE STRENGTH=high
 ```
 
-The setting is saved as `wmp_attention_shake` and is on by default.
+The settings are saved as `wmp_attention_shake` (on by default) and
+`wmp_attention_shake_strength` (`normal` by default). `printer.wmp_attention`
+reports `shake` and `shake_strength`.
 
 A hand-fed Load that times out waiting for filament (3 minutes) turns the
 heater off and reports `reason: "insert_timeout"` and

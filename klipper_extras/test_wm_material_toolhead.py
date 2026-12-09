@@ -89,8 +89,12 @@ def test_fault_load_actual_completion_keeps_print_origin_and_marks_required(faul
     # pause. A successful unload is not permission to resume without material.
     unload = material._filament_plan(2, 'unload', 1)
     material.filament_operation = {'id': 'paused-service', 'session': material.session_id, 'action': unload['action'], 'state': 'running', 'head': 'h2', 'pause_origin': unload['pause_origin']}
+    def pulled_out(waketime):
+        sensor['filament_detected'] = False  # pulled out at "Pull the filament out"
+        return waketime
+    material.printer.pause = pulled_out
     material._standalone_filament()._execute_filament(FakeCommand(), 2, 'unload', unload)
-    sensor['filament_detected'] = False  # the withdrawn filament clears the head sensor
+    assert sensor['filament_detected'] is False
     with pytest.raises(ValueError, match='Load or check filament in Head 3'):
         material._toolchange_repair()._check_fault_service_complete(record, 1)
     sensor['filament_detected'] = True  # new filament presented at the gears

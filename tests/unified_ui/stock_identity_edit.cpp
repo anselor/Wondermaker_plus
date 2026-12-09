@@ -82,6 +82,30 @@ int main(){
   assert(filament_edit_identity(external["sources"][0])==identity);
  }
 
+ // openACE clear filament: kept through edits that pass it or leave the
+ // colour alone; a colour chosen without it is opaque.
+ {
+  auto clear=ace;clear["sources"][0]["identity"]["color"]="#FFFFFF";clear["sources"][0]["identity"]["transparent"]=true;
+  Capture saved;
+  assert(edit.begin_source(clear,"external:h1","brand"));
+  assert(edit.choose_fields(clear,{{"brand","Generic"},{"material","PETG"},{"color","#FFFFFF"},{"nozzle_temp",240},{"transparent",true}},saved).state=="pending");
+  assert(saved.request.arguments["draft"]["identity"]["transparent"]==true);
+  assert(edit.begin_source(clear,"external:h1","material"));
+  assert(edit.choose(clear,"PETG",saved).state=="pending");
+  assert(saved.request.arguments["draft"]["identity"]["transparent"]==true);
+  assert(edit.begin_source(clear,"external:h1","brand"));
+  assert(edit.choose_fields(clear,{{"brand","Generic"},{"material","PLA"},{"color","#FFFFFF"}},saved).state=="pending");
+  assert(!saved.request.arguments["draft"]["identity"].contains("transparent"));
+  assert(edit.begin_source(clear,"external:h1","brand"));
+  assert(edit.choose_fields(clear,{{"color","#FFFFFF"},{"transparent",false}},saved).state=="pending");
+  assert(!saved.request.arguments["draft"]["identity"].contains("transparent"));
+  assert(edit.begin_source(clear,"external:h1","brand"));
+  assert(edit.choose_fields(clear,{{"color","#FFFFFF"},{"transparent","yes"}},saved).state=="refused");
+  auto standalone=clear;standalone["owner"]="standalone";
+  assert(edit.begin_source(standalone,"external:h1","brand"));
+  assert(edit.choose_fields(standalone,{{"color","#FFFFFF"},{"transparent",true}},saved).state=="refused");
+ }
+
  auto first=source;first["id"]="ace0:0";first["kind"]="ace";first["unit"]="ace0";first["slot"]=0;
  auto second=first;second["id"]="ace0:1";second["slot"]=1;second["identity"]["color"]="#445566";
  ace["sources"]=Json::array({first,second,source});

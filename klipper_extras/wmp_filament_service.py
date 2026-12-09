@@ -461,7 +461,7 @@ class FilamentService:
             steps.append(("heating", "Wait for nozzle temperature"))
             if sensed_load:
                 steps.append(("inserting", "Insert filament"))
-        steps.append(("feeding", "Feed filament" if action == "load" else "Retract filament"))
+        steps.append(("feeding", "Feed filament" if action == "load" else "Form tip, don't pull yet"))
         if action == "load":
             steps.append(("purging", "Purge nozzle"))
             if "service" in plan:
@@ -470,8 +470,8 @@ class FilamentService:
             returning = dict(plan["service"], needs_home=False, attachment={"head": "h%d" % head})
             steps.extend(service_progress_steps(plan["service"]["return_head"], returning, "returning"))
         steps.append(("finishing", "Finish and turn heater off"))
-        if plan.get("direct_report") and action == "unload":
-            steps.append(("removing", "Remove filament"))
+        if action == "unload":  # Only once the tip is formed and the tail is clear of the gears.
+            steps.append(("removing", "Pull the filament out"))
         self.material.filament_operation["steps"] = [{"phase": phase, "label": label} for phase, label in steps]
         try:
             self.material._filament_checkpoint(steps[0][0])
@@ -578,10 +578,10 @@ class FilamentService:
                     raise ValueError("Heater shutdown is not confirmed")
                 if sensed_load and presence(self.material.printer.get_reactor().monotonic()) != "loaded":
                     raise ValueError("Head %d sensor shows no filament after loading. Check the filament path, then press Load again." % (head + 1))
-            if plan.get("direct_report") and action == "unload":
+            if action == "unload":
                 reactor = self.material.printer.get_reactor()
                 deadline = reactor.monotonic() + 180
-                self.material.filament_operation.update(message="Remove filament from Head %d" % (head + 1))
+                self.material.filament_operation.update(message="Pull the filament out of Head %d" % (head + 1))
                 self._filament_checkpoint("removing")
                 while presence(reactor.monotonic()) != "empty":
                     getattr(self.material, "_attention", None) and self.material._attention.in_wait()
@@ -639,7 +639,7 @@ class FilamentService:
         if plan.get("pause_origin"):
             self.material._pause_origin["ready"] = action == "load"
         message = "Filament loaded." if action == "load" else "Filament unloaded."
-        if action == "unload" and not plan.get("direct_report"):
+        if action == "unload" and presence_or_none(self.material.printer.get_reactor().monotonic()) == "loaded":
             message += " Please remove filament."
         self.material.filament_operation.update(state="complete", message=message)
         if not managed:

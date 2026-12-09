@@ -52,7 +52,7 @@ public:
      const auto identity=source.value("identity",Json::object());
      slots[slot]={{"color",identity_display_text(identity,"color","#555555")},
                   {"appearance",identity_display_text(identity,"appearance","standard")},
-                  {"additional_colors",identity.value("additional_colors",Json::array())}};
+                  {"additional_colors",identity.value("additional_colors",Json::array())},{"transparent",filament_clear(identity)}};
     }
     units.push_back(slots);
    }
@@ -73,7 +73,7 @@ public:
     external.push_back({{"id",id},{"state",loaded.value("state","unknown")},{"identity",{
      {"color",identity_display_text(identity,"color","#888888")},
      {"appearance",identity_display_text(identity,"appearance","standard")},
-     {"additional_colors",identity.value("additional_colors",Json::array())}}}});
+     {"additional_colors",identity.value("additional_colors",Json::array())},{"transparent",filament_clear(identity)}}}});
    }
   }
   Json signature={{"stale",stale},{"units",units},{"external",external},{"alert",alert},{"width",width},{"height",height}};

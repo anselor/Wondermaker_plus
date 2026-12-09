@@ -166,7 +166,7 @@ def test_composed_moonraker_subscription(feed_binary,scenario):
         if scenario=='legacy_devices':
             status['wmp_screen']['owner']='openace'
             status['openace']={'session_id':7,'devices':{'units':{'ace0':{'connected':True,'counter':1}}},
-                               'inventory':{'ace0:0':{'material':'PLA','color':'#008060','weight':900}}}
+                               'inventory':{'ace0:0':{'material':'PLA','color':'#008060','transparent':True,'weight':900}}}
         if scenario=='missing_heater':del status['extruder']
         if scenario=='missing_target':del status['extruder']['target']
         replies=[dict(id=1,result=dict(status=status,eventtime=now))]
@@ -184,7 +184,7 @@ def test_composed_moonraker_subscription(feed_binary,scenario):
             time.sleep(.3)
             replies=[dict(method='notify_status_update',params=[
                 {'openace':{'devices':{'units':{'ace0':{'connected':True,'counter':2}}},
-                            'inventory':{'ace0:0':{'material':'PLA','color':'#008060','weight':899}}}},now+.3]),
+                            'inventory':{'ace0:0':{'material':'PLA','color':'#008060','transparent':True,'weight':899}}}},now+.3]),
                 dict(method='notify_filelist_changed',params=[])]
         connection.sendall(b''.join(frame(json.dumps(dict(jsonrpc='2.0',**reply)).encode()) for reply in replies))
     with server(handler) as port:

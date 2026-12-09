@@ -57,17 +57,22 @@ public:
   if(!found)return refused("Filament source is no longer available.");
   if(!cosmetic){const auto edit=mode_of(s).filament_edit(draft_.value("head",""));if(!edit)return refused(edit.reason);}
   const auto why=backend.unavailable("save_identity");if(!why.empty())return refused(why);
-  if(!fields.is_object()||fields.empty()||fields.size()>(owner_=="standalone"?9u:4u))return refused("Invalid filament fields.");
+  if(!fields.is_object()||fields.empty()||fields.size()>(owner_=="standalone"?9u:5u))return refused("Invalid filament fields.");
   for(auto it=fields.begin();it!=fields.end();++it){
    const bool text=it.key()=="brand"||it.key()=="material"||it.key()=="color"||(owner_=="standalone"&&it.key()=="appearance");
    const bool temperature=it.key()=="nozzle_temp"||(owner_=="standalone"&&(it.key()=="nozzle_temp"||it.key()=="nozzle_temp_min"||it.key()=="nozzle_temp_max"||it.key()=="bed_temp"));
    const bool palette=owner_=="standalone"&&it.key()=="additional_colors";
-   if((text&&!it.value().is_string())||(temperature&&!it.value().is_number())||
-      (palette&&!it.value().is_array())||(!text&&!temperature&&!palette))return refused("Invalid filament fields.");
+   const bool clear=owner_=="openace"&&it.key()=="transparent";
+   if((text&&!it.value().is_string())||(temperature&&!it.value().is_number())||(palette&&!it.value().is_array())||
+      (clear&&!it.value().is_boolean())||(!text&&!temperature&&!palette&&!clear))return refused("Invalid filament fields.");
   }
   if(fields.contains("material")&&fields["material"]!=draft_["identity"].value("material",""))
    for(const auto*key:{"nozzle_temp","nozzle_temp_min","nozzle_temp_max","bed_temp"})draft_["identity"].erase(key);
   for(auto it=fields.begin();it!=fields.end();++it)draft_["identity"][it.key()]=it.value();
+  // Clear filament (openACE "transparent") stays clear unless a colour is
+  // chosen without it; only true is kept, as the projection publishes it.
+  if(fields.contains("color")&&!fields.contains("transparent"))draft_["identity"].erase("transparent");
+  if(draft_["identity"].value("transparent",Json())!=Json(true))draft_["identity"].erase("transparent");
   // openACE publishes RGB in uppercase. Keep the submitted draft comparable
   // to the authoritative identity that confirms this save.
   if(owner_=="openace"){

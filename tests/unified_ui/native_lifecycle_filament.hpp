@@ -118,6 +118,46 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  RuntimeReceiptTest::adoption_status(presence_runtime,colour_data,colour_raw,port.now);presence_runtime.gui_step();
  assert(!RuntimeReceiptTest::pending(presence_runtime,false));
  assert(!page_button("Filament settings saved.")&&!page_button("SAVE"));
+ // openACE clear filament through the same editor: a material change keeps
+ // the slot clear (COLOR=FFFFFF00); a colour picked afterwards is opaque.
+ {
+  colour_data["sources"][0]["identity"]["transparent"]=true;colour_data["receipts"]=Json::object();
+  RuntimeReceiptTest::adoption_status(presence_runtime,colour_data,colour_raw,port.now);presence_runtime.gui_step();
+  auto edit_slot=[&]{
+   fake::send(page_button("Slot 1"),7);presence_runtime.gui_step();
+   fake::Node*edit=nullptr;for(const auto&node:fake::nodes)if(node->live&&node->text=="Edit")for(auto*p=node->parent;p;p=p->parent)if(p==presence_page)edit=node->parent;
+   assert(edit);fake::send(edit,7);presence_runtime.gui_step();
+  };
+  edit_slot();assert(page_button("Clear"));
+  fake::Node*material=nullptr;for(const auto&node:fake::nodes)if(node->live&&node->options.find("PLA\nPETG")==0)for(auto*p=node->parent;p;p=p->parent)if(p==presence_page)material=node.get();
+  assert(material);fake::send(material,31);material->selected=1;fake::send(material,28);presence_runtime.gui_step();
+  fake::send(page_button("SAVE"),7);presence_runtime.gui_step();
+  auto clear_request=presence_channel.take();
+  assert(clear_request.command.find("MATERIAL=\"PETG\"")!=std::string::npos&&clear_request.command.find(" COLOR=FFFFFF00 ")!=std::string::npos);
+  presence_channel.settle(clear_request.ticket);
+  colour_data["sources"][0]["identity"]["material"]="PETG";colour_data["sources"][0]["identity"].erase("nozzle_temp");
+  colour_data["receipts"]={{std::to_string(clear_request.ticket),{{"state","complete"},{"message","Confirmed"}}}};
+  RuntimeReceiptTest::adoption_status(presence_runtime,colour_data,colour_raw,port.now);presence_runtime.gui_step();
+  assert(!RuntimeReceiptTest::pending(presence_runtime,false));
+  if(!page_button("Slot 1")){fake::send(page_button("BACK"),7);presence_runtime.gui_step();}
+  edit_slot();
+  fake::Node*swatch=nullptr;for(const auto&node:fake::nodes)if(node->live&&node->w==88&&node->h==48)for(auto*p=node->parent;p;p=p->parent)if(p==presence_page)swatch=node.get();
+  assert(swatch&&!swatch->children.empty()); // the clear checker
+  fake::send(swatch,7);
+  auto*modal=static_cast<fake::Node*>(presence_runtime.stock_picker_modal());assert(modal);
+  fake::Node*white=nullptr;for(auto*child:modal->children)if(child->background_color==0xffffffffU&&child->y==288)white=child;
+  assert(white);fake::send(white,7);presence_runtime.gui_step();
+  assert(!page_button("Clear")&&page_button("#ffffff"));
+  fake::send(page_button("SAVE"),7);presence_runtime.gui_step();
+  auto opaque_request=presence_channel.take();
+  assert(opaque_request.command.find(" COLOR=FFFFFF ")!=std::string::npos);
+  presence_channel.settle(opaque_request.ticket);
+  colour_data["sources"][0]["identity"].erase("transparent");
+  colour_data["receipts"]={{std::to_string(opaque_request.ticket),{{"state","complete"},{"message","Confirmed"}}}};
+  RuntimeReceiptTest::adoption_status(presence_runtime,colour_data,colour_raw,port.now);presence_runtime.gui_step();
+  assert(!RuntimeReceiptTest::pending(presence_runtime,false));
+  if(!page_button("Edit unit")){fake::send(page_button("BACK"),7);presence_runtime.gui_step();}
+ }
  // Save the stock unit editor through the typed rename backend, with exact readback.
  fake::send(page_button("Edit unit"),7);presence_runtime.gui_step();
  const auto unit_before=RuntimeReceiptTest::unit_draft(presence_runtime);assert(unit_before.is_object());
@@ -884,8 +924,8 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
    {"filament_operation",{{"id","unload-existing"},{"session","unload-session"},{"head","h2"},
     {"action","unload"},{"state","running"},{"phase","heating"},
     {"steps",Json::array({{{"phase","preparing"},{"label","Position head"}},
-     {{"phase","heating"},{"label","Heat nozzle"}},{{"phase","feeding"},{"label","Retract filament"}},
-     {{"phase","finishing"},{"label","Finish and turn heater off"}}})}}}};
+     {{"phase","heating"},{"label","Heat nozzle"}},{{"phase","feeding"},{"label","Form tip, don't pull yet"}},
+     {{"phase","finishing"},{"label","Finish and turn heater off"}},{{"phase","removing"},{"label","Pull the filament out"}}})}}}};
   unsigned submitted=0,cancelled=0;
   dialog.submit=[&](FilamentProcedureReview&){++submitted;return Receipt{"unexpected","pending",""};};
   dialog.cancel=[&](const std::string&){++cancelled;return true;};
@@ -896,16 +936,25 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   snapshot["heads"][0]["actual"]=220;snapshot["filament_operation"]["phase"]="feeding";
   assert(dialog.reopen_result(parent,snapshot));
   assert(find("2. Heat nozzle"));
-  auto*withdraw=find("3. Unload filament");assert(withdraw);assert(withdraw->text_color==0xffff6600U);
-  assert(find("4. Finish"));
+  auto*withdraw=find("3. Form tip");assert(withdraw);assert(withdraw->text_color==0xffff6600U);
+  assert(find("4. Pull the filament out"));
+  // The hand-fed "removing" wait offers STOP, and STOP cancels this operation.
+  {auto removing=snapshot;removing["filament_operation"]["phase"]="removing";
+   dialog.update(removing);
+   auto*pull=find("4. Pull the filament out");assert(pull&&pull->text_color==0xffff6600U);
+   auto*stop=find("STOP");assert(stop&&!(stop->parent->state&128));
+   std::string stopped;dialog.cancel=[&](const std::string&id){stopped=id;++cancelled;return true;};
+   fake::send(stop->parent,7);assert(cancelled==1&&stopped=="unload-existing");
+   assert(find("STOPPING")&&(find("STOPPING")->parent->state&128));
+   cancelled=0;dialog.cancel=[&](const std::string&){++cancelled;return true;};}
   snapshot["filament_operation"]["state"]="failed";
   snapshot["filament_operation"]["message"]="Withdrawal interrupted; inspect filament.";
   const auto nodes=fake::nodes.size();dialog.update(snapshot);
   dialog.result({{"state","failed"},{"message","Withdrawal interrupted; inspect filament."}});
-  assert(!find("3. Unload filament")&&(withdraw->flags&1)&&fake::nodes.size()==nodes);
+  assert(!find("3. Form tip")&&(withdraw->flags&1)&&fake::nodes.size()==nodes);
   fake::send(find("DONE")->parent,7);assert(!dialog.active());assert(dialog.reopen_result(parent,snapshot));
-  assert(!find("3. Unload filament"));
-  assert(!find("4. Finish"));
+  assert(!find("3. Form tip"));
+  assert(!find("4. Pull the filament out"));
   bool failure_visible=false;for(const auto&n:fake::nodes)if(n->live&&n->text.find("Withdrawal interrupted; inspect filament.")!=std::string::npos)failure_visible=true;
   assert(failure_visible);
   auto*done=find("DONE")->parent;assert(!(done->state&128));fake::send(done,7);

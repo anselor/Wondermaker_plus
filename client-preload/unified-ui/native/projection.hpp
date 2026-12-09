@@ -142,6 +142,8 @@ inline Json identity(const Json&row){
  auto brand=row.value("vendor","");if(brand.empty())brand="Generic";
  Json result={{"brand",brand},{"material",row.value("material","Unknown")},{"color",row.value("color","#888888")}};
  if(row.value("appearance",Json()).is_string())result["appearance"]=row.at("appearance");
+ // openACE clear filament: "color" is its RGB; only true is carried.
+ if(row.value("transparent",Json())==Json(true))result["transparent"]=true;
  if(row.value("additional_colors",Json()).is_array())result["additional_colors"]=row.at("additional_colors");
  for(const auto*key:{"nozzle_temp","nozzle_temp_min","nozzle_temp_max"})if(row.contains(key)&&row[key].is_number()&&(std::string(key)!="nozzle_temp"||row[key].get<double>()>0))result[key]=row[key];
  return result;

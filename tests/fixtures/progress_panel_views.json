@@ -620,6 +620,81 @@
     }
   },
   {
+    "name": "actual-filament-unload-removing-680x320",
+    "consumer": "filament",
+    "width": 680,
+    "height": 320,
+    "fit": true,
+    "view": {},
+    "status": {
+      "owner": "standalone",
+      "session": "fit-session",
+      "fresh": true,
+      "heads": [
+        {
+          "id": "h2",
+          "actual": 38,
+          "target": 0
+        }
+      ],
+      "filament_operation": {
+        "id": "fit-unload",
+        "session": "fit-session",
+        "head": "h2",
+        "action": "unload",
+        "state": "running",
+        "phase": "removing",
+        "message": "Pull the filament out of Head 3",
+        "steps": [
+          {
+            "phase": "homing",
+            "label": "Home X/Y"
+          },
+          {
+            "phase": "docking",
+            "label": "Dock Head 1"
+          },
+          {
+            "phase": "mounting",
+            "label": "Mount Head 3"
+          },
+          {
+            "phase": "preparing",
+            "label": "Position Head 3"
+          },
+          {
+            "phase": "heating",
+            "label": "Wait for nozzle temperature"
+          },
+          {
+            "phase": "feeding",
+            "label": "Form tip, don't pull yet"
+          },
+          {
+            "phase": "return_docking",
+            "label": "Dock Head 3"
+          },
+          {
+            "phase": "return_mounting",
+            "label": "Mount Head 1"
+          },
+          {
+            "phase": "returning",
+            "label": "Position Head 1"
+          },
+          {
+            "phase": "finishing",
+            "label": "Finish and turn heater off"
+          },
+          {
+            "phase": "removing",
+            "label": "Pull the filament out"
+          }
+        ]
+      }
+    }
+  },
+  {
     "name": "actual-calibration-result-800x480",
     "consumer": "calibration",
     "width": 800,
@@ -736,5 +811,4 @@
     },
     "width": 696
   }
-
 ]

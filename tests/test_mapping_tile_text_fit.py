@@ -139,3 +139,9 @@ def test_openace_preview_reasons_fit_notice(fonts):
                'Head 4 has hand-loaded filament; unload it first.', "T31 can't be used right now.",
                'T40 is outside the 32 tools this printer has.', 'T99 is outside the 32 tools this printer has.']
     fits(fonts, 'MyriadPro_Regular_16', reasons, width, 24)
+
+
+def test_editor_colour_text(fonts):
+    # Filament editor colour row (stock_ace_filaments_views.hpp): the hex, or
+    # "Clear" for openACE clear filament, right of the 88 px swatch.
+    fits(fonts, 'MyriadPro_Regular_16', ['Clear', '#FFFFFF'], 670-268, 28)

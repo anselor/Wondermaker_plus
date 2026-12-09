@@ -7,8 +7,8 @@
   },
   "artifact": {
     "file": "screen.so",
-    "sha256": "31973c0f453f7801fb796460fafa1a08f109331eb494bbed417ec8c189a0c28e",
-    "size": 5147144,
+    "sha256": "0a3a51b9c0b5fb5e6086a0028d1ba487838bebc1f5ff6c469c9201b99f2713b5",
+    "size": 5147480,
     "machine": "AArch64",
     "nodelete": true,
     "needed": [

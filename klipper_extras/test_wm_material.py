@@ -76,8 +76,11 @@ class FakePrinter:
     def get_reactor(self):
         return self
     def monotonic(self):
-        return 1.0
+        return getattr(self, 'now', 1.0)
     def pause(self, waketime):
+        # Time passes while a procedure waits (e.g. 3 minutes for nobody to
+        # pull the filament out), so a waiting loop reaches its deadline.
+        self.now = max(getattr(self, 'now', 1.0), waketime)
         return waketime
     def get_status(self, eventtime):
         return {'state': self.state, 'is_paused': self.paused}

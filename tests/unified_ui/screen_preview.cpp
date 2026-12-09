@@ -9,6 +9,7 @@
 // usage: screen_preview <fixture.json> <openace management fixture.json>
 #define WMP_NATIVE_TEST 1
 #include "native/stock_filament_native.hpp"
+#include "native/stock_filament_procedure.hpp"
 #include "native/ui/stock_navigation_tabs.hpp"
 #include "native/stock_raise_bed.hpp"
 #include "native/stock_home_status.hpp"
@@ -555,6 +556,7 @@ Json running_now_scrub(bool attention=false){
 #include "screen_preview_preload.hpp"
 #include "screen_preview_mapping.hpp"
 #include "screen_preview_tools.hpp"
+#include "screen_preview_procedure.hpp"
 #include "screen_preview_editor.hpp"
 int main(int argc,char**argv){
  if(argc!=3){std::cerr<<"usage: screen_preview <fixture.json> <openace management fixture.json>\n";return 2;}
@@ -614,6 +616,7 @@ int main(int argc,char**argv){
  preload_pages(root,pages);
  mapping_preview::pages(root,pages);
  tools_preview::pages(root,pages);
+ procedure_preview::pages(fixture,pages);
  editor_scrolled_pages(pages);
  std::cout<<Json{{"pages",pages},{"scenarios",{{"fixture",fixture},{"openace1080",projected}}}}.dump()<<"\n";
  return 0;

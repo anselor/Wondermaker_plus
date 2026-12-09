@@ -31,12 +31,14 @@ inline Json design_ui(const std::string&root){
  return ui;
 }
 // Projected by production code; appearance identities added to some slots
-// (the source's look: translucent A2, gradient B1, co-extrusion B3).
+// (the source's look: clear A1 (openACE transparent), translucent A2,
+// gradient B1, co-extrusion B3).
 inline Json design_project(const Json&ui){
  const Json status={{"extruder",Json::object()},{"extruder1",Json::object()},{"extruder2",Json::object()},{"extruder3",Json::object()}};
  auto data=project(status,openace_ui_projection(ui),true,"preview");data["fresh"]=true;
  for(auto&s:data["sources"]){
   const auto id=s.value("id","");
+  if(id=="ace0:0")s["identity"]["transparent"]=true;
   if(id=="ace0:1")s["identity"]["appearance"]="translucent";
   if(id=="ace1:0"){s["identity"]["appearance"]="gradient";s["identity"]["additional_colors"]=Json::array({"#f0c020","#3060d0"});}
   if(id=="ace1:2"){s["identity"]["appearance"]="co-extrusion";s["identity"]["additional_colors"]=Json::array({"#f4f4f0","#3060d0"});}

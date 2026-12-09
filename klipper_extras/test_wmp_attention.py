@@ -5,8 +5,9 @@ Any user action ends the alert: a door edge, a screen tap (wmp/attention/ack),
 filament pushed into any head, or the awaited action itself (the wait ends).
 A wait still active 5 minutes after an ack alerts again. The shake runs only
 when X and Y are homed, a head is mounted and locked, nothing is moving, and no
-print is running or paused; it never goes past max_accel and returns to where
-it started.
+print is running or paused; it plays two short 34 Hz bursts at no more than
+the shake ceiling (12000 mm/s^2, owner 2026-12-09), restores the acceleration
+and cruise ratio, and returns to where it started.
 """
 import contextlib
 import logging
@@ -99,7 +100,7 @@ class World:
                          'homing': False, 'bed_clearance': {}, 'platform_stall_recovery_pending': False}
         self.toolhead = {'homed_axes': 'xyz', 'position': [150., 150., 10., 0.],
                          'axis_minimum': [-15., 0., 0., 0.], 'axis_maximum': [300., 300., 300., 0.],
-                         'max_accel': 5000.}
+                         'max_accel': 5000., 'minimum_cruise_ratio': .5}
         self.attachment = {'state': 'attached', 'head': 'h1'}
         self.sensors = [SimpleNamespace(detected=False) for _ in range(4)]
         self.doors = ['RELEASED', 'RELEASED']
@@ -141,8 +142,12 @@ class World:
     def run(self, script):
         for line in script.splitlines():
             self.scripts.append(line)
-            if line.startswith('SAVE_VARIABLE VARIABLE=wmp_attention_shake'):
+            if line.startswith('SAVE_VARIABLE VARIABLE=wmp_attention_shake_strength'):
+                self.saved['wmp_attention_shake_strength'] = line.rsplit('=', 1)[1].strip('"')
+            elif line.startswith('SAVE_VARIABLE VARIABLE=wmp_attention_shake'):
                 self.saved['wmp_attention_shake'] = int(line.rsplit('=', 1)[1]) == 1
+            if line == 'G1 X-0.5407 F12000' and getattr(self, 'fail_moves', False):
+                raise RuntimeError('move refused')
 
     def tick(self, seconds=.6):
         self.reactor.advance(seconds)
@@ -167,21 +172,124 @@ def world():
     return World()
 
 
-def shake_lines(axis='X'):
-    lines = ['M400', 'SAVE_GCODE_STATE NAME=_wmp_attention_shake', 'G91', 'SET_VELOCITY_LIMIT ACCEL=5000',
-             'G1 %s0.3 F6000' % axis]
-    for index in range(wmp_attention.SHAKE_STROKES):
-        lines.append('G1 %s%s0.6 F6000' % (axis, '-' if index % 2 == 0 else ''))
-    lines += ['G1 %s-0.3 F6000' % axis, 'M400', 'SET_VELOCITY_LIMIT ACCEL=5000',
-              'RESTORE_GCODE_STATE NAME=_wmp_attention_shake MOVE=0']
-    return lines
+def fmt(value):
+    return ('%.4f' % value).rstrip('0').rstrip('.')
+
+
+ACCEL = {'low': 8000., 'normal': 10000., 'high': 12000.}
+
+
+def burst(axis, stroke):
+    lines = ['G1 %s%s F12000' % (axis, fmt(stroke / 2))]
+    for index in range(16):
+        lines.append('G1 %s%s%s F12000' % (axis, '-' if index % 2 == 0 else '', fmt(stroke)))
+    return lines + ['G1 %s-%s F12000' % (axis, fmt(stroke / 2))]
+
+
+def shake_lines(axis='X', strength='normal', original=5000., ratio=.5):
+    """One shake: two 34 Hz bursts of 16 strokes (d = accel / (16 * 34^2)) with no
+    cruise, M400 and a 200 ms dwell between them, input shaping untouched, then
+    the limits back."""
+    accel = ACCEL[strength]
+    stroke = accel / (16 * 34. ** 2)
+    return (['M400', 'SAVE_GCODE_STATE NAME=_wmp_attention_shake', 'G91',
+             'SET_VELOCITY_LIMIT ACCEL=%g MINIMUM_CRUISE_RATIO=0' % accel]
+            + burst(axis, stroke) + ['M400', 'G4 P200'] + burst(axis, stroke) + ['M400',
+             'SET_VELOCITY_LIMIT ACCEL=%g MINIMUM_CRUISE_RATIO=%g' % (original, ratio),
+             'RESTORE_GCODE_STATE NAME=_wmp_attention_shake MOVE=0'])
+
+
+def calibration_wait(world):
+    world.recovery['calibration_attempt'] = {'state': 'pending', 'request': 'r1'}
+    world.tick(10.6)
+
+
+def test_shake_pattern_is_the_owners_choice():
+    """Owner, 2026-12-09, by ear: 34 Hz (45 Hz shook the whole printer), two
+    0.25 s bursts 0.2 s apart, accel 8000 / 10000 / 12000 for low / normal / high."""
+    assert {name: profile['accel'] for name, profile in wmp_attention.STRENGTHS.items()} == ACCEL
+    assert wmp_attention.SHAKE_HZ == 34. and wmp_attention.SHAKE_HZ < 42
+    assert (wmp_attention.SHAKE_BURSTS, wmp_attention.SHAKE_BURST_S, wmp_attention.SHAKE_GAP_S) == (2, .25, .2)
+    assert wmp_attention.DEFAULT_STRENGTH == 'normal' and wmp_attention.SHAKE_ACCEL_CEILING == 12000.
+    assert max(ACCEL.values()) <= wmp_attention.SHAKE_ACCEL_CEILING
+    half, strokes = wmp_attention.shake_profile('normal')
+    assert fmt(2 * half) == '0.5407' and strokes == 16             # +-0.27 mm
+
+
+def test_the_whole_pattern_fits_in_one_alert_cycle():
+    strokes = wmp_attention.shake_profile('high')[1]
+    burst_s = strokes / (2 * wmp_attention.SHAKE_HZ)
+    total = wmp_attention.SHAKE_BURSTS * burst_s + (wmp_attention.SHAKE_BURSTS - 1) * wmp_attention.SHAKE_GAP_S
+    assert burst_s <= wmp_attention.SHAKE_BURST_S and total < wmp_attention.SHAKE_PERIOD_S
+
+
+@pytest.mark.parametrize('strength', ['low', 'normal', 'high'])
+def test_every_burst_and_gap_is_at_the_start_position(world, strength):
+    world.saved['wmp_attention_shake_strength'] = strength
+    calibration_wait(world)
+    position = 0.
+    for line in world.scripts:
+        if line.startswith('G1 X'):
+            position += float(line.split()[1][1:])
+        elif line == 'G4 P200' or line.startswith('RESTORE_GCODE_STATE'):
+            assert abs(position) < 1e-9, line
+    assert world.scripts.count('G4 P200') == 1
+
+
+@pytest.mark.parametrize('strength', ['low', 'normal', 'high'])
+def test_shake_strengths(world, strength):
+    if strength != 'normal':
+        world.saved['wmp_attention_shake_strength'] = strength
+    calibration_wait(world)
+    assert world.scripts == shake_lines('X', strength)
+
+
+def test_shake_restores_the_acceleration_and_cruise_ratio_it_found(world):
+    world.toolhead.update(max_accel=20000., minimum_cruise_ratio=.25)
+    calibration_wait(world)
+    assert world.scripts == shake_lines('X', original=20000., ratio=.25)
+
+
+def test_limits_come_back_when_a_move_fails(world):
+    world.fail_moves = True
+    calibration_wait(world)
+    assert world.scripts[-2:] == ['SET_VELOCITY_LIMIT ACCEL=5000 MINIMUM_CRUISE_RATIO=0.5',
+                                  'RESTORE_GCODE_STATE NAME=_wmp_attention_shake MOVE=0']
+    assert 'G1 X0.5407 F12000' not in world.scripts                # stopped at the failure
+
+
+def test_unknown_cruise_ratio_refuses_the_shake(world):
+    del world.toolhead['minimum_cruise_ratio']
+    assert world.attention.shake_refusal(world.reactor.now) == 'the acceleration limit is unknown'
+
+
+def strength_command(**params):
+    return SimpleNamespace(get=lambda name, default=None: params.get(name, default),
+                           get_int=lambda name, default=None, minval=None, maxval=None: int(params.get(name, default)),
+                           respond_info=lambda msg: None, error=lambda message: ValueError(message))
+
+
+def test_strength_setting_is_saved_and_reported(world):
+    assert world.status()['shake_strength'] == 'normal'
+    world.handlers['SET_ATTENTION_SHAKE'](strength_command(STRENGTH='HIGH'))
+    assert 'SAVE_VARIABLE VARIABLE=wmp_attention_shake_strength VALUE="high"' in world.scripts
+    assert world.status()['shake_strength'] == 'high' and world.status()['shake'] is True
+    with pytest.raises(ValueError, match='^STRENGTH must be low, normal or high.$'):
+        world.handlers['SET_ATTENTION_SHAKE'](strength_command(STRENGTH='loud'))
+    with pytest.raises(ValueError, match='^Use ENABLE=0\\|1 or STRENGTH=low\\|normal\\|high.$'):
+        world.handlers['SET_ATTENTION_SHAKE'](strength_command())
+
+
+def test_an_unknown_saved_strength_reads_as_normal(world):
+    world.saved['wmp_attention_shake_strength'] = 'turbo'
+    assert world.status()['shake_strength'] == 'normal'
 
 
 # --- waits and signals -------------------------------------------------------
 
 def test_no_wait_no_signal(world):
     world.tick(5)
-    assert world.status() == {'active': False, 'owners': [], 'waits': [], 'shake': True}
+    assert world.status() == {'active': False, 'owners': [], 'waits': [], 'shake': True, 'shake_strength': 'normal'}
     assert world.light == [] and world.scripts == []
 
 
@@ -369,16 +477,27 @@ def test_no_flash_starts_while_openace_is_busy(world):
 
 # --- shake -----------------------------------------------------------------
 
-def test_shake_runs_once_at_the_start_of_an_alert_and_on_each_re_alert(world, caplog):
+def test_shake_repeats_with_the_light_cycle_until_the_alert_is_stopped(world, caplog):
+    """Owner, 2026-12-08: the shake repeats like the case-light flash until an ack or the wait ends."""
     caplog.set_level(logging.INFO)
+    assert wmp_attention.SHAKE_PERIOD_S == 2.5      # one case-light pattern cycle
     world.recovery['calibration_attempt'] = {'state': 'pending', 'request': 'r1'}
-    world.tick(12)
-    assert world.scripts == shake_lines('X')
-    world.tick(60)
+    world.tick(10.6)                                 # the calibration wait starts alerting
     assert len(world.shakes()) == 1
-    world.ack()
-    world.tick(301)
+    world.tick(2.5)
     assert len(world.shakes()) == 2
+    world.tick(5.0)
+    assert len(world.shakes()) == 4
+    world.ack()
+    world.tick(60)
+    assert len(world.shakes()) == 4                  # stopped by the ack
+    world.tick(241)                                  # re-alert after 5 minutes
+    assert len(world.shakes()) == 5
+    world.tick(2.5)
+    assert len(world.shakes()) == 6
+    world.recovery['calibration_attempt'] = {}        # the wait ends
+    world.tick(10)
+    assert len(world.shakes()) == 6
     assert 'Attention shake' in caplog.text
 
 
@@ -393,14 +512,14 @@ def test_shake_in_a_hand_fed_wait_runs_inside_the_load(world):
     assert len(world.shakes()) == 1
 
 
-def test_a_shake_due_too_long_ago_is_dropped(world):
+def test_shakes_missed_while_gcode_is_busy_are_not_made_up(world):
     world.mutex.locked = True
     world.recovery['calibration_attempt'] = {'state': 'pending', 'request': 'r1'}
-    world.tick(12)
-    world.tick(10)
-    world.mutex.locked = False
-    world.tick(2)
+    world.tick(22)
     assert world.scripts == []
+    world.mutex.locked = False
+    world.tick(2.5)
+    assert 1 <= len(world.shakes()) <= 2              # the current cycle at most, no backlog
 
 
 def test_shake_uses_y_when_x_has_no_margin(world):
@@ -408,14 +527,6 @@ def test_shake_uses_y_when_x_has_no_margin(world):
     world.recovery['calibration_attempt'] = {'state': 'pending', 'request': 'r1'}
     world.tick(12)
     assert world.scripts == shake_lines('Y')
-
-
-def test_shake_never_goes_past_max_accel(world):
-    world.toolhead['max_accel'] = 20000.
-    world.recovery['calibration_attempt'] = {'state': 'pending', 'request': 'r1'}
-    world.tick(12)
-    assert 'SET_VELOCITY_LIMIT ACCEL=5000' in world.scripts
-    assert world.scripts[-2] == 'SET_VELOCITY_LIMIT ACCEL=20000'
 
 
 def refuse(world, kind):
@@ -470,15 +581,14 @@ def test_shake_refuses_while_paused_even_on_a_pause_alert(world):
 
 def test_shake_setting_is_saved_and_on_by_default(world):
     assert world.status()['shake'] is True
-    world.handlers['SET_ATTENTION_SHAKE'](SimpleNamespace(get_int=lambda name, minval=None, maxval=None: 0,
-                                                          respond_info=lambda msg: None))
+    world.handlers['SET_ATTENTION_SHAKE'](strength_command(ENABLE=0))
     assert 'SAVE_VARIABLE VARIABLE=wmp_attention_shake VALUE=0' in world.scripts
     assert world.status()['shake'] is False
 
 
 def test_attention_screen_status_without_the_coordinator():
     assert wmp_attention.status_of(SimpleNamespace(lookup_object=lambda name, default=None: default)) == {
-        'active': False, 'owners': [], 'waits': [], 'shake': False}
+        'active': False, 'owners': [], 'waits': [], 'shake': False, 'shake_strength': 'normal'}
 
 
 def test_wm_material_constructs_the_coordinator():

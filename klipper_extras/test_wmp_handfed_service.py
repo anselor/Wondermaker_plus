@@ -427,4 +427,6 @@ def test_direct_report_only_after_wm_physical_service(managed_manual, action, fa
     if not fail_report:
         assert metadata["loaded"]["h2"]["state"] == reported
     if action == "unload":
-        assert wm.filament_operation["message"] == "Filament unloaded."
+        # Still at the sensor when the pull prompt timed out: say so.
+        assert wm.filament_operation["message"] == (
+            "Filament unloaded. Please remove filament." if timeout else "Filament unloaded.")

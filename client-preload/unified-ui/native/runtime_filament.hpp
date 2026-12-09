@@ -82,7 +82,7 @@ inline void Runtime::save_ace_identity(){
  auto fields=view.draft_identity();
  for(auto it=fields.begin();it!=fields.end();){
   const auto&key=it.key();
-  const bool common=key=="brand"||key=="material"||key=="color"||key=="nozzle_temp";
+  const bool common=key=="brand"||key=="material"||key=="color"||key=="nozzle_temp"||(!standalone&&key=="transparent");
   const bool appearance=standalone&&(key=="appearance"||key=="additional_colors");
   const bool recipe=standalone&&(key=="nozzle_temp_min"||key=="nozzle_temp_max"||key=="bed_temp");
   if(common||appearance||recipe)++it;else it=fields.erase(it);

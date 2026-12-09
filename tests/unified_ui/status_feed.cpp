@@ -21,7 +21,7 @@ int main(int argc,char** argv){
     const auto&devices=view.status().at("openace").at("devices");
     assert(devices==Json({{"units",{{"ace0",{{"connected",true}}}}}}));
     assert(view.status().at("openace").at("inventory").at("ace0:0")==
-     Json({{"material","PLA"},{"color","#008060"}}));
+     Json({{"material","PLA"},{"color","#008060"},{"transparent",true}}));
     if(feed.take_files_changed()){
      assert(!feed.take_dirty());
      return 0;

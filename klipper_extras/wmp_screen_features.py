@@ -54,7 +54,7 @@ def schema():
                   recovery_restore_error='', saved_print_offer={}, print_preparation={}, completed_print={}, paused_filament={},
                   paused_toolhead_actions={}, toolchange_pause={}, filament_position={},
                   physical_mapping=[], case_light={}, door_1=None, door_2=None,
-                  attention={'active': False, 'owners': [], 'waits': [], 'shake': False},
+                  attention={'active': False, 'owners': [], 'waits': [], 'shake': False, 'shake_strength': 'normal'},
                   preload=wmp_preload.status_of(None),
                   nozzle_edit_ready=False, nozzle_edit_reason='')
     values.update(('maintenance__'+key, None) for key in MAINTENANCE)

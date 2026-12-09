@@ -45,6 +45,25 @@ def status_of(material):
     return preload.status()
 
 
+def guarded_command(method):
+    """A G-code handler that raises anything but a command error shuts Klipper
+    down; report it as a plain refusal instead."""
+    def handler(self, gcmd):
+        try:
+            return method(self, gcmd)
+        except Exception as error:
+            if type(error) is type(gcmd.error('')):
+                raise
+            logging.exception('Preload: %s failed', method.__name__)
+            raise gcmd.error('%s could not start: %s' % (COMMAND_NAMES.get(method.__name__, 'Pre-load'),
+                                                         str(error).rstrip('.')))
+    handler.__name__ = method.__name__
+    return handler
+
+
+COMMAND_NAMES = {'cmd_LOAD': 'Load', 'cmd_RELEASE': 'Release', 'cmd_INSERT': 'Pre-load'}
+
+
 class Preload:
     def __init__(self, material):
         self.material = material
@@ -107,6 +126,7 @@ class Preload:
 
     # --- grip --------------------------------------------------------------
 
+    @guarded_command
     def cmd_INSERT(self, gcmd):
         head = gcmd.get_int('HEAD', minval=0, maxval=3)
         notice = gcmd.get_int('NOTICE', 1, minval=0, maxval=1)
@@ -115,7 +135,21 @@ class Preload:
             return
         self._pending.add(key)
         reactor = self.printer.get_reactor()
-        reactor.register_callback(lambda now: self._debounced(head, notice), reactor.monotonic() + DEBOUNCE_S)
+        reactor.register_callback(lambda now: self._debounced_safely(head, notice), reactor.monotonic() + DEBOUNCE_S)
+
+    def _debounced_safely(self, head, notice):
+        # Reactor callback: an exception here shuts Klipper down. Refuse instead.
+        try:
+            self._debounced(head, notice)
+        except Exception:
+            self._pending.discard('h%d' % head)
+            logging.exception('Preload: grip check on head %d failed; not gripped', head)
+            if notice:
+                try:
+                    self.printer.lookup_object('gcode').respond_info(
+                        'Head %d has filament. Tap Load to feed it.' % (head + 1))
+                except Exception:
+                    logging.exception('Preload: notice failed')
 
     def _debounced(self, head, notice):
         key = 'h%d' % head
@@ -177,7 +211,7 @@ class Preload:
             if not self.material._idle_for_filament_settings(now):
                 return 'not idle'
             return self._openace_refusal(key, now)
-        if self.material._load_filament_flags().get(key, False):
+        if self.material._filament_state()._load_filament_flags().get(key, False):
             return 'recorded loaded'
         if self.material._idle_for_filament_settings(now):
             return None
@@ -205,6 +239,14 @@ class Preload:
     # --- sensor watch --------------------------------------------------------
 
     def _watch_sensors(self, now):
+        # Reactor timer: log an error and keep watching; never shut down.
+        try:
+            return self._watch_step(now)
+        except Exception:
+            logging.exception('Preload: sensor watch failed')
+            return now + WATCH_S
+
+    def _watch_step(self, now):
         """Drop an entry once its sensor reads empty; turn a held motor off."""
         for key, entry in list(self.heads.items()):
             if entry['state'] in ('waiting', 'loading'):
@@ -224,17 +266,18 @@ class Preload:
         return now + WATCH_S if self.heads else self.printer.get_reactor().NEVER
 
     def _motor_off(self, head):
-        gcode = self.printer.lookup_object('gcode')
-        with gcode.get_mutex():
-            if 'h%d' % head in self.heads:
-                return  # Held again since.
-            try:
+        try:
+            gcode = self.printer.lookup_object('gcode')
+            with gcode.get_mutex():
+                if 'h%d' % head in self.heads:
+                    return  # Held again since.
                 gcode.run_script_from_command('SET_STEPPER_ENABLE STEPPER=%s ENABLE=0' % stepper_name(head))
-            except Exception:
-                logging.exception('Preload: could not turn the head %d motor off', head)
+        except Exception:
+            logging.exception('Preload: could not turn the head %d motor off', head)
 
     # --- release -------------------------------------------------------------
 
+    @guarded_command
     def cmd_RELEASE(self, gcmd):
         head = gcmd.get_int('HEAD', minval=0, maxval=3)
         key = 'h%d' % head
@@ -256,6 +299,7 @@ class Preload:
 
     # --- load ----------------------------------------------------------------
 
+    @guarded_command
     def cmd_LOAD(self, gcmd):
         if not self._enabled():
             raise gcmd.error('Filament pre-load is not available on this printer.')
@@ -297,7 +341,20 @@ class Preload:
             self._set(key, 'waiting')
         self.load = dict(idle_load(), state='running', queue=list(queue), skipped=skipped)
         self._changed()
-        self.printer.get_reactor().register_callback(lambda now: self._run(queue))
+        self.printer.get_reactor().register_callback(lambda now: self._run_safely(queue))
+
+    def _run_safely(self, queue):
+        # Reactor callback: an error ends the Load as failed; held heads stay held.
+        try:
+            self._run(queue)
+        except Exception as error:
+            logging.exception('Preload: Load queue failed')
+            for key in queue:
+                entry = self.heads.get(key)
+                if entry is not None and entry.get('state') in ('waiting', 'loading'):
+                    entry['state'] = 'gripped'
+            self.load.update(state='failed', current='', error=str(error))
+            self.revision += 1
 
     def _run(self, queue):
         outcome = 'complete'

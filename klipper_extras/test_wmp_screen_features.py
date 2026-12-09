@@ -594,7 +594,7 @@ def test_attention_is_a_live_screen_field(cached_service):
     import wmp_attention
     m, objects, values, plans=cached_service
     screen=MaterialScreen(m)
-    assert publish(screen, 2.)['attention']=={'active': False, 'owners': [], 'waits': [], 'shake': False}
+    assert publish(screen, 2.)['attention']=={'active': False, 'owners': [], 'waits': [], 'shake': False, 'shake_strength': 'normal'}
     alert={'active': True, 'owners': ['filament:h2'], 'waits': ['filament:h2'], 'shake': True}
     objects['wmp_attention']=SimpleNamespace(get_status=lambda now: dict(alert))
     assert publish(screen, 2.25)['attention']==alert

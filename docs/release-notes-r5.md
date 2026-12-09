@@ -109,7 +109,12 @@ These correct behaviour that shipped in R5.
   `dock_lane_y` (default `260`), so the head never crosses the dock lane
   sideways. `dock_lane_y` must be a number within the Y travel.
 - Hand-fed unload withdraws the filament 50 mm past the shaped tip so the tail
-  clears the drive gears.
+  clears the drive gears. While the tip is formed the screen shows "Form tip,
+  don't pull yet"; the extruder holds the filament until then. Every hand-fed
+  Unload ends with "Pull the filament out": it waits up to 3 minutes for the
+  head sensor to read empty, and **Stop** ends the wait. If filament is still
+  there, the result adds "Please remove filament." Pulling the filament out
+  no longer prints the stock "runout/broken" error to the console.
 - Load and Unload act on the head as it is when you press the button.
 - Settings are saved as entered, without review steps.
 - **Auto pre-load:** push filament into an empty hand-fed head and the
@@ -226,10 +231,10 @@ Changes on the dev preview since the 2026-12-04 update and auto pre-load.
 ### Attention alerts
 
 - When WM+ waits for you, the case light flashes, the waiting head's LED
-  flashes amber, and the mounted head gives one short shake. This happens:
+  flashes amber, and the mounted head buzzes twice every 2.5 seconds, in step
+  with the light, until the alert stops. This happens:
   - when a hand-fed Load has heated the nozzle and waits for filament;
-  - when a hand-fed Unload on an openACE external head waits for the
-    filament to be pulled out;
+  - when a hand-fed Unload waits for the filament to be pulled out;
   - at a pause from `M600`, a head change fault, or with the paused head
     empty (a runout); a pause you start with filament in the head does not
     alert;
@@ -244,15 +249,19 @@ Changes on the dev preview since the 2026-12-04 update and auto pre-load.
 - When the alert ends, the head LED shows blue with filament at its sensor,
   red without. While openACE runs an operation it drives the head LEDs, and
   no head LED flashes.
-- The shake moves the head ±0.3 mm for about half a second and returns it to
-  where it started. It runs only when X and Y are homed, a head is mounted and
+- The buzz is two 0.25-second bursts of a 34 Hz shake along X, about
+  ±0.27 mm, run at 10000 mm/s² regardless of the printing acceleration limit
+  and restored afterwards; input shaping stays on. The head ends where it
+  started. It runs only when X and Y are homed, a head is mounted and
   locked, and nothing is moving; never while printing or paused, during a
   head change, homing, calibration or openACE operation, or near the end of
   an axis.
 - About WonderMaker+ has two switches: **Flash the case light to get
   attention** and **Shake the head to get attention** (both on). From the
   console: `SET_CASE_LIGHT_ATTENTION ENABLE=0|1` and
-  `SET_ATTENTION_SHAKE ENABLE=0|1`.
+  `SET_ATTENTION_SHAKE ENABLE=0|1`. `SET_ATTENTION_SHAKE STRENGTH=low|normal|high`
+  sets how hard it buzzes (8000, 10000 or 12000 mm/s²; normal by default),
+  saved across restarts.
 - **Try again after a Load timeout:** when a hand-fed Load stops because no
   filament arrived within 3 minutes, the result shows **TRY AGAIN** next to
   **DONE**. It runs the same Load again, heating first; the heater stays off
@@ -322,6 +331,10 @@ Changes on the dev preview since the 2026-12-04 update and auto pre-load.
 - When an openACE Load or Unload fails with no print running, **DONE** on its
   result also clears openACE's alert for that head. To try again, press
   Load or Unload. A paused print is unchanged.
+- Clear filament that openACE records shows as a grey checker on the
+  Filament, Tools, Home and print setup screens. The editor's colour row reads
+  "Clear". Saving a clear slot from the screen keeps it clear unless you
+  pick a new colour.
 
 ### Bed and calibration
 

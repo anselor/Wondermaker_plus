@@ -31,10 +31,10 @@ inline Json filament_progress_view(const Json& rows, int active, bool tool, bool
   const auto heading=label=="Home X/Y"?"Homing X/Y":label;
   if(!tool){
    if(phase=="homing"||phase=="docking"||phase=="mounting"||phase=="preparing") {group="prepare";label="Prepare head";}
-   else if(phase=="feeding"||phase=="purging"||phase=="wiping") {group="filament";label=unloading?"Unload filament":"Load filament";}
+   else if(phase=="feeding"||phase=="purging"||phase=="wiping") {group="filament";label=unloading?"Form tip":"Load filament";}
    else if(phase=="heating") {label="Heat nozzle";}
    else if(phase=="finishing"){
-    if(manual_removal){group="removing";label="Remove filament";}
+    if(manual_removal){group="removing";label="Pull the filament out";}
     else label="Finish";
    }
    else if(phase.compare(0,7,"return_")==0||phase=="returning") {group="return";label="Return previous head";}

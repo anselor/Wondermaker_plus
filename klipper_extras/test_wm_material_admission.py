@@ -820,3 +820,49 @@ def test_sampler_observation_scope_restores_even_when_publication_fails(executio
     else: material._execution_command_completed(material._execution_sd_boundary())
     assert material._status_observation_cache is previous
     assert material._execution_error=='publication failed'
+
+
+@pytest.mark.parametrize('operation,expected_errors', [
+    ({'state': 'running', 'action': 'unload', 'head': 'h0', 'phase': 'removing'}, 0),
+    ({'state': 'running', 'action': 'unload', 'head': 'h0', 'phase': 'feeding'}, 0),
+    ({'state': 'running', 'action': 'unload', 'head': 'h2', 'phase': 'removing'}, 1),
+    ({'state': 'complete', 'action': 'unload', 'head': 'h0'}, 1),
+    ({}, 1),
+])
+def test_openace_keeps_vendor_runout_errors_except_during_a_wm_unload_of_that_head(operation, expected_errors):
+    """Owner, 2026-12-09: pulling the filament out at "Pull the filament out"
+    printed "!! ZRU-M002: Toolhead 1 runout/broken..." with openACE installed.
+    During WM+'s own Unload of that head the vendor error is dropped; otherwise
+    openACE installs keep the vendor behaviour."""
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+    from wm_material import WMMaterial
+    path = Path(__file__).resolve().parents[1] / 'analysis/fw_1.1.13_payload/root/home/t13dp/klipper/klippy/extras/filament_switch_sensor.py'
+    if not path.exists():
+        pytest.skip('local vendor analysis source is not distributed')
+    spec = importlib.util.spec_from_file_location('vendor_runout_unload', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    errors, callbacks = [], []
+    reactor = SimpleNamespace(monotonic=lambda: 10., NEVER=float('inf'), register_callback=callbacks.append, pause=lambda until: None)
+    objects = {'print_stats': SimpleNamespace(get_status=lambda now: {'state': 'standby'}),
+               'pause_resume': SimpleNamespace(get_status=lambda now: {'is_paused': False}),
+               'openace': object()}
+    printer = SimpleNamespace(lookup_object=lambda name, default=None: objects.get(name, default),
+                              get_reactor=lambda: reactor)
+    helper = module.RunoutHelper.__new__(module.RunoutHelper)
+    helper.name, helper.printer, helper.reactor = 'filament0', printer, reactor
+    helper.gcode = SimpleNamespace(_respond_error=errors.append, run_script=lambda script: None, respond_info=lambda text: None)
+    objects['gcode'] = helper.gcode
+    helper.runout_pause, helper.pause_delay, helper.event_delay = False, .5, 3.
+    helper.filament_present, helper.sensor_enabled = True, True
+    helper.min_event_systime = 0.
+    helper.insert_gcode, helper.runout_gcode = None, SimpleNamespace(render=lambda: "")
+    objects['filament_switch_sensor filament0'] = SimpleNamespace(runout_helper=helper)
+    material = WMMaterial.__new__(WMMaterial)
+    material.printer = printer
+    material.filament_operation = dict(operation)
+    material._filament_state()._guard_filament_notifications()
+    helper.note_filament_present(False)
+    assert len(errors) == expected_errors

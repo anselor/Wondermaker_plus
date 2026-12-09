@@ -39,7 +39,8 @@ static int progress_ui_contract(const char*path){
   auto view=scenario.at("view");
   if(consumer=="filament"){
    const auto snapshot=scenario.at("status");
-   assert(procedure.open_tracking(parent,snapshot,"h2","load",{"fit-load","pending","Insert filament when prompted."}));
+   const auto op=snapshot.at("filament_operation");
+   assert(procedure.open_tracking(parent,snapshot,"h2",op.value("action","load"),{op.value("id","fit-load"),"pending",op.value("message","")}));
   }else if(consumer=="calibration"){
    calibration.created(parent);calibration.begin("fit-session","fit-attempt");calibration.update(scenario.at("status"));
   }else if(consumer=="resume"){

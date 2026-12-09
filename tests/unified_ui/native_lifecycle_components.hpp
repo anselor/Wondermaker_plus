@@ -420,6 +420,30 @@ static void widget_tests(){
   auto*mask=fake::make(nullptr);clip_appearance(mask,32767);assert(mask->clip_corner&&mask->radius==32767);fake::del(mask);
   assert(translucent_tiles(Json{{"color","#123456"}},88,48).empty());
  }
+ {
+  // Clear filament (openACE transparent): the untinted grey checker over any
+  // recorded RGB or appearance, drawn by every TileArt tile and SlotCard.
+  const Json clear={{"color","#FF0000"},{"transparent",true},{"appearance","gradient"},{"additional_colors",{"#00FF00"}}};
+  const auto tiles=filament_appearance_tiles(clear,88,48);
+  int area=0;for(const auto&t:tiles){area+=t.w*t.h;assert(t.colour==0xffebebebU||t.colour==0xff9b9b9bU);}
+  assert(area==88*48&&tiles.front().colour!=tiles[1].colour&&filament_clear(clear));
+  assert(filament_appearance_tiles(Json{{"color","#FF0000"},{"transparent",false}},88,48).empty());
+  assert(filament_appearance_tiles(Json{{"color","#FF0000"}},88,48).empty());
+  auto*parent=fake::make(nullptr);KeyedTree tree;tree.begin_frame();
+  const auto drawn=TileArt::tiles(tree,parent,"tiles",clear,0,0,151,92,0);
+  assert(!drawn.empty()&&parent->children.size()==1&&parent->children[0]->clip_corner);
+  int covered=0;for(auto*tile:parent->children[0]->children){covered+=tile->w*tile->h;assert(tile->background_color==0xffebebebU||tile->background_color==0xff9b9b9bU);}
+  assert(covered==151*92&&TileArt::ink_on(TileArt::mean_rgb(drawn,0xffff0000U))==TileArt::dark_ink);
+  tree.begin_frame();TileArt::spool(tree,parent,"spool",0,0,60,clear,true);
+  fake::Node*core_tiles=nullptr;for(const auto&node:fake::nodes)if(node->live&&node->parent&&node->parent->parent==parent&&node->w==12&&node->clip_corner)core_tiles=node.get();
+  assert(core_tiles&&!core_tiles->children.empty()&&core_tiles->children[0]->background_color==0xffebebebU);
+  fake::del(parent);
+  auto*page=fake::make(fake::screen);SlotList list;SlotCard::Model m;m.key="ace0:2";m.title="A3";m.identity=clear;
+  list.render(page,{m},8,8,600);
+  auto*swatch=static_cast<fake::Node*>(list.card("ace0:2"))->children[1];
+  assert(swatch->children.size()==1&&swatch->children[0]->children[0]->background_color==0xffebebebU);
+  fake::del(page);list.clear();
+ }
  {auto*button=fake::make(nullptr);auto*caption=fake::make(button);button->w=130;button->h=54;button->pending_layout=true;
  wmp_ui::native::center_button_caption(button,caption,"Choose source");
  assert(!button->pending_layout&&caption->w>0&&caption->h==MyriadPro_Bold_20_line_height);

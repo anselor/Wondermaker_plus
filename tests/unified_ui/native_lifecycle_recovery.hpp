@@ -669,17 +669,18 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
    assert(running==1);
   }
   assert(filament_progress_view(rows,8,false)["steps"][3]["label"]=="Load filament");
-  assert(filament_progress_view(rows,6,false,true)["steps"][3]["label"]=="Unload filament");
+  assert(filament_progress_view(rows,6,false,true)["steps"][3]["label"]=="Form tip");
   assert(filament_progress_view(rows,2,true)["steps"].size()==rows.size());
   Json hand_fed=Json::array({{{"phase","homing"},{"label","Home X/Y"}},
-   {{"phase","feeding"},{"label","Retract filament"}},{{"phase","finishing"},{"label","Finish and turn heater off"}},
-   {{"phase","removing"},{"label","Remove filament"}}});
+   {{"phase","feeding"},{"label","Form tip, don't pull yet"}},{{"phase","finishing"},{"label","Finish and turn heater off"}},
+   {{"phase","removing"},{"label","Pull the filament out"}}});
   assert(filament_progress_view(hand_fed,0,false,true)["heading"]=="Homing X/Y");
   const auto shutdown=filament_progress_view(hand_fed,2,false,true);
-  assert(shutdown["steps"].size()==3&&shutdown["steps"][2]["label"]=="Remove filament");
+  assert(shutdown["steps"].size()==3&&shutdown["steps"][1]["label"]=="Form tip"&&shutdown["steps"][2]["label"]=="Pull the filament out");
   assert(shutdown["heading"]=="Finish and turn heater off");
   const auto removal=filament_progress_view(hand_fed,3,false,true);
-  assert(removal["steps"][2]["state"]=="running"&&removal["heading"]=="Remove filament");
+  assert(removal["steps"][2]["state"]=="running"&&removal["heading"]=="Pull the filament out");
+  assert(filament_progress_view(hand_fed,1,false,true)["heading"]=="Form tip, don't pull yet");
   // Repeated nonadjacent phases must not reorder or collapse later work.
   assert(filament_progress_view(Json::array({rows[0],rows[4],rows[2]}),1,false)["steps"].size()==3);
  }

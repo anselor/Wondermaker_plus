@@ -215,6 +215,23 @@ int main(int argc,char**argv){
   assert(inventory["units"][0]["assignments"]["ace0:0"]=="h2");
   assert(inventory["sources"][1]["identity"]["color"]=="#11aa55");
   assert(inventory["heads"][0]["feed"]=="direct");
+  assert(!inventory["sources"][1]["identity"].contains("transparent"));
+  {
+   // openACE clear filament: "transparent" true is carried with the RGB for
+   // slots, loaded heads and editor rows; false and null are not.
+   auto clear=ui;clear["units"][0]["slots"][0].update(Json{{"color","#FFFFFF"},{"transparent",true}});
+   clear["heads"][0].update(Json{{"state","loaded"},{"source","ace0:0"},{"material","PLA"},{"color","#FFFFFF"},{"transparent",true},{"temp",215},{"sensor",true},{"can",Json::array()}});
+   auto view=native::project(Json{{"extruder2",Json::object()}},native::openace_ui_projection(clear),true,"session");
+   assert(view["sources"][1]["identity"]["transparent"]==true&&view["sources"][1]["identity"]["color"]=="#FFFFFF");
+   assert(view["heads"][0]["loaded"]["identity"]["transparent"]==true);
+   for(const auto&value:{Json(false),Json()}){
+    clear["units"][0]["slots"][0]["transparent"]=value;
+    view=native::project(Json{{"extruder2",Json::object()}},native::openace_ui_projection(clear),true,"session");
+    assert(!view["sources"][1]["identity"].contains("transparent"));
+   }
+   assert(native::identity(Json{{"material","PLA"},{"color","#A0B0C0"},{"transparent",true}})["transparent"]==true);
+   assert(!native::identity(Json{{"material","PLA"},{"color","#A0B0C0"},{"transparent","true"}}).contains("transparent"));
+  }
   ui["heads"][0].update(Json{{"feed","unit"},{"state","in_transit"},{"source","ace0:0"},
                                   {"sensor",true},{"can",Json::array({"unload"})}});
   const auto interrupted=native::project(Json{{"extruder2",Json::object()}},

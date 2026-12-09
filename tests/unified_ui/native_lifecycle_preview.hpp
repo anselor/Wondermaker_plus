@@ -1072,6 +1072,11 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
  home_data["heads"][1]["loaded"]["identity"]["appearance"]="standard";
  mini.update(home_data,manual,legacy_icon);
  for(auto*tile:circles[2]->children)assert(tile->flags&1);
+ // openACE clear filament: the untinted grey checker.
+ home_data["heads"][1]["loaded"]["identity"]["transparent"]=true;mini.update(home_data,manual,legacy_icon);
+ {bool grey=false;for(auto*tile:circles[2]->children)grey|=!(tile->flags&1)&&tile->background_color==0xffebebebU;assert(grey);}
+ home_data["heads"][1]["loaded"]["identity"].erase("transparent");mini.update(home_data,manual,legacy_icon);
+ for(auto*tile:circles[2]->children)assert(tile->flags&1);
  fake::del(manual);mini.clear();
 
  // Cached constructor refresh installs the native view before the page is shown.

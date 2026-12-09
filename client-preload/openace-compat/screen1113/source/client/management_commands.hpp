@@ -32,6 +32,14 @@ inline std::string exact_text(const json&object,const char*name){
  if(!object.contains(name)||!object[name].is_string())throw std::runtime_error("Missing selected value");
  return object[name].get<std::string>();
 }
+// COLOR for OPENACE_SET_FILAMENT: RRGGBB, or RRGGBB00 for clear filament
+// (openACE COLOR-01). A leading '#' is dropped. Anything else is refused.
+inline std::string filament_colour_word(std::string color,const char*refusal){
+ if((color.size()==7||color.size()==9)&&color.front()=='#')color.erase(0,1);
+ const bool clear=color.size()==8&&color.compare(6,2,"00")==0;
+ if((color.size()!=6&&!clear)||color.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)throw std::runtime_error(refusal);
+ return color;
+}
 inline bool hex_context(const std::string&s){return s.size()==64&&std::all_of(s.begin(),s.end(),[](char c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');});}
 inline void known_keys(const json&object,const std::set<std::string>&keys){
  if(!object.is_object())throw std::runtime_error("Invalid form");
@@ -121,10 +129,7 @@ inline std::string editor_command(const json&editor,const json&r){
   }else out="OPENACE_SET_FILAMENT HEAD="+safe_gcode_literal(exact_text(r,"head"));
   const auto&fields=r.at("fields");
   known_keys(fields,{"material","color","vendor","nozzle_temp"});
-  auto color=exact_text(fields,"color");
-  if(color.size()==7&&color.front()=='#')color.erase(0,1);
-  if(color.size()!=6||color.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)
-   throw std::runtime_error("Enter a six-digit filament color.");
+  const auto color=filament_colour_word(exact_text(fields,"color"),"Enter a six-digit filament color.");
   const auto temperature=exact_integer(fields,"nozzle_temp",350);
   if(!temperature)throw std::runtime_error("Enter a loading temperature from 1 to 350 C.");
   out+=" MATERIAL="+safe_gcode_literal(exact_text(fields,"material"))+" COLOR="+color+
@@ -217,8 +222,7 @@ inline std::string management_command(const json&status,const json&r){
   json values=old.is_null()?json{{"material",""},{"color",""},{"nozzle_temp",0},{"bed_temp",0},{"name",""},{"vendor",""},{"line",""},{"color_name",""},{"spool_id",nullptr},{"nozzle_temp_min",0},{"nozzle_temp_max",0}}:old.at("values");
   const auto&fields=r.at("fields");known_keys(fields,{"material","nozzle_temp","color"});
   for(auto it=fields.begin();it!=fields.end();++it)values[it.key()]=it.value();
-  std::string color=exact_text(values,"color");if(color.size()==7&&color[0]=='#')color=color.substr(1); // Explicit colour representation conversion, never label stripping.
-  if(color.size()!=6||!std::all_of(color.begin(),color.end(),[](unsigned char c){return std::isxdigit(c);}))throw std::runtime_error("Enter exactly six hexadecimal colour digits");
+  const auto color=filament_colour_word(exact_text(values,"color"),"Enter exactly six hexadecimal colour digits");
   out="OPENACE_SET_FILAMENT"+address+" MATERIAL="+safe_gcode_literal(exact_text(values,"material"))+" TEMP="+scalar_number(values.at("nozzle_temp"))+" COLOR="+color;
   out+=" BED="+scalar_number(values.at("bed_temp"));
   for(const auto&pair:{std::make_pair("name","NAME"),{"vendor","VENDOR"},{"line","LINE"},{"color_name","COLOR_NAME"}})out+=" "+std::string(pair.second)+"="+safe_gcode_literal(exact_text(values,pair.first));

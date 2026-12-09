@@ -154,7 +154,7 @@ class World:
                                   register_event_handler=lambda *args: None)
         self.material = SimpleNamespace(
             printer=printer, filament_operation={}, toolhead_operation={},
-            _load_filament_flags=lambda: dict(self.loaded),
+            _filament_state=lambda: SimpleNamespace(_load_filament_flags=lambda: dict(self.loaded)),
             _attachment=lambda now: {'state': 'attached', 'head': self.mounted},
             _idle_for_filament_settings=lambda now: self.idle,
             _paused_filament_origin=self.paused_origin,
@@ -613,3 +613,76 @@ def test_material_status_and_construction_include_preload():
     here = Path(__file__).resolve().parent
     assert '"preload": wmp_preload.status_of(self.material)' in (here / 'wmp_material_status.py').read_text()
     assert 'self._preload = wmp_preload.Preload(self)' in (here / 'wm_material.py').read_text()
+
+
+# --- the real WMMaterial surface (2026-12-08: a fake-only method shut Klipper down) ---
+
+def material_surface(module):
+    import re
+    from pathlib import Path
+    source = (Path(__file__).resolve().parent / module).read_text()
+    names = set(re.findall(r"self\.material\.(\w+)", source))
+    names |= set(re.findall(r"getattr\((?:self\.)?material, ['\"](\w+)['\"]", source))
+    names |= {name for group in re.findall(r"for name in \(([^)]*)\)", source)
+              for name in re.findall(r"['\"](\w+)['\"]", group)}
+    return names
+
+
+@pytest.mark.parametrize('module', ['wmp_preload.py', 'wmp_attention.py'])
+def test_every_material_member_used_exists_on_the_real_wm_material(module):
+    from wm_material import WMMaterial
+    names = material_surface(module)
+    assert names
+    from pathlib import Path
+    constructor = (Path(__file__).resolve().parent / 'wm_material.py').read_text()
+    # A member is real when the class has it or WMMaterial's constructor sets it.
+    missing = sorted(name for name in names if not hasattr(WMMaterial, name)
+                     and 'self.%s = ' % name not in constructor)
+    assert missing == []
+
+
+def test_loaded_flags_come_from_the_real_filament_state():
+    from wmp_filament_state import FilamentState
+    from wm_material import WMMaterial
+    assert hasattr(WMMaterial, '_filament_state') and hasattr(FilamentState, '_load_filament_flags')
+
+
+def test_an_error_in_the_debounce_refuses_the_grip_without_a_shutdown(world, caplog):
+    def broken(now):
+        raise AttributeError('no such member')
+    world.material._idle_for_filament_settings = broken
+    world.insert(1)                                   # an unhandled error here shut Klipper down
+    assert world.gcode.scripts == [] and world.status()['heads'] == []
+    assert world.gcode.messages == [NOTICE % 2]
+    assert 'Preload' in caplog.text
+
+
+def test_an_error_in_the_sensor_watch_is_logged_and_the_watch_continues(world, caplog):
+    world.insert(1)
+    world.objects['filament_switch_sensor filament1'] = SimpleNamespace(
+        get_status=lambda now: (_ for _ in ()).throw(RuntimeError('sensor gone')))
+    world.reactor.advance(2)
+    assert 'Preload' in caplog.text
+    world.objects['filament_switch_sensor filament1'] = world.sensors[1]
+    world.sensors[1].detected = False
+    world.reactor.advance(2)
+    assert world.status()['heads'] == []
+
+
+def test_an_unexpected_error_in_a_command_is_a_plain_refusal(world, caplog):
+    """A non-command exception in a G-code handler would shut Klipper down."""
+    grip(world, 1)
+    world.material._attachment = lambda now: (_ for _ in ()).throw(RuntimeError('attachment unreadable'))
+    with pytest.raises(ValueError, match='^Load could not start: attachment unreadable$'):
+        world.run('WMP_PRELOAD_LOAD')
+    assert world.status()['load']['state'] != 'running'
+
+
+def test_an_error_in_the_load_queue_ends_the_load_as_failed(world, caplog):
+    grip(world, 1, 2)
+    world.run('WMP_PRELOAD_LOAD')
+    world.preload._set = lambda *a, **k: (_ for _ in ()).throw(RuntimeError('status broke'))
+    world.reactor.advance(5)
+    assert world.status()['load']['state'] == 'failed'
+    assert world.status()['load']['error'] == 'status broke'
+    assert 'Preload' in caplog.text
