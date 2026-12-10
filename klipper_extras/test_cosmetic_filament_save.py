@@ -21,7 +21,7 @@ def test_cosmetic_save_does_not_require_idle_or_empty_head(material, busy):
     if busy == 'filament': material.filament_operation = {'state': 'running', 'head': 'h2'}
     save_identity(material, brand='New display brand', color='#123456', appearance='translucent')
     assert material._profile_recipes() == before
-    assert material._profiles()[0]['h2']['color'] == '#123456'
+    assert material._profiles()[0]['h2']['color'] == '#12345680'  # Translucent is alpha 80 (WM-68)
     assert not hasattr(material, '_loaded_flags')
     if busy == 'toolhead':
         # Coupling motion does not consume a filament recipe.

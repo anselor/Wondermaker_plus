@@ -593,6 +593,9 @@ int main(int argc,char**argv){
   const char* const families[][2]={{"#97999b","neutral"},{"#d2b48c","brown"},{"#ff0000","red"},{"#ff8000","orange"},{"#ffff00","yellow"},
    {"#00ff00","green"},{"#00ffff","teal-cyan"},{"#0000ff","blue"},{"#9255cc","violet"},{"#ff00ff","pink-magenta"}};
   for(const auto&f:families)pages.push_back(colour_picker(f[0],f[1]));
+  // Opacity (WM-74): solid, translucent (80) and clear red.
+  for(const auto&o:{std::make_pair("#ff0000","solid-red"),std::make_pair("#ff000080","translucent-red"),std::make_pair("#ff000000","clear-red")})
+   pages.push_back(colour_picker(o.first,o.second));
  }
  pages.push_back(openace_activity_page(root));
  pages.push_back(openace_step_page(root,true));

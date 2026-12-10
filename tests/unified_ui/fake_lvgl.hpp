@@ -128,7 +128,10 @@ bool fail_binding=false;
 void*bind(void*p,void(*fn)(void*),int code,void*data){if(fail_binding)return nullptr;static_cast<Node*>(p)->callbacks.push_back({fn,code,data});return p;}
 void*callback_data(void*p,void(*fn)(void*)){for(const auto&cb:static_cast<Node*>(p)->callbacks)if(cb.fn==fn)return cb.data;return nullptr;}
 int code(void*e){return static_cast<Event*>(e)->code;}void*userdata(void*e){return static_cast<Event*>(e)->data;}void*target(void*e){return static_cast<Event*>(e)->node;}
-void*indev(){return reinterpret_cast<void*>(2);}void*scroll_obj(void*){return scrolling;}
+void*indev(){return reinterpret_cast<void*>(2);}
+// lv_indev_get_point: the touch point tests set (screen coordinates).
+short touch_point[2]={0,0};
+void indev_point(void*,void*out){auto*p=static_cast<short*>(out);p[0]=touch_point[0];p[1]=touch_point[1];}void*scroll_obj(void*){return scrolling;}
 void clip_corner(void*p,bool value,unsigned){static_cast<Node*>(p)->clip_corner=value;}
 void radius(void*p,int value,unsigned){static_cast<Node*>(p)->radius=value;}
 void background_colour(void*p,std::uint32_t v,int selector){static_cast<Node*>(p)->background_color=v;static_cast<Node*>(p)->backgrounds[unsigned(selector)]=v;}
@@ -238,7 +241,7 @@ if(a==0x38626e8){static const std::string asset("stock-white-filament.bin");retu
  MAP(lv_obj_add_flag,flag);MAP(lv_obj_clear_flag,unflag);MAP(lv_obj_has_flag,has);MAP(lv_obj_has_state,has_state);MAP(lv_obj_set_pos,pos);MAP(lv_obj_set_size,size);MAP(lv_obj_del,del);MAP(lv_obj_clean,clean);MAP(lv_obj_add_event_cb,bind);
  MAP(lv_obj_align,align);MAP(lv_obj_get_content_width,width);MAP(lv_obj_get_content_height,height);
  MAP(lv_event_send,event_send);
- MAP(lv_event_get_code,code);MAP(lv_event_get_user_data,userdata);MAP(lv_event_get_target,target);MAP(lv_indev_get_act,indev);MAP(lv_indev_get_scroll_obj,scroll_obj);
+ MAP(lv_event_get_code,code);MAP(lv_event_get_user_data,userdata);MAP(lv_event_get_target,target);MAP(lv_indev_get_act,indev);MAP(lv_indev_get_point,indev_point);MAP(lv_indev_get_scroll_obj,scroll_obj);
  MAP(lv_obj_set_style_img_opa,style);MAP(lv_obj_set_style_bg_opa,background_opacity);MAP(lv_obj_set_style_clip_corner,clip_corner);MAP(lv_obj_set_style_radius,radius);
  MAP(lv_obj_remove_style,remove_style);MAP(lv_label_set_text,text);MAP(lv_label_set_long_mode,label_mode);MAP(lv_obj_move_to_index,move_to_index);MAP(lv_obj_add_state,one_int);
  MAP(lv_obj_set_scroll_dir,set_dir);MAP(lv_obj_set_scrollbar_mode,one_int);MAP(lv_obj_get_scroll_y,get_scroll);MAP(lv_obj_scroll_to_y,set_scroll);MAP(lv_obj_update_layout,update);

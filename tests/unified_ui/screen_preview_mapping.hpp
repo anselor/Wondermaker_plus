@@ -39,7 +39,7 @@ inline Json design_project(const Json&ui){
  for(auto&s:data["sources"]){
   const auto id=s.value("id","");
   if(id=="ace0:0")s["identity"]["transparent"]=true;
-  if(id=="ace0:1")s["identity"]["appearance"]="translucent";
+  if(id=="ace0:1")s["identity"]["color"]=filament_colour_with_alpha(s["identity"].value("color","#888888"),kFilamentTranslucent);
   if(id=="ace1:0"){s["identity"]["appearance"]="gradient";s["identity"]["additional_colors"]=Json::array({"#f0c020","#3060d0"});}
   if(id=="ace1:2"){s["identity"]["appearance"]="co-extrusion";s["identity"]["additional_colors"]=Json::array({"#f4f4f0","#3060d0"});}
  }

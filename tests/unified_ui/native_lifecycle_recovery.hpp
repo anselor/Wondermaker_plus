@@ -672,12 +672,12 @@ static void recovery_tests(char**argv,Json&data,Http&http,Port&port){
   assert(filament_progress_view(rows,6,false,true)["steps"][3]["label"]=="Form tip");
   assert(filament_progress_view(rows,2,true)["steps"].size()==rows.size());
   Json hand_fed=Json::array({{{"phase","homing"},{"label","Home X/Y"}},
-   {{"phase","feeding"},{"label","Form tip, don't pull yet"}},{{"phase","finishing"},{"label","Finish and turn heater off"}},
+   {{"phase","feeding"},{"label","Form tip, don't pull yet"}},{{"phase","finishing"},{"label","Finish"}},
    {{"phase","removing"},{"label","Pull the filament out"}}});
   assert(filament_progress_view(hand_fed,0,false,true)["heading"]=="Homing X/Y");
   const auto shutdown=filament_progress_view(hand_fed,2,false,true);
   assert(shutdown["steps"].size()==3&&shutdown["steps"][1]["label"]=="Form tip"&&shutdown["steps"][2]["label"]=="Pull the filament out");
-  assert(shutdown["heading"]=="Finish and turn heater off");
+  assert(shutdown["heading"]=="Finish");
   const auto removal=filament_progress_view(hand_fed,3,false,true);
   assert(removal["steps"][2]["state"]=="running"&&removal["heading"]=="Pull the filament out");
   assert(filament_progress_view(hand_fed,1,false,true)["heading"]=="Form tip, don't pull yet");

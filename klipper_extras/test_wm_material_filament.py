@@ -1501,6 +1501,7 @@ def test_insert_timeout_offers_the_same_load_again_and_alerts_while_waiting(serv
 
 @pytest.mark.parametrize('pulled', [True, False])
 def test_hand_fed_unload_asks_to_pull_only_once_the_tip_is_formed(service_material, monkeypatch, pulled):
+    import wmp_unload_hold
     """Owner, 2026-12-08: no pull prompt while the tip forms; every hand-fed Unload
     then waits at "Pull the filament out" until the head sensor reads empty."""
     from types import SimpleNamespace
@@ -1531,6 +1532,9 @@ def test_hand_fed_unload_asks_to_pull_only_once_the_tip_is_formed(service_materi
     monkeypatch.setattr('wm_material.run_standalone_extrusion_sequence', feed)
     plan = {'service': {}, 'target': 250, 'head': 'h2', 'class': 'pla',
             'identity': material._profiles()[0]['h2']}
+    held = []
+    material._unload_hold = SimpleNamespace(eligible=wmp_unload_hold.UnloadHold.eligible,
+                                            start=lambda *args: held.append(args))
     material._standalone_filament()._execute_filament(FakeCommand(), 2, 'unload', plan)
     operation = material.filament_operation
     labels = [(step['phase'], step['label']) for step in operation['steps']]
@@ -1539,6 +1543,37 @@ def test_hand_fed_unload_asks_to_pull_only_once_the_tip_is_formed(service_materi
     assert [phase for phase, _ in labels].index('feeding') < [phase for phase, _ in labels].index('removing')
     # The pull prompt comes after the tip moves and the clearance retract, with the heater off.
     assert feeds and all(phase == 'feeding' for phase, _ in feeds)
-    assert seen and seen[0] == ('removing', 'Pull the filament out of Head 3') and heater['target'] == 0
+    # WM-69: the nozzle stays hot through the pull and the hold takes it over.
+    assert seen and seen[0] == ('removing', 'Pull the filament out of Head 3') and heater['target'] == 250
+    assert held == [('h2', 'extruder2', 250)] and ('finishing', 'Finish') in labels
     assert operation['state'] == 'complete'
     assert operation['message'] == ('Filament unloaded.' if pulled else 'Filament unloaded. Please remove filament.')
+
+
+def test_stop_while_pulling_turns_the_heater_off_and_holds_nothing(service_material, monkeypatch):
+    import wmp_unload_hold
+    from types import SimpleNamespace
+    material, objects, state = service_material
+    heater = {'temperature': 250, 'target': 0, 'can_extrude': True}
+    clock = [1.]
+    state['filament_switch_sensor filament2']['filament_detected'] = True
+    material.filament_operation = dict(id='unload-stop', session=material.session_id, head='h2', state='running')
+    def pause(deadline):
+        material.filament_operation['cancel_requested'] = True
+        clock[0] = deadline
+    material.printer.get_reactor = lambda: SimpleNamespace(monotonic=lambda: clock[0], pause=pause)
+    objects['extruder2'] = SimpleNamespace(get_status=lambda now: dict(heater))
+    state['toolhead']['extruder'] = 'extruder2'
+    def run(script):
+        if 'TARGET=' in script:
+            heater['target'] = float(script.split('TARGET=')[1])
+    objects['gcode'] = SimpleNamespace(run_script_from_command=run)
+    material._filament_planning()._prepare_service = lambda head, context: run(
+        "SET_HEATER_TEMPERATURE HEATER=extruder%d TARGET=%.3f" % (head, context["heat_target"]))
+    monkeypatch.setattr('wm_material.run_standalone_extrusion_sequence', lambda printer, sequence: None)
+    held = []
+    material._unload_hold = SimpleNamespace(eligible=wmp_unload_hold.UnloadHold.eligible,
+                                            start=lambda *args: held.append(args))
+    plan = {'service': {}, 'target': 250, 'head': 'h2', 'class': 'pla', 'identity': material._profiles()[0]['h2']}
+    material._standalone_filament()._execute_filament(FakeCommand(), 2, 'unload', plan)
+    assert heater['target'] == 0 and held == []

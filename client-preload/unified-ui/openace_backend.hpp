@@ -8,14 +8,20 @@
 #include <cmath>
 #include "../openace-compat/screen1113/source/client/worker_bridge.hpp"
 namespace wmp_ui {
-// The COLOR an identity is written back with. openACE publishes a clear slot
-// as its RGB plus transparent=true; sending the RGB alone would record an
-// opaque colour, so a clear identity is sent as RRGGBB00 (openACE COLOR-01).
+// The COLOR an identity is written back with: RRGGBB, or RRGGBBAA when it is
+// not solid. openACE publishes a clear slot as its RGB plus transparent=true;
+// sending the RGB alone would record an opaque colour, so a clear identity is
+// sent as RRGGBB00 (openACE COLOR-01).
 inline Json openace_identity_colour(const Json&identity){
  const auto colour=identity.at("color");
- if(identity.value("transparent",Json())!=Json(true)||!colour.is_string())return colour;
- auto text=colour.get<std::string>();if(!text.empty()&&text.front()=='#')text.erase(0,1);
- return text.size()==6?Json(text+"00"):colour;
+ if(!colour.is_string())return colour;
+ const auto text=colour.get<std::string>();
+ if(!filament_colour_text(text))return colour;
+ const unsigned alpha=filament_alpha(identity);
+ if(alpha>=kFilamentSolid)return text.size()==9?Json(text.substr(1,6)):colour;
+ if(text.size()==9)return Json(text.substr(1));
+ char digits[3];std::snprintf(digits,sizeof digits,"%02X",alpha);
+ return Json(text.substr(1)+digits);
 }
 // Existing typed command path; no raw G-code and no direct network I/O here.
 // Caller supplies the normalized revision and fresh raw status on the GUI thread.

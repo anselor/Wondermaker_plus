@@ -27,7 +27,7 @@ def install_bounded_string_imports(cpu, artifact, base, scratch=()):
         UC_ARM64_REG_X2, UC_ARM64_REG_X3, UC_ARM64_REG_X4,
         UC_ARM64_REG_X30, UC_ARM64_REG_PC)
     cpu.mem_map(base, 0x20000)
-    allocated, logs, handlers = [], [], {}
+    allocated, logs, handlers, opened = [], [], {}, []
     cursor = base + 0x2000
     def allocate(size):
         nonlocal cursor
@@ -51,7 +51,8 @@ def install_bounded_string_imports(cpu, artifact, base, scratch=()):
             continue
         name = words[4].split('@')[0]
         kind = next((key for key in ('_M_constructIPc', '_M_create', '_M_mutate', '7compareEPKc') if key in name), name)
-        if kind not in ('_M_constructIPc', '_M_create', '_M_mutate', '7compareEPKc', '_ZdlPv', 'memcmp', 'memcpy', 'fprintf'):
+        if kind not in ('_M_constructIPc', '_M_create', '_M_mutate', '7compareEPKc', '_ZdlPv', 'memcmp', 'memcpy', 'fprintf',
+                        'getenv', 'fopen', 'pthread_mutex_lock', 'pthread_mutex_unlock'):
             continue
         address = base + len(handlers)*16
         handlers[address] = kind
@@ -105,6 +106,16 @@ def install_bounded_string_imports(cpu, artifact, base, scratch=()):
                 for start, size in ((base, 0x20000),)+tuple(scratch)), 'Unexpected memcpy target'
             machine.mem_write(a, bytes(machine.mem_read(b, c)))
             result = a
+        elif kind == 'getenv':
+            # wmp-screen.log (screen_log.hpp): no WMP_SCREEN_LOG override.
+            assert cstring(a) == 'WMP_SCREEN_LOG'
+        elif kind == 'fopen':
+            # The refusal line may be appended to wmp-screen.log; the file
+            # does not open here, so nothing is written.
+            assert (cstring(a), cstring(b)) == ('/home/t13dp/printer_data/logs/wmp-screen.log', 'a')
+            opened.append(cstring(a))
+        elif kind in ('pthread_mutex_lock', 'pthread_mutex_unlock'):
+            pass
         elif kind == 'fprintf':
             assert a == base+0x1100
             logs.append((cstring(b), cstring(c), cstring(d)))

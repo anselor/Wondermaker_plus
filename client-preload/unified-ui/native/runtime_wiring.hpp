@@ -71,6 +71,20 @@ inline Runtime::Runtime(wmp_openace::HttpPort&http,wmp_openace::NativeUi&ui,wmp_
     stock_filament_.message("Load may not have started.");throw;
    }
   };
+  // LOAD on an Unload result while Klipper keeps the nozzle hot: the same
+  // request path as a hand-fed Load of that head; this dialog then tracks it.
+  filament_procedure_.load_after_unload=[this](const Json&offer){
+   Receipt receipt;
+   try{receipt=filament_procedure_.retry(offer);}catch(...){receipt={tool_receipt_,"unknown","Load may not have started."};}
+   auto data=*stock_snapshot();
+   if(receipt.state=="refused"){stock_filament_.message(receipt.message);return;}
+   filament_procedure_.open_tracking(stock_filament_.content(),data,offer.value("head",""),"load",receipt);
+  };
+  // DONE while the nozzle is kept hot: Klipper turns the heater off.
+  filament_procedure_.end_unload_hold=[this]{
+   if(!command_worker_||!command_http_)return;
+   (void)command_worker_->submit(3,[this]{try{(void)command_http_->post("/printer/gcode/script",Json{{"script","WMP_UNLOAD_HOLD_END"}}.dump());}catch(...){}});
+  };
   diagnostics_.send=[this](const std::string&script){
    if(!command_worker_||!command_http_)return false;
    return command_worker_->submit(3,[this,script]{try{(void)command_http_->post("/printer/gcode/script",Json{{"script",script}}.dump());}catch(...){}});

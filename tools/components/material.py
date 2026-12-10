@@ -71,6 +71,7 @@ HELPERS = (
     'wmp_m600.py',
     'wmp_attention.py',
     'wmp_preload.py',
+    'wmp_unload_hold.py',
     'wmp_observation.py',
     'wmp_material_settings.py',
     'wmp_filament_state.py',

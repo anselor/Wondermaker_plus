@@ -70,7 +70,7 @@ inline Json preview_file(const std::string&path,const Json&metadata,const std::s
   const bool selected=inspected.count(int(i))!=0,used=i<usage.size()&&usage[i].get<bool>();
   if(!selected&&!used&&!(inspected.empty()&&usage.empty()))continue;
   std::string color=i<colors.size()?colors[i].get<std::string>():"#888888";
-  const bool color_known=i<colors.size()&&color.size()==7&&color[0]=='#'&&color.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos;
+  const bool color_known=i<colors.size()&&filament_colour_text(color);
   if(!color_known)color="#888888";
   Json row={{"id",std::to_string(i)},{"color",color},{"color_known",color_known},{"material",i<materials.size()?materials[i].get<std::string>():"Unknown"},{"brand",i<brands.size()?brands[i].get<std::string>():""}};
   // A zero estimate for a selected tool is unknown, not an amount to show.
@@ -125,7 +125,7 @@ inline Json openace_tool_rows(const Json&out,const Json&metadata){
    color=identity_display_text(slot,"color","");material=identity_display_text(slot,"material","Unknown");
    brand=identity_display_text(slot,"brand","");
   }
-  const bool color_known=color.size()==7&&color[0]=='#'&&color.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos;
+  const bool color_known=filament_colour_text(color);
   Json row={{"id",id},{"color",color_known?color:"#888888"},{"color_known",color_known},{"material",material.empty()?"Unknown":material},{"brand",brand}};
   for(const auto*key:{"filament_used_mm","filament_used_g"})
    if(index<presets&&metadata.contains(key)&&metadata[key].is_array()&&index<metadata[key].size()&&metadata[key][index].is_number()&&metadata[key][index].get<double>()>0)

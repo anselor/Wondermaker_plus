@@ -196,21 +196,24 @@ fake::send(slot_card,7);assert(ace_action.empty());
   standalone_editor.mount(parent);standalone_editor.update(standalone_data,head,670,340);
   assert(standalone_editor.open_head_identity(head));standalone_editor.source_origin(2);
   standalone_editor.update(standalone_data,head,670,340);assert(standalone_editor.modal_active());
-  auto appearance_choice=[&](){for(const auto&node:fake::nodes)if(node->live&&node->options=="Standard\nTranslucent\nGradient\nCo-extrusion")for(auto*p=node->parent;p;p=p->parent)if(p==parent)return node.get();return static_cast<fake::Node*>(nullptr);};
+  auto appearance_choice=[&](){for(const auto&node:fake::nodes)if(node->live&&node->options=="Standard\nGradient\nCo-extrusion")for(auto*p=node->parent;p;p=p->parent)if(p==parent)return node.get();return static_cast<fake::Node*>(nullptr);};
   auto*appearance=appearance_choice();assert(appearance&&appearance->selected==0);
   const auto original_identity=standalone_editor.draft_identity();
-  fake::send(appearance,31);appearance->selected=1;fake::send(appearance,28);
+  // Opacity comes from the colour (#RRGGBBAA); Translucent is no appearance.
+  assert(appearance->options=="Standard\nGradient\nCo-extrusion");
+  standalone_editor.colour_draft(external_source.value("id",""),"#12345680");
   standalone_editor.update(standalone_data,head,670,340);
-  assert(standalone_editor.draft_identity()["appearance"]=="translucent"&&standalone_editor.identity_ready());
+  assert(standalone_editor.draft_identity()["color"]=="#12345680"&&standalone_editor.identity_ready());
+  {bool caption=false;for(const auto&n:fake::nodes)if(n->live&&n->text=="#123456 · Translucent 50%")caption=true;assert(caption);}
   assert(filament_cosmetic_edit(original_identity,standalone_editor.draft_identity()));
   assert(standalone_editor.draft_identity()["material"]==original_identity["material"]);
   const auto translucent_allocations=fake::nodes.size();
   for(int i=0;i<100;++i)standalone_editor.update(standalone_data,head,670,340);
   assert(fake::nodes.size()==translucent_allocations);
-  appearance=appearance_choice();fake::send(appearance,31);appearance->selected=3;fake::send(appearance,28);
+  appearance=appearance_choice();fake::send(appearance,31);appearance->selected=2;fake::send(appearance,28);
   standalone_editor.update(standalone_data,head,670,340);
   assert(standalone_editor.draft_identity()["appearance"]=="co-extrusion");
-  assert(translucent_tiles(standalone_editor.draft_identity(),88,48).empty());
+  assert(standalone_editor.draft_identity()["color"]=="#12345680");
   standalone_editor.colour_saved(standalone_data,external_source);
   assert(!standalone_editor.modal_active()&&destination=="toolhead:2");
   // HEAD-LOADED: the head sensor sees filament nobody recorded (unknown
@@ -262,7 +265,7 @@ fake::send(slot_card,7);assert(ace_action.empty());
   for(auto&entry:current["heads"])if(entry.value("id","")==head)entry["loaded"]={{"state","empty"}};
   const auto source=external.at("id").get<std::string>();
   auto dropdown=[&](){
-   for(const auto&node:fake::nodes)if(node->live&&node->options=="Standard\nTranslucent\nGradient\nCo-extrusion")
+   for(const auto&node:fake::nodes)if(node->live&&node->options=="Standard\nGradient\nCo-extrusion")
     for(auto*p=node->parent;p;p=p->parent)if(p==parent)return node.get();
    return static_cast<fake::Node*>(nullptr);
   };
@@ -278,7 +281,7 @@ fake::send(slot_card,7);assert(ace_action.empty());
   editor.update(current,head,670,340);
   assert(editor.open_head_identity(head));editor.update(current,head,670,340);
   auto*choice=dropdown();assert(choice&&(choice->parent->flags&16));
-  select(2);
+  select(1);
   assert(editor.draft_identity()["appearance"]=="gradient"&&!editor.identity_ready());
   editor.additional_colour_draft(source,0,"#FF5B4C");
   editor.additional_colour_draft(source,1,"#403AAE");
@@ -300,13 +303,13 @@ fake::send(slot_card,7);assert(ace_action.empty());
    editor.additional_colour_draft(source,4,"#333333");assert(editor.draft_identity()["additional_colors"].size()==4); // 5 in total at most.
    fake::send(live_under("Remove")->parent,7);editor.update(current,head,670,340);
    assert(editor.draft_identity()["additional_colors"]==Json::array({"#FF5B4C","#403AAE","#111111"}));
-   select(3);
+   select(2);
    assert(editor.draft_identity()["additional_colors"]==Json::array({"#FF5B4C","#403AAE"})&&extra_swatches()==2&&!live_under("+"));
    const auto bands=filament_appearance_tiles(editor.draft_identity(),83,83);assert(bands.size()==3);
-   select(2);assert(editor.draft_identity()["additional_colors"].size()==2); // Trimmed, not restored.
+   select(1);assert(editor.draft_identity()["additional_colors"].size()==2); // Trimmed, not restored.
    select(0);
    assert(editor.draft_identity()["additional_colors"].empty()&&extra_swatches()==0&&!live_under("+"));
-   select(1);
+   select(0);
   }
   assert(editor.identity_ready()&&editor.draft_identity()["additional_colors"].empty());
   // A saved gradient spool: changing only its extra colours (adding one, or

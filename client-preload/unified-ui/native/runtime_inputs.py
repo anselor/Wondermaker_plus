@@ -28,6 +28,7 @@ RUNTIME_INPUTS = (
     'klipper_extras/wmp_m600.py',
     'klipper_extras/wmp_attention.py',
     'klipper_extras/wmp_preload.py',
+    'klipper_extras/wmp_unload_hold.py',
     'klipper_extras/wmp_observation.py',
     'klipper_extras/wmp_material_settings.py',
     'klipper_extras/wmp_filament_state.py',

@@ -77,6 +77,8 @@ def test_multicolour_identity_is_saved_and_read_back(material, appearance, extra
     material.cmd_SET_FILAMENT(profile_command(material, PROFILE=json.dumps(value).encode().hex()))
     if appearance in ('gradient', 'co-extrusion'):
         assert material._profiles()[0]['h2'] == value
+    elif appearance == 'translucent':  # WM-68: Standard with alpha 80
+        assert material._profiles()[0]['h2'] == identity('standard', color='#ab123480')
     else:  # an empty list is cleared like any extra colours
         assert material._profiles()[0]['h2'] == identity(appearance)
 
@@ -103,7 +105,7 @@ def test_standard_or_translucent_write_clears_additional_colours(material, appea
     save(material, identity('gradient', ['#00ff00', '#0000ff']))
     saved = save(material, identity(appearance, ['#00ff00', '#0000ff']))
     assert 'additional_colors' not in saved
-    assert saved == identity(appearance)
+    assert saved == (identity('standard', color='#ab123480') if appearance == 'translucent' else identity(appearance))
 
 
 def test_omitted_additional_colours_are_kept_on_write(material):

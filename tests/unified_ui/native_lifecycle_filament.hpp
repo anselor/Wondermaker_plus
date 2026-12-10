@@ -98,9 +98,17 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
  fake::Node*slot_edit=nullptr;for(const auto&node:fake::nodes)if(node->live&&node->text=="Edit")for(auto*p=node->parent;p;p=p->parent)if(p==presence_page)slot_edit=node->parent;assert(slot_edit);fake::send(slot_edit,7);presence_runtime.gui_step();
  fake::Node*colour_button=nullptr;
  for(const auto&node:fake::nodes)if(node->live&&node->w==88&&node->h==48)for(auto*p=node->parent;p;p=p->parent)if(p==presence_page)colour_button=node.get();
- assert(colour_button);fake::send(colour_button,7);
+ assert(colour_button);
+ // A refused tap says why in the editor itself (WM-74 printer check).
+ RuntimeReceiptTest::edit_receipt_set(presence_runtime,"earlier-save");
+ fake::send(colour_button,7);presence_runtime.gui_step();
+ assert(!presence_runtime.stock_picker_modal());
+ {bool said=false;for(const auto&n:fake::nodes)if(n->live&&n->text=="Wait for the filament settings to finish saving.")for(auto*p=n->parent;p;p=p->parent)if(p==presence_page&&lv::shown_chain(n.get(),false))said=true;assert(said);}
+ RuntimeReceiptTest::edit_receipt_set(presence_runtime,"");
+ for(const auto&node:fake::nodes)if(node->live&&node->w==88&&node->h==48)for(auto*p=node->parent;p;p=p->parent)if(p==presence_page)colour_button=node.get();
+ fake::send(colour_button,7);
  auto*actual_modal=static_cast<fake::Node*>(presence_runtime.stock_picker_modal());assert(actual_modal&&actual_modal->parent==presence_page);
- fake::Node*white=nullptr;for(auto*child:actual_modal->children)if(child->background_color==0xffffffffU&&child->y==288)white=child;
+ fake::Node*white=nullptr;for(auto*child:actual_modal->children)if(child->background_color==0xffffffffU&&child->y==280)white=child;
  assert(white);fake::send(white,7);assert(!actual_modal->live);presence_runtime.gui_step();
  assert(!RuntimeReceiptTest::pending(presence_runtime,false)); // draft only
  auto*save_colour=page_button("SAVE");assert(save_colour);fake::send(save_colour,7);presence_runtime.gui_step();
@@ -145,7 +153,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   assert(swatch&&!swatch->children.empty()); // the clear checker
   fake::send(swatch,7);
   auto*modal=static_cast<fake::Node*>(presence_runtime.stock_picker_modal());assert(modal);
-  fake::Node*white=nullptr;for(auto*child:modal->children)if(child->background_color==0xffffffffU&&child->y==288)white=child;
+  fake::Node*white=nullptr;for(auto*child:modal->children)if(child->background_color==0xffffffffU&&child->y==280)white=child;
   assert(white);fake::send(white,7);presence_runtime.gui_step();
   assert(!page_button("Clear")&&page_button("#ffffff"));
   fake::send(page_button("SAVE"),7);presence_runtime.gui_step();
@@ -925,7 +933,7 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
     {"action","unload"},{"state","running"},{"phase","heating"},
     {"steps",Json::array({{{"phase","preparing"},{"label","Position head"}},
      {{"phase","heating"},{"label","Heat nozzle"}},{{"phase","feeding"},{"label","Form tip, don't pull yet"}},
-     {{"phase","finishing"},{"label","Finish and turn heater off"}},{{"phase","removing"},{"label","Pull the filament out"}}})}}}};
+     {{"phase","finishing"},{"label","Finish"}},{{"phase","removing"},{"label","Pull the filament out"}}})}}}};
   unsigned submitted=0,cancelled=0;
   dialog.submit=[&](FilamentProcedureReview&){++submitted;return Receipt{"unexpected","pending",""};};
   dialog.cancel=[&](const std::string&){++cancelled;return true;};
@@ -959,6 +967,43 @@ static void filament_tool_tests(Json&data,Http&http,Port&port,fake::Node*retaine
   assert(failure_visible);
   auto*done=find("DONE")->parent;assert(!(done->state&128));fake::send(done,7);
   assert(!dialog.active()&&!submitted&&!cancelled);fake::del(parent);
+ }
+ // WM-69: after a hand-fed Unload Klipper keeps the nozzle hot for 3 min.
+ // The result offers LOAD for that head and counts down; DONE ends the hold.
+ {
+  StockFilamentProcedure dialog;auto*parent=fake::make(fake::screen);parent->w=670;parent->h=340;
+  Json snapshot={{"owner","standalone"},{"session","s"},{"fresh",true},
+   {"heads",Json::array({{{"id","h2"},{"actual",219},{"target",220}}})},
+   {"filament_operation",{{"id","u1"},{"session","s"},{"head","h2"},{"action","unload"},{"state","complete"},{"phase","removing"},
+    {"steps",Json::array({{{"phase","feeding"},{"label","Form tip, don't pull yet"}},{{"phase","finishing"},{"label","Finish"}},{{"phase","removing"},{"label","Pull the filament out"}}})}}},
+   {"unload_hold",{{"active",true},{"head","h2"},{"target",220},{"remaining_s",170.2},{"offer","load"},{"ended",""}}}};
+  std::vector<Json> loads;unsigned ends=0;
+  dialog.retry=[](const Json&){return Receipt{"x","pending",""};};
+  dialog.load_after_unload=[&](const Json&offer){loads.push_back(offer);};
+  dialog.end_unload_hold=[&]{++ends;};
+  auto find=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&!(n->flags&1)&&n->text.find(text)!=std::string::npos)for(auto*p=n->parent;p;p=p->parent)if(p==parent)return n.get();return static_cast<fake::Node*>(nullptr);};
+  assert(dialog.open_tracking(parent,snapshot,"h2","unload",{"u1","pending",""}));
+  dialog.result({{"state","complete"},{"message",""}});dialog.update(snapshot);
+  assert(find("LOAD")&&find("DONE")&&find("Nozzle kept hot · 2:51"));
+  fake::send(find("LOAD")->parent,7);
+  assert(loads.size()==1&&loads[0]["head"]=="h2"&&loads[0]["action"]=="load"&&loads[0]["source"].is_null()&&!ends);
+  // The countdown follows Klipper's remaining time.
+  snapshot["unload_hold"]["remaining_s"]=59.0;dialog.update(snapshot);assert(find("Nozzle kept hot · 0:59"));
+  // DONE turns the heater off and closes.
+  fake::send(find("DONE")->parent,7);assert(ends==1&&!dialog.active());
+  // A hold that ended on its own: no LOAD, no countdown; DONE only closes.
+  assert(dialog.open_tracking(parent,snapshot,"h2","unload",{"u1","pending",""}));
+  dialog.result({{"state","complete"},{"message",""}});
+  snapshot["unload_hold"]={{"active",false},{"head","h2"},{"target",220},{"remaining_s",0},{"offer",""},{"ended","timeout"}};
+  dialog.update(snapshot);assert(!find("LOAD")&&!find("Nozzle kept hot")&&find("DONE"));
+  fake::send(find("DONE")->parent,7);assert(ends==1&&!dialog.active());
+  // Another head's hold is not offered here.
+  assert(dialog.open_tracking(parent,snapshot,"h2","unload",{"u1","pending",""}));
+  dialog.result({{"state","complete"},{"message",""}});
+  snapshot["unload_hold"]={{"active",true},{"head","h1"},{"target",220},{"remaining_s",100},{"offer","load"},{"ended",""}};
+  dialog.update(snapshot);assert(!find("LOAD")&&!find("Nozzle kept hot"));
+  dialog.close();fake::del(parent);
+  assert(StockFilamentProcedure::hold_clock(180)=="3:00"&&StockFilamentProcedure::hold_clock(0.2)=="0:01"&&StockFilamentProcedure::hold_clock(-1)=="0:00");
  }
  // An interrupted (unknown) operation from before a screen restart neither
  // locks the Tools page nor offers a recovery step.

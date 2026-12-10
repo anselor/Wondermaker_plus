@@ -55,6 +55,7 @@ try:
     from . import wmp_m600
     from . import wmp_attention
     from . import wmp_preload
+    from . import wmp_unload_hold
     from . import wmp_filament_profiles
     from .wmp_filament_types import (FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, SLOTS, DEFAULT_INI, parse_slot_materials, material_name, material_temp, material_temperature_range, material_family, cross_family_purge, transition_temperature)
     from . import wmp_orca_profiles
@@ -94,6 +95,7 @@ except ImportError:
     import wmp_m600
     import wmp_attention
     import wmp_preload
+    import wmp_unload_hold
     import wmp_filament_profiles
     from wmp_filament_types import (FilamentCancelled, MATERIALS, GENERIC_NOZZLE_RANGES, SLOTS, DEFAULT_INI, parse_slot_materials, material_name, material_temp, material_temperature_range, material_family, cross_family_purge, transition_temperature)
     import wmp_orca_profiles
@@ -196,6 +198,7 @@ class WMMaterial:
         self.printer.register_event_handler("klippy:ready", lambda: wmp_m600.install(self))
         self._attention = wmp_attention.Attention(self)
         self._preload = wmp_preload.Preload(self)
+        self._unload_hold = wmp_unload_hold.UnloadHold(self)
         self.printer.register_event_handler("klippy:disconnect", self._afc_stop)
         self.printer.register_event_handler("klippy:shutdown", self._afc_stop)
         self.printer.register_event_handler("virtual_sdcard:reset_file", self._clear_filament_checks)

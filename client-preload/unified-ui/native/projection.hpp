@@ -137,8 +137,9 @@ inline Json filament_brands(const Json&sources){
  std::sort(brands.begin(),brands.end(),[](const std::string&a,const std::string&b){return brand_sort_key(a)<brand_sort_key(b);});
  return brands;
 }
-inline Json identity(const Json&row){
- if(!row.is_object())return {{"brand","Generic"},{"material","Unknown"},{"color","#888888"}};
+inline Json identity(const Json&input){
+ if(!input.is_object())return {{"brand","Generic"},{"material","Unknown"},{"color","#888888"}};
+ auto row=input;filament_colour_from_rgba(row);
  auto brand=row.value("vendor","");if(brand.empty())brand="Generic";
  Json result={{"brand",brand},{"material",row.value("material","Unknown")},{"color",row.value("color","#888888")}};
  if(row.value("appearance",Json()).is_string())result["appearance"]=row.at("appearance");
@@ -218,6 +219,8 @@ inline Json project(const Json&status,const Json&ace,bool present,const std::str
  out["print_preparation"]=preparation!=screen_helper.end()&&preparation->is_object()?*preparation:Json::object();
  // Auto-preload (preload_status.hpp): passed through as Klipper publishes it.
  {const auto preload=screen_helper.find("preload");if(preload!=screen_helper.end()&&preload->is_object())out["preload"]=*preload;}
+ // Hot nozzle kept after a hand-fed Unload (wmp_unload_hold): passed through.
+ {const auto hold=screen_helper.find("unload_hold");if(hold!=screen_helper.end()&&hold->is_object())out["unload_hold"]=*hold;}
  // Attention alerts (attention_status.hpp): wmp_screen.attention, else printer.wmp_attention;
  // the case-light attention setting (wmp_case_light attention_enabled), null while not published.
  {const auto light=status.value("wmp_case_light",Json::object());const auto value=light.is_object()?light.value("attention_enabled",Json()):Json();out["case_light_attention"]=value.is_boolean()?value:Json();}

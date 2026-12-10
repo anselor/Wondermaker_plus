@@ -2,6 +2,7 @@
 #pragma once
 #include <string>
 #include <cstdint>
+#include "../filament_colour.hpp"
 namespace wmp_ui { namespace native {
 // The verified stock constructor reads this std::string array for its
 // filament swatches. Resolve the same stable asset, preserving alpha/shape.
@@ -28,15 +29,9 @@ inline int stock_colour_index(const std::string&colour){
  return -1;
 }
 inline bool stock_rgb(const std::string&colour,std::uint32_t&value){
- if(colour.size()!=7||colour[0]!='#')return false;
- std::uint32_t rgb=0;
- for(unsigned i=1;i<7;++i){char c=colour[i];unsigned n;
-  if(c>='0'&&c<='9')n=unsigned(c-'0');
-  else if(c>='a'&&c<='f')n=unsigned(c-'a'+10);
-  else if(c>='A'&&c<='F')n=unsigned(c-'A'+10);
-  else return false;
-  rgb=(rgb<<4)|n;
- }
+ // The RGB of "#RRGGBB" or "#RRGGBBAA"; opacity is drawn by the appearance tiles.
+ std::uint32_t rgb=0;unsigned alpha=0;
+ if(!filament_colour_parts(colour,rgb,alpha))return false;
  value=0xff000000U|rgb;return true;
 }
 }}

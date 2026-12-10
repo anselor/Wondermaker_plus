@@ -217,7 +217,7 @@ private:
  static bool descendant(void*p,void*ancestor){return lv::inside(p,ancestor,64);}
  static bool shown(void*p){return lv::shown_chain(p,false);}
  static void color(void*p,std::uintptr_t f,std::uint32_t v){call<void(*)(void*,std::uint32_t,int)>(f)(p,v,0);}
- static std::uint32_t parse(const std::string&s){if(s.size()!=7||s[0]!='#'||s.substr(1).find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)return 0xff555555;return 0xff000000|std::stoul(s.substr(1),nullptr,16);}
+ static std::uint32_t parse(const std::string&s){std::uint32_t rgb=0;unsigned alpha=0;return filament_colour_parts(s,rgb,alpha)?0xff000000U|rgb:0xff555555U;}
  // Boxes and labels placed directly in the host are offset to its content area.
  void*box(void*parent,const std::string&key,int x,int y,int w,int h,std::uint32_t shade){
   if(parent==parent_){x+=x_;y+=y_;}

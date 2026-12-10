@@ -3,6 +3,8 @@
 // UiKit primitives for the stock 1.1.13 LVGL: one function resolver, object
 // placement and styling, visibility, event bindings and theme tokens. Views
 // use these instead of private copies.
+#include "../../screen_log.hpp"
+#include <exception>
 #include "../profile1113.hpp"
 #include <cstdint>
 #include <string>
@@ -138,7 +140,12 @@ constexpr int event_delete=33;
 // One trampoline for every member event handler: the object's user data is
 // the owner, and exceptions never cross into LVGL.
 template<class T,void(T::*Handler)(void*)>
-inline void member_event(void*event)noexcept{try{if(auto*owner=event_owner<T>(event))(owner->*Handler)(event);}catch(...){}}
+inline void member_event(void*event)noexcept{
+ try{if(auto*owner=event_owner<T>(event))(owner->*Handler)(event);}
+ // A tap that throws does nothing on screen: leave a line in wmp-screen.log.
+ catch(const std::exception&e){try{screen_log("WM+ exception in a widget event: ",e.what());}catch(...){}}
+ catch(...){try{screen_log("WM+ exception in a widget event.");}catch(...){}}
+}
 template<class T,void(T::*Handler)(void*)>
 inline bool on_event(void*object,int code,T*owner){
  return fn<void*(*)(void*,void(*)(void*),int,void*)>(lv_obj_add_event_cb)(object,&member_event<T,Handler>,code,owner)!=nullptr;

@@ -48,6 +48,23 @@ public:
  std::function<bool(const std::string&)>cancel,stop_now;
  // Try again: the same Load again with a new ID (retry_offer()).
  std::function<Receipt(const Json&)>retry;
+ // After a hand-fed Unload Klipper keeps the nozzle hot for 3 min
+ // (unload_hold): LOAD starts a Load of the same head (the owner replaces
+ // this dialog with its tracking), DONE ends the hold (heater off).
+ std::function<void(const Json&)>load_after_unload;
+ std::function<void()>end_unload_hold;
+ // The hold Klipper keeps after this dialog's Unload, while it is active.
+ Json unload_hold()const{
+  if(coordinated_||!submitted_||review_.action()!="unload"||result_.value("state","")!="complete")return Json();
+  const auto hold=latest_.value("unload_hold",Json::object());
+  if(!hold.is_object()||hold.value("active",false)!=true||hold.value("head","")!=review_.physical_head())return Json();
+  return hold;
+ }
+ // "2:50": whole seconds left, rounded up.
+ static std::string hold_clock(double seconds){
+  const int s=seconds<=0?0:int(seconds+.999);
+  return std::to_string(s/60)+":"+(s%60<10?"0":"")+std::to_string(s%60);
+ }
  // A hand-fed Load of this dialog that timed out waiting for filament:
  // Klipper's filament_operation names reason "insert_timeout" and the Load
  // to send again, {head, action: "load", source: null|string}. Null otherwise.
@@ -242,6 +259,9 @@ public:
   const bool result_action=submitted_&&(finished||held||(can_cancel()&&!stopping()));
   begin_.enabled=ready||result_action;
   retry_.shown=retry_.enabled=finished&&bool(retry)&&retry_offer().is_object();
+  retry_.caption="TRY AGAIN";
+  const auto hold=unload_hold();
+  if(finished&&!retry_.shown&&bool(load_after_unload)&&hold.is_object()&&hold.value("offer","")=="load"){retry_.shown=retry_.enabled=true;retry_.caption="LOAD";}
   // STOPPING stays on screen, disabled, until the result arrives.
   const bool actionable=!submitted_||result_action||stopping();
   begin_.shown=actionable&&!compact_;
@@ -266,7 +286,8 @@ public:
    const auto detail=result_.value("message","");
    if(state!="complete"&&!detail.empty())text=detail;
    // Klipper's own words for a Load that timed out waiting for filament.
-   if(retry_.shown){const auto said=latest_.value("filament_operation",Json::object()).value("message","");if(!said.empty())text=said;}
+   if(retry_.shown&&retry_.caption!="LOAD"){const auto said=latest_.value("filament_operation",Json::object()).value("message","");if(!said.empty())text=said;}
+   if(hold.is_object())text+="\nNozzle kept hot · "+hold_clock(hold.value("remaining_s",0.0));
    // No recovery step: after an unconfirmed result the next press of Load,
    // Unload, Mount or Dock does the next sensible thing.
    if(state=="unknown"||state=="partial")text+=tool_recovery()?"\nCheck "+head_title()+", then press Mount or Dock again if needed.":"\nCheck "+head_title()+", then press Load or Unload again if needed.";
@@ -555,9 +576,18 @@ private:
    if(o->wake_service)o->wake_service();
    o->update(o->latest_);return;
   }
-  if(o->submitted_&&action=="retry"){o->try_again();return;}
+  if(o->submitted_&&action=="retry"){
+   const auto hold=o->unload_hold();
+   if(hold.is_object()&&o->load_after_unload&&!o->retry_offer().is_object()){
+    auto callback=o->load_after_unload;callback({{"head",o->review_.physical_head()},{"action","load"},{"source",nullptr}});return;
+   }
+   o->try_again();return;
+  }
   if(o->submitted_){if(action=="begin"){
-   if(o->result_.value("state","")!="pending"){o->close();return;}
+   if(o->result_.value("state","")!="pending"){
+    if(o->unload_hold().is_object()&&o->end_unload_hold)o->end_unload_hold();
+    o->close();return;
+   }
    const auto held=o->openace_held_stop();
    if(!held.empty()&&o->stop_now){o->stop_now(held);o->update(o->latest_);return;}
    if(o->can_cancel()&&!o->stopping()&&o->cancel(o->request_id_)){o->stop_pressed_=true;o->stop_pressed_data_=o->latest_;o->result_["message"]="Stopping...";}

@@ -67,6 +67,11 @@
       "bytes": "a0fd06d000202791000040f9c0035fd6ff4300d1e00700f9e00740f91f0000f1"
     },
     {
+      "name": "lv_indev_get_point",
+      "address": "0x6995b0",
+      "bytes": "ff4300d1e00700f9e10300f9e00740f91f0000f1c1000054e00340f91f000079"
+    },
+    {
       "name": "lv_indev_get_scroll_obj",
       "address": "0x699700",
       "bytes": "ff4300d1e00700f9e00740f91f0000f161000054000080d20f000014e00740f9"

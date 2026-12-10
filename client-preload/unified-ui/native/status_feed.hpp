@@ -38,7 +38,7 @@ class MoonrakerStatusFeed {
   for(auto&row:*inventory){
    if(!row.is_object())continue;
    Json identity=Json::object();
-   for(const auto*name:{"vendor","material","color","transparent","nozzle_temp","nozzle_temp_min","nozzle_temp_max"}){
+   for(const auto*name:{"vendor","material","color","color_rgba","transparent","nozzle_temp","nozzle_temp_min","nozzle_temp_max"}){
     const auto field=row.find(name);
     if(field!=row.end())identity[name]=std::move(*field);
    }

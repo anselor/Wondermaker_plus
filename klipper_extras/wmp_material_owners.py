@@ -14,11 +14,13 @@ try:
     from .wmp_openace_adapter import openace_status, openace_local_owner
     from .wmp_orca_mapping import OrcaMapping
     from .wmp_filament_types import MATERIALS
+    from . import wmp_filament_profiles
 except ImportError:
     from wmp_openace_print_cancel import OpenACEPrintCancellation
     from wmp_openace_adapter import openace_status, openace_local_owner
     from wmp_orca_mapping import OrcaMapping
     from wmp_filament_types import MATERIALS
+    import wmp_filament_profiles
 
 def openace_busy_now(printer, now, ace=None):
     """openACE's live busy field at this moment.
@@ -97,7 +99,8 @@ class MaterialOwners:
             identity = profiles.get("h%d" % head, {}) if loaded else {}
             rows["wmplus_tool_%d" % tool] = {
                 "lane": str(tool), "extruder_index": head,
-                "material": identity.get("material", ""), "color": identity.get("color", ""),
+                "material": identity.get("material", ""),
+                "color": wmp_filament_profiles.rgb_part(identity["color"]) if identity.get("color") else "",
                 "bed_temp": identity.get("bed_temp", 0),
                 "nozzle_temp": identity.get("nozzle_temp", dict(MATERIALS).get(identity.get("material"), 0)),
                 "spool_id": None, "weight": None, "unit": None, "unit_name": None, "slot": None,
@@ -131,10 +134,10 @@ class MaterialOwners:
         identity = dict(profiles.get("h%d" % head, {"brand": "Generic", "material": "Unknown", "color": "#888888"}))
         command = gcmd.get_command()
         if command == "SET_COLOR":
-            value = gcmd.get("COLOR")
-            if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
-                raise gcmd.error("COLOR must be six hex digits without #")
-            identity["color"] = "#" + value.upper()
+            try:
+                identity["color"] = wmp_filament_profiles.metadata_colour(gcmd.get("COLOR"))
+            except ValueError as error:
+                raise gcmd.error(str(error))
         elif command == "SET_MATERIAL":
             identity["material"] = gcmd.get("MATERIAL")
             # Changing material invalidates the previous spool's temperature recipe.
@@ -526,7 +529,7 @@ class MaterialOwners:
                 or not isinstance(identity.get("material"), str)
                 or not identity["material"].strip()
                 or not isinstance(identity.get("color"), str)
-                or not re.fullmatch(r"#?[0-9a-fA-F]{6}", identity["color"])):
+                or not re.fullmatch(r"#?[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", identity["color"])):
             raise ValueError("Set the filament for this head first.")
         return copy.deepcopy(identity)
 

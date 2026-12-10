@@ -839,6 +839,8 @@ def test_filament_cancel_clears_transient_without_feeding(service_material):
 def test_filament_appearance_persists_as_cosmetic_metadata(material, appearance):
     identity={'brand':'Generic','material':'PETG','color':'#ab1234','appearance':appearance,'nozzle_temp':250}
     material.cmd_SET_FILAMENT(profile_command(material,PROFILE=json.dumps(identity).encode().hex()))
+    if appearance=='translucent':  # WM-68: saved as Standard with alpha 80
+        identity=dict(identity,appearance='standard',color='#ab123480')
     assert material._profiles()[0]['h2']==identity
     from wmp_material_settings import MaterialSettings
     without=dict(identity);without.pop('appearance')

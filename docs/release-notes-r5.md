@@ -101,6 +101,14 @@ These correct behaviour that shipped in R5.
   or the colour sectors on filament cards, Home, the print preview and the Tools
   head card. Colours are cosmetic; they do not change temperatures or the load
   recipe.
+- **Colour opacity:** the colour picker has an opacity slider from **Clear**
+  to **Solid**, with stops at Clear, Translucent (50%) and Solid, between the
+  colour families and the shades. Shades are drawn at the chosen opacity over
+  a grey checker, and every swatch on the screen shows its opacity. Colours
+  are saved as `#RRGGBB` when solid and `#RRGGBBAA` otherwise; Gradient and
+  Co-extrusion colours carry their own opacity. Filaments saved with the old
+  Translucent appearance become 50% opacity. Opacity does not change the
+  purge.
 - When Load or Unload can use several filament sources, each choice shows its
   colour swatch next to its name.
 - **Purge spot:** `save_variables` `purge_position` `[x, y]` (default
@@ -115,6 +123,13 @@ These correct behaviour that shipped in R5.
   head sensor to read empty, and **Stop** ends the wait. If filament is still
   there, the result adds "Please remove filament." Pulling the filament out
   no longer prints the stock "runout/broken" error to the console.
+- After an idle hand-fed Unload the nozzle stays hot through "Pull the
+  filament out" and for 3 minutes after, and the result offers **LOAD** for the
+  same head with the time left. **LOAD** loads the next filament without
+  reheating; **DONE** turns the heater off. The heater also turns off when the
+  time runs out, a print starts, the head changes or another operation starts.
+  **Stop** during the pull turns it off at once. An Unload during a paused
+  print turns the heater off before the pull, as before.
 - Load and Unload act on the head as it is when you press the button.
 - Settings are saved as entered, without review steps.
 - **Auto pre-load:** push filament into an empty hand-fed head and the
@@ -174,6 +189,11 @@ These correct behaviour that shipped in R5.
 
 ## Screen and printing
 
+- When the screen refuses a tap, the reason shows in the open page (for
+  example inside a filament editor), and the screen writes it with any
+  internal error to `printer_data/logs/wmp-screen.log` (kept to about 256 KB,
+  with one older copy as `wmp-screen.log.1`). Include that file with
+  `klippy.log` when reporting a screen problem.
 - After a print ends or is cancelled, the motors stay locked so the next action
   needs no re-homing; they turn off with the heaters when the printer has been
   idle for 10 minutes (not during a pause).
@@ -332,9 +352,10 @@ Changes on the dev preview since the 2026-12-04 update and auto pre-load.
   result also clears openACE's alert for that head. To try again, press
   Load or Unload. A paused print is unchanged.
 - Clear filament that openACE records shows as a grey checker on the
-  Filament, Tools, Home and print setup screens. The editor's colour row reads
-  "Clear". Saving a clear slot from the screen keeps it clear unless you
-  pick a new colour.
+  Filament, Tools, Home and print setup screens. The screen sends openACE the
+  colour with its opacity. Current openACE builds keep Clear and store other
+  opacities as solid, so a Translucent choice on an openACE head reads back
+  solid until openACE supports it.
 
 ### Bed and calibration
 

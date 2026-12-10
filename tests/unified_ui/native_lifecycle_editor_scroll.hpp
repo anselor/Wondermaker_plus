@@ -50,10 +50,10 @@ static void editor_scroll_tests(const Json&fixture){
    StockAceFilaments editor;editor.mount(host);editor.update(view_data,head,670,340);
    assert(editor.open_head_identity(head));editor.update(view_data,head,670,340);
    fake::Node*appearance=nullptr;
-   for(const auto&n:fake::nodes)if(n->live&&n->options=="Standard\nTranslucent\nGradient\nCo-extrusion")
+   for(const auto&n:fake::nodes)if(n->live&&n->options=="Standard\nGradient\nCo-extrusion")
     for(auto*p=n->parent;p;p=p->parent)if(p==host)appearance=n.get();
    assert(appearance);
-   const unsigned index=std::string(mode.appearance)=="gradient"?2:std::string(mode.appearance)=="co-extrusion"?3:0;
+   const unsigned index=std::string(mode.appearance)=="gradient"?1:std::string(mode.appearance)=="co-extrusion"?2:0;
    fake::send(appearance,31);appearance->selected=index;fake::send(appearance,28);
    editor.update(view_data,head,670,340);
    const char*colours[]={"#111111","#222222","#333333","#444444"};

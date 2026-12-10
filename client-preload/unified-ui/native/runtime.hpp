@@ -183,7 +183,7 @@ public:
  // the page does not end it; Calibration returns to it.
  bool calibration_run_open();
  bool calibration_navigation(const char*name);
- bool reject_action(const char*action,const std::string&why){stock_filament_.message(why);report_rejection(action,why);return false;}
+ bool reject_action(const char*action,const std::string&why){stock_filament_.message(why);stock_filament_.ace_controls().editor_notice(why);report_rejection(action,why);return false;}
  void begin_onboarding(){onboarding_=true;stock_filament_.onboarding(true);request(7);}
  // The exact stock Files shell call is suppressed while setup is managed;
  // browsing is read-only with respect to the setup-completion marker.
@@ -421,6 +421,7 @@ private:
  void save_ace_identity();
  void open_solid_colour(const std::string&colour);
  void begin_ace_colour(int extra=-1);
+ static std::string source_difference(const Json&data,const Json&source);
  void save_unit_draft();
  void remove_unit_draft();
 

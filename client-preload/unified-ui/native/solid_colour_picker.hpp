@@ -5,6 +5,8 @@
 #include "button_caption.hpp"
 #include "ui/form_page.hpp"
 #include "stock_palette.hpp"
+#include "ui/opacity_slider.hpp"
+#include "ui/appearance_mask.hpp"
 #include <algorithm>
 #include <string>
 #include <functional>
@@ -28,13 +30,21 @@ inline const char* filament_solid_colour(unsigned index){
  static_assert(sizeof(colours)/sizeof(colours[0])==kFilamentSolidColourCount,"palette size");
  return index<kFilamentSolidColourCount?colours[index]:nullptr;
 }
+// The filament colour picker on the tab pane: ten colour families (2 x 5), an
+// opacity slider (OpacitySlider: Clear 00 .. Solid FF, snaps at 00/80/FF),
+// then the family's seven shades drawn at the chosen opacity over the grey
+// checker. A shade tap returns "#RRGGBB" (solid) or "#RRGGBBAA"; at Clear the
+// shade is kept as the RGB of "#RRGGBB00". Measured layout (tab pane 695 x
+// 357): families y 56 and 126, slider y 196..276, shades y 280..336.
 class SolidColourPicker {
- FormPage form_;int width_=0,height_=0;std::string selected_;
+ FormPage form_;OpacitySlider opacity_;AppearanceMask masks_[kFilamentSolidShades];
+ int width_=0,height_=0;unsigned family_=0,alpha_=kFilamentSolid;std::uint32_t current_=0;bool current_valid_=false;
  static unsigned begin(unsigned family){return family*kFilamentSolidShades;}
  // Family tile colour: a mid shade of the family.
  static unsigned sample(unsigned family){static const unsigned offset[]={2,2,2,2,3,3,3,2,2,2};return begin(family)+offset[family];}
  static const char* family_name(unsigned i){static const char* names[]={"Neutral","Brown / beige","Red","Orange","Yellow","Green","Teal / cyan","Blue","Violet","Pink / magenta"};return names[i];}
  static constexpr unsigned family_count=10;
+ static constexpr int family_y=56,family_h=64,family_step=70,slider_y=196,shade_y=280,selected_border=4;
 public:
  static unsigned family_of(unsigned index){return index/kFilamentSolidShades;}
  static const char* family_label(unsigned family){return family<family_count?family_name(family):nullptr;}
@@ -43,10 +53,17 @@ public:
  SolidColourPicker(){
   form_.action=[this](const std::string&id){if(id=="cancel"){auto callback=cancelled;close();if(callback)callback();}};
   form_.field=[this](const std::string&id){picked(id);};
+  opacity_.changed=[this](unsigned alpha,bool done){
+   const unsigned before=alpha_;alpha_=alpha;
+   // While dragging, redraw the shades every 8 steps; always on release.
+   if(done||alpha/8!=before/8||alpha==kFilamentClear||alpha==kFilamentSolid)draw_shades();
+  };
  }
  SolidColourPicker(const SolidColourPicker&)=delete;SolidColourPicker&operator=(const SolidColourPicker&)=delete;
  void*modal()const{return form_.active()?form_.root():nullptr;}
- void close(){form_.close();}
+ OpacitySlider&opacity(){return opacity_;}
+ unsigned alpha()const{return alpha_;}
+ void close(){opacity_.close();form_.close();}
  // Over the parent's content area.
  bool show(void*parent,const std::string&selected){
   surface::Area area;area.parent=parent;
@@ -68,38 +85,60 @@ public:
   form_.title("Filament colour");
   form_.actions({ActionBar::Action("cancel","CANCEL")});
   if(!form_.action_button("cancel")){close();return false;}
-  width_=w;height_=h;selected_=selected;
-  if(!form_.add(FieldRow::note("hint","Choose a colour family",16,68,w-32,30,lv::theme::font_title))){close();return false;}
+  width_=w;height_=h;
+  current_valid_=filament_colour_parts(selected,current_,alpha_);
+  if(!current_valid_){current_=0;alpha_=kFilamentSolid;}
   const int cell=(w-32)/5;
-  unsigned initial=0;
-  for(unsigned i=0;i<kFilamentSolidColourCount;++i)if(selected==filament_solid_colour(i))initial=family_of(i);
+  family_=0;
+  for(unsigned i=0;i<kFilamentSolidColourCount;++i){std::uint32_t rgb=0;stock_rgb(filament_solid_colour(i),rgb);if(current_valid_&&(rgb&0xffffffU)==current_)family_=family_of(i);}
   for(unsigned i=0;i<family_count;++i){
    std::uint32_t rgb=0;stock_rgb(filament_solid_colour(sample(i)),rgb);
    const char* caption_text=i==1?"Brown /\nbeige":i==6?"Teal /\ncyan":i==9?"Pink /\nmagenta":family_name(i);
-   if(!form_.add(FieldRow::swatch("family-"+std::to_string(i),0xff292b2eU,16+int(i%5)*cell,104+int(i/5)*70,cell-10,64).bordered(4,rgb).captioned(caption_text))){close();return false;}
+   if(!form_.add(FieldRow::swatch("family-"+std::to_string(i),0xff292b2eU,16+int(i%5)*cell,family_y+int(i/5)*family_step,cell-10,family_h).bordered(4,rgb).captioned(caption_text))){close();return false;}
   }
-  if(!form_.add(FieldRow::note("shade-title","",16,246,w-32,32,lv::theme::font_title))){close();return false;}
-  if(!show_family(initial)){close();return false;}
+  if(!opacity_.create(form_.rows_parent(),16,slider_y,w-32,track_colour(),alpha_)){close();return false;}
+  if(!show_family(family_)){close();return false;}
   return true;
  }
 private:
+ // The track fades in the selected colour, else the family's mid shade.
+ std::uint32_t track_colour()const{
+  if(current_valid_)return current_;
+  std::uint32_t rgb=0;stock_rgb(filament_solid_colour(sample(family_)),rgb);return rgb&0xffffffU;
+ }
+ int shade_height()const{return std::min(56,height_-shade_y-16);}
  bool show_family(unsigned family){
   for(unsigned i=0;i<kFilamentSolidColourCount;++i)form_.remove("shade-"+std::to_string(i));
-  form_.set_text("shade-title","Choose a shade · "+std::string(family_name(family)));
+  family_=family;opacity_.colour(track_colour());
   const unsigned count=begin(family+1)-begin(family);const int cell=(width_-32)/int(count);
-  std::uint32_t current=0;const bool valid=stock_rgb(selected_,current);
   for(unsigned i=begin(family);i<begin(family+1);++i){
    std::uint32_t rgb=0;stock_rgb(filament_solid_colour(i),rgb);
-   if(!form_.add(FieldRow::swatch("shade-"+std::to_string(i),rgb,16+int(i-begin(family))*cell,288,cell-10,height_-308).bordered(valid&&rgb==current?4:0,lv::theme::accent,8)))return false;
+   const bool selected=current_valid_&&(rgb&0xffffffU)==current_;
+   if(!form_.add(FieldRow::swatch("shade-"+std::to_string(i),rgb,16+int(i-begin(family))*cell,shade_y,cell-10,shade_height()).bordered(selected?selected_border:0,lv::theme::accent,8)))return false;
   }
+  draw_shades();
   return true;
+ }
+ // Each shade at the current opacity over the grey checker. At Clear an
+ // unselected shade keeps a 4 px ring of its colour round the checker.
+ void draw_shades(){
+  const unsigned count=kFilamentSolidShades;const int cell=(width_-32)/int(count);
+  for(unsigned k=0;k<count;++k){
+   const unsigned i=begin(family_)+k;auto*swatch=form_.control("shade-"+std::to_string(i));if(!lv::valid(swatch))continue;
+   std::uint32_t rgb=0;stock_rgb(filament_solid_colour(i),rgb);
+   const bool selected=current_valid_&&(rgb&0xffffffU)==current_;
+   const int inset=selected?0:alpha_==kFilamentClear?selected_border:0,frame=(selected?selected_border:0)+inset;
+   const Json identity={{"color",filament_colour_hex(rgb,alpha_)}};
+   masks_[k].render(swatch,identity,inset,inset,cell-10-2*frame,shade_height()-2*frame,std::max(0,8-frame));
+  }
  }
  void picked(const std::string&id){
   const auto dash=id.find('-');if(dash==std::string::npos)return;
   const unsigned index=unsigned(std::stoul(id.substr(dash+1)));
   if(id.compare(0,dash,"family")==0){if(index<family_count&&!show_family(index))close();return;}
   if(index>=kFilamentSolidColourCount)return;
-  const std::string colour=filament_solid_colour(index);
+  std::uint32_t rgb=0;stock_rgb(filament_solid_colour(index),rgb);
+  const std::string colour=filament_colour_hex(rgb,alpha_);
   auto callback=chosen;close();if(callback)callback(colour);
  }
 };

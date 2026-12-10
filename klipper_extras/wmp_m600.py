@@ -67,6 +67,11 @@ def describe(filament):
     return text + (" (%s)" % filament["name"] if filament.get("name") else "")
 
 
+def opaque(colour):
+    """#RRGGBBFF and #RRGGBB are the same colour."""
+    return colour[:7] if len(colour) == 9 and colour[7:].upper() == "FF" else colour
+
+
 def load_warning(origin, key, identity):
     """Warning line for a Load on the M600 head when the slicer named another filament."""
     declared = (origin or {}).get("declared_filament")
@@ -74,7 +79,7 @@ def load_warning(origin, key, identity):
         return ""
     same_material = (" ".join(declared["material"].upper().split())
                      == " ".join(str(identity.get("material", "")).upper().split()))
-    same_color = declared["color"].casefold() == str(identity.get("color", "")).casefold()
+    same_color = opaque(declared["color"]).casefold() == opaque(str(identity.get("color", ""))).casefold()
     if same_material and same_color:
         return ""
     selected = ("%s %s" % (identity.get("material", ""), identity.get("color", ""))).strip()
@@ -154,5 +159,5 @@ def _check_identity(row):
                 or any(not c.isprintable() for c in value)):
             raise ValueError("Invalid M600 filament label")
     if (not row["material"].strip() or not isinstance(row["color"], str)
-            or not re.fullmatch(r"#[0-9A-Fa-f]{6}", row["color"])):
+            or not re.fullmatch(r"#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?", row["color"])):
         raise ValueError("Invalid M600 filament identity")

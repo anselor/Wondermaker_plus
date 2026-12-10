@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define WMP_NATIVE_TEST 1
+#include <fstream>
+#include <unistd.h>
 #include "native/ui/progress_panel.hpp"
 #include "native/bootstrap.cpp"
 #include "native/loopback_http.hpp"
@@ -44,8 +46,12 @@ using namespace wmp_ui;using namespace wmp_ui::native;
 #include "fake_lvgl.hpp"
 namespace wmp_ui {namespace native {
 // Inject worker observations at the GUI boundary, without issuing printer RPCs.
+struct ThrowingTap{void tap(void*){throw std::runtime_error("boom");}};
 struct RuntimeReceiptTest {
  static std::string calibration_request(const Runtime&r){return r.calibration_binding_.request;}
+ static bool identity_contains(const Json&observed,const Json&requested){return Runtime::identity_contains(observed,requested);}
+ static void edit_receipt_set(Runtime&r,const std::string&id){r.stock_edit_receipt_=id;}
+ static std::string source_difference(const Json&data,const Json&source){return Runtime::source_difference(data,source);}
  static void close_maintenance_notice(Runtime&r){r.maintenance_notice_.close();}
  static void reconcile(Runtime&r,Json&data,const std::shared_ptr<const wmp_openace::UiSnapshot>&snapshot,const Json&operation){r.reconcile_operation(data,snapshot,operation);}
  static int requested(const Runtime&r){return r.requested_.load();}
@@ -338,6 +344,50 @@ static int subscription_replay(int port,const std::string&mode,const char* captu
  std::set<std::string> colours;bool saw_candidate=false;
  wmp_openace::UiChannel channel;
  Runtime runtime(http,clock,channel);
+ {
+  // Screen notices log (wmp-screen.log): timestamped lines, rotated to .1
+  // past 256 KB; no path, no log.
+  const std::string path="/tmp/wmp-screen-log-test-"+std::to_string(::getpid())+".log";
+  std::remove(path.c_str());std::remove((path+".1").c_str());
+  ::setenv("WMP_SCREEN_LOG",path.c_str(),1);
+  wmp_ui::report_rejection("filament COLOUR","Reviewed filament source changed.");
+  {std::ifstream in(path);std::string line;std::getline(in,line);assert(line.size()>20&&line.find(" WM+ rejected filament COLOUR: Reviewed filament source changed.")==19);}
+  {std::ofstream big(path,std::ios::app);big<<std::string(wmp_ui::kScreenLogLimit,'x');}
+  wmp_ui::screen_log("after rotation");
+  // A widget event that throws leaves a line instead of doing nothing silently.
+  {ThrowingTap thrower;auto*node=fake::make(fake::screen);
+   const bool bound=lv::on_event<ThrowingTap,&ThrowingTap::tap>(node,7,&thrower);assert(bound);fake::send(node,7);fake::del(node);
+   std::ifstream in(path);std::string text((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
+   assert(text.find("WM+ exception in a widget event: boom")!=std::string::npos);}
+  {std::ifstream old(path+".1");assert(old.good());std::ifstream in(path);std::string line;std::getline(in,line);assert(line.find("after rotation")!=std::string::npos);}
+  std::remove(path.c_str());std::remove((path+".1").c_str());::unsetenv("WMP_SCREEN_LOG");
+  assert(!wmp_ui::screen_log_path());
+ }
+ {
+  // Save readback (WM-74): colours compare by RGB in any case and by opacity;
+  // translucent read back solid (current openACE keeps only 00) counts as saved.
+  const auto saved=[](const Json&seen,const Json&asked){return RuntimeReceiptTest::identity_contains(seen,asked);};
+  assert(saved(Json{{"color","#FF0000"},{"material","PLA"}},Json{{"color","#ff0000"}}));
+  assert(saved(Json{{"color","#FF0000"}},Json{{"color","#ff000080"}}));
+  assert(saved(Json{{"color","#FF000080"}},Json{{"color","#ff000080"}}));
+  assert(saved(Json{{"color","#FF0000"},{"transparent",true}},Json{{"color","#ff000000"}}));
+  assert(!saved(Json{{"color","#FF0000"}},Json{{"color","#ff000000"}}));
+  assert(!saved(Json{{"color","#FF000040"}},Json{{"color","#ff000080"}}));
+  assert(!saved(Json{{"color","#00FF00"}},Json{{"color","#ff0000"}}));
+  // The source-changed refusal names the fields that differ.
+  {const Json was={{"id","ace0:0"},{"head","h1"},{"identity",{{"color","#00B140"},{"material","PLA"}}}};
+   auto now=was;now["identity"]["color"]="#00b140";now["head"]="h2";
+   const auto diff=RuntimeReceiptTest::source_difference(Json{{"sources",Json::array({now})}},was);
+   assert(diff.find("head: \"h1\" -> \"h2\"")!=std::string::npos&&diff.find("identity.color: \"#00B140\" -> \"#00b140\"")!=std::string::npos);
+   assert(RuntimeReceiptTest::source_difference(Json{{"sources",Json::array()}},was)=="Source ace0:0 is gone.");}
+  // openACE color_rgba folds into "color".
+  Json row={{"color","#FF0000"},{"color_rgba","#FF000080"}};filament_colour_from_rgba(row);
+  assert(row["color"]=="#FF000080"&&!row.contains("color_rgba"));
+  row={{"color","#FF0000"},{"color_rgba","#FF0000FF"}};filament_colour_from_rgba(row);assert(row["color"]=="#FF0000");
+  row={{"color","#FF0000"},{"color_rgba","#FF000000"}};filament_colour_from_rgba(row);assert(row["color"]=="#FF000000"&&row["transparent"]==true);
+  row={{"color","#FF0000"},{"color_rgba",""}};filament_colour_from_rgba(row);assert(row["color"]=="#FF0000");
+  assert(wmp_ui::native::identity(Json{{"vendor","X"},{"material","PLA"},{"color","#FF0000"},{"color_rgba","#FF000080"}})["color"]=="#FF000080");
+ }
  RuntimeReceiptTest::subscribe(runtime,port);
  if(preview)assert(runtime.prepare_stock_preview("folder/part.gcode",false,false,true));
  RuntimeReceiptTest::details_demand(runtime,true);

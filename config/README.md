@@ -173,14 +173,23 @@ Firmware 1.1.13's collision monitor remains enabled around tool-alignment probin
 ### Filament loading and unloading
 
 Standalone filament settings include an **Appearance** selector: Standard,
-Translucent, Gradient and Co-extrusion. Existing profiles default to Standard.
-Translucent uses a subtle checkerboard swatch. Gradient takes up to 5 colours
-and blends them; Co-extrusion takes up to 3 and shows them as sectors. Appearance
-is cosmetic: it does not change material, temperatures, physical load state or
-recipe admission. The primary `color: #RRGGBB` stays compatible with Orca.
-Optional profile key `appearance` accepts `standard`, `translucent`, `gradient` or
-`co-extrusion`; `additional_colors` lists the colours after `color`, each
-`#RRGGBB`. Standard and Translucent clear `additional_colors`.
+Gradient and Co-extrusion. Existing profiles default to Standard. Gradient
+takes up to 5 colours and blends them; Co-extrusion takes up to 3 and shows
+them as sectors. Appearance is cosmetic: it does not change material,
+temperatures, physical load state or recipe admission.
+
+Colours are `#RRGGBB` or `#RRGGBBAA` (opacity). An alpha of `FF` is opaque and
+is stored as `#RRGGBB`; any other alpha is kept as `#RRGGBBAA`: `80` is
+translucent and `00` is clear (openACE "transparent"). The optional profile key
+`appearance` accepts `standard`, `gradient` or `co-extrusion`;
+`additional_colors` lists the colours after `color`, each `#RRGGBB` or
+`#RRGGBBAA`. Standard clears `additional_colors`. A profile saved with the old
+`translucent` appearance reads, and is saved, as `standard` with alpha `80`.
+The opacity does not change the purge: WM+ decides its extra purge by material
+only. Orca/AFC lane rows publish the opaque `#RRGGBB` part. The standalone
+`SET_COLOR COLOR=` takes six or eight hex digits. From openACE, WM+ reads
+`color_rgba` when it is published, else `color`, with `transparent: true` as
+alpha `00`.
 
 When a head sensor sees filament while the printer is idle, the head reads as
 loaded even without a WM+ load record, so the screen offers **Unload**. The
@@ -216,8 +225,23 @@ report the managed alternative. For a prepared standalone head, use
 `WMP_EXTRUDER_STEP HEAD=2 MM=10` (negative MM retracts) for manual movement.
 Install the matching `config` and `material` components together.
 
-Managed unloading shapes the tip, turns the heater off and prompts removal.
-Managed loading feeds, purges and wipes. The following table describes the
+Managed unloading shapes the tip ("Form tip, don't pull yet"), retracts the
+tail clear of the gears, and then waits up to 3 minutes at "Pull the filament
+out" until the head sensor reads empty. Managed loading feeds, purges and wipes.
+
+After an idle hand-fed Unload the nozzle stays hot (`wmp_unload_hold.py`): the
+heater stays on through "Pull the filament out", and when the Unload completes
+it keeps the same target for 3 minutes while the screen offers **Load** for the
+same head. The heater turns off on timeout, on **Done** or **Stop**
+(`WMP_UNLOAD_HOLD_END`), and when anything else happens: a print running or
+paused, another head mounted or the head unmounted, a head change, another Load
+or Unload, homing or calibration, or an openACE operation. A Load of the same
+head takes the hot nozzle over; a heater target changed by someone else is left
+as it is. A Stop during "Pull the filament out" turns the heater off at once.
+An Unload during a pause turns the heater off as before. `printer.wm_material`
+and the `wmp_screen` field `unload_hold` report `active`, `head`, `target`,
+`remaining_s`, `offer` (`"load"` while active) and `ended` (why the last hold
+ended). The following table describes the
 internal `_TIP_SHAPE_RETRACT` compatibility recipe, not the managed transition
 temperature policy:
 

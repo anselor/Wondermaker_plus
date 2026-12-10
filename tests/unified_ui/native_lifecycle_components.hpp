@@ -411,14 +411,39 @@ void home_status_actions_test(){
 
 static void widget_tests(){
  {
+  // Opacity: any colour below FF is drawn over the grey checker at its alpha.
+  // A legacy "translucent" appearance without alpha is 80.
   const Json identity={{"color","#123456"},{"appearance","translucent"}};
-  auto tiles=translucent_tiles(identity,88,48);assert(!tiles.empty());
+  assert(filament_alpha(identity)==0x80&&filament_alpha(Json{{"color","#12345640"}})==0x40);
+  auto tiles=filament_appearance_tiles(identity,88,48);assert(!tiles.empty());
   assert(tiles.front().colour!=tiles[1].colour);
+  assert(filament_appearance_tiles(Json{{"color","#12345680"}},88,48).size()==tiles.size());
+  // 0x12 at 80 over 235: (18*128+235*127+127)/255 = 126 = 0x7e.
+  assert((tiles.front().colour>>16&255)==0x7eU);
   int area=0;bool first=false,last=false;
-  for(const auto&t:translucent_tiles(identity,71,71)){area+=t.w*t.h;first|=t.x==0&&t.y==0;last|=t.x+t.w==71&&t.y+t.h==71;}
+  for(const auto&t:filament_appearance_tiles(identity,71,71)){area+=t.w*t.h;first|=t.x==0&&t.y==0;last|=t.x+t.w==71&&t.y+t.h==71;}
   assert(area==71*71&&first&&last); // Full cells reach every edge; LVGL masks them.
   auto*mask=fake::make(nullptr);clip_appearance(mask,32767);assert(mask->clip_corner&&mask->radius==32767);fake::del(mask);
-  assert(translucent_tiles(Json{{"color","#123456"}},88,48).empty());
+  assert(filament_appearance_tiles(Json{{"color","#123456"}},88,48).empty());
+  assert(filament_appearance_tiles(Json{{"color","#123456ff"}},88,48).empty());
+  // #RRGGBB00 is clear: the plain checker, like openACE transparent.
+  for(const auto&t:filament_appearance_tiles(Json{{"color","#ff000000"}},88,48))assert(t.colour==0xffebebebU||t.colour==0xff9b9b9bU);
+  assert(filament_clear(Json{{"color","#ff000000"}})&&!filament_clear(Json{{"color","#ff000001"}}));
+  // Gradient and co-extrusion stops carry their own opacity.
+  const Json stripes={{"color","#ff0000"},{"appearance","co-extrusion"},{"additional_colors",{"#0000ff00"}}};
+  const auto striped=filament_appearance_tiles(stripes,88,48);
+  bool solid_red=false,clear_right=true;
+  for(const auto&t:striped){if(t.x+t.w<=44&&t.colour==0xffff0000U)solid_red=true;if(t.x>=48&&t.colour!=0xffebebebU&&t.colour!=0xff9b9b9bU)clear_right=false;}
+  assert(solid_red&&clear_right);
+  assert(filament_appearance_tiles(Json{{"color","#ff0000"},{"appearance","co-extrusion"},{"additional_colors",{"#0000ff"}}},88,48).size()==2);
+  // Colour text: 7 or 9 characters; captions in plain words.
+  assert(filament_colour_text("#A0b0C0")&&filament_colour_text("#a0b0c080")&&!filament_colour_text("#a0b0c0f")&&!filament_colour_text("a0b0c080"));
+  assert(filament_colour_hex(0xff0000,255)=="#ff0000"&&filament_colour_hex(0xff0000,0x80)=="#ff000080"&&filament_colour_hex(0xff0000,0)=="#ff000000");
+  assert(filament_colour_caption(Json{{"color","#ff000080"}})=="#ff0000 · Translucent 50%");
+  assert(filament_colour_caption(Json{{"color","#ff0000"}})=="#ff0000"&&filament_colour_caption(Json{{"color","#ff000000"}})=="Clear");
+  {Json legacy={{"color","#123456"},{"appearance","translucent"}};filament_migrate_translucent(legacy);
+   assert(legacy["appearance"]=="standard"&&legacy["color"]=="#12345680");}
+  {std::uint32_t rgb=0;assert(stock_rgb("#12345680",rgb)&&rgb==0xff123456U);}
  }
  {
   // Clear filament (openACE transparent): the untinted grey checker over any
@@ -466,8 +491,8 @@ static void widget_tests(){
    assert(picker.show(page,filament_solid_colour(i)));
    auto*modal=static_cast<fake::Node*>(picker.modal());
    std::vector<fake::Node*>swatches;
-   for(auto*child:modal->children)if(child->background_color==rgb&&child->y==288)swatches.push_back(child);
-   unsigned shades=0;for(auto*child:modal->children)if(child->y==288)++shades;assert(shades==7);
+   for(auto*child:modal->children)if(child->background_color==rgb&&child->y==280)swatches.push_back(child);
+   unsigned shades=0;for(auto*child:modal->children)if(child->y==280)++shades;assert(shades==7);
    assert(swatches.size()==1);auto*swatch=swatches.front();
    assert(swatch->w>=lv::theme::min_touch&&swatch->h>=48&&swatch->x>=0&&swatch->y>=60&&swatch->x+swatch->w<=page->w&&swatch->y+swatch->h<=page->h);
    page->flags|=1;fake::send(swatch,7);assert(picks==i);page->flags&=~1U;
@@ -478,18 +503,18 @@ static void widget_tests(){
   auto*families=static_cast<fake::Node*>(picker.modal());fake::Node*blue_family=nullptr;
   for(auto*child:families->children)for(auto*label:child->children)if(label->text=="Blue")blue_family=child;
   assert(blue_family);fake::send(blue_family,7);assert(picks==70&&picker.modal());
-  fake::Node*blue=nullptr;for(auto*child:families->children)if(child->y==288&&child->background_color==0xff009cdeU)blue=child;
+  fake::Node*blue=nullptr;for(auto*child:families->children)if(child->y==280&&child->background_color==0xff009cdeU)blue=child;
   assert(blue&&blue->w>=lv::theme::min_touch&&blue->h>=48);
   fake::Node*violet_family=nullptr,*pink_family=nullptr,*teal_family=nullptr;unsigned family_count=0;
-  for(auto*child:families->children)if(child->y==104||child->y==174){
+  for(auto*child:families->children)if(child->y==56||child->y==126){
    ++family_count;assert(child->w>=110&&child->h>=60);
    for(auto*caption:child->children){if(caption->text=="Violet")violet_family=child;if(caption->text=="Pink /\nmagenta")pink_family=child;if(caption->text=="Teal /\ncyan")teal_family=child;}
   }
   assert(family_count==10&&violet_family&&pink_family&&teal_family);
   fake::send(violet_family,7);assert(picks==70);
-  for(auto*child:families->children)if(child->y==288)assert(child->background_color!=0xffe10098U);
+  for(auto*child:families->children)if(child->y==280)assert(child->background_color!=0xffe10098U);
   fake::send(pink_family,7);assert(picks==70);bool magenta=false;
-  for(auto*child:families->children)if(child->y==288&&child->background_color==0xffe10098U)magenta=true;
+  for(auto*child:families->children)if(child->y==280&&child->background_color==0xffe10098U)magenta=true;
   assert(magenta);picker.close();
 
   // Pure primaries and secondaries, and the stock black, are offered in their own family,
@@ -523,10 +548,9 @@ static void widget_tests(){
     assert(std::string(SolidColourPicker::family_label(SolidColourPicker::family_of(index)))==p.family);
     std::uint32_t rgb=0;assert(stock_rgb(p.colour,rgb));
     assert(picker.show(wide,p.colour));auto*shown=static_cast<fake::Node*>(picker.modal());
-    fake::Node*swatch=nullptr;std::string title;
-    for(auto*child:shown->children){if(child->y==288&&child->background_color==rgb)swatch=child;if(child->y==246)title=child->text;}
+    fake::Node*swatch=nullptr;
+    for(auto*child:shown->children)if(child->y==280&&child->background_color==rgb)swatch=child;
     assert(swatch&&swatch->w>=lv::theme::min_touch&&swatch->h>=lv::theme::min_touch&&swatch->x+swatch->w<=wide->w);
-    assert(title=="Choose a shade · "+std::string(p.family));
     picker.close();
    }
    fake::del(wide);
@@ -536,6 +560,68 @@ static void widget_tests(){
   fake::Node*cancel=nullptr;for(auto*child:modal->children)for(auto*label:child->children)if(label->text=="CANCEL")cancel=child;
   assert(cancel&&cancel->background_opacity==0&&cancel->border_width==0);fake::send(cancel,7);assert(cancels==1&&picks==70&&!picker.modal());
   assert(picker.show(page,"#ffffff"));fake::del(page);assert(!picker.modal());
+ }
+ {
+  // Opacity slider (WM-74): Clear 00 .. Solid FF under the families, snaps
+  // at 00/80/FF, free values between; the shades follow it over the checker
+  // and a shade tap returns #RRGGBBAA (#RRGGBB when solid).
+  auto*page=fake::make(fake::screen);page->w=695;page->h=357;
+  SolidColourPicker picker;std::string selected;picker.chosen=[&](const std::string&c){selected=c;};
+  const auto live_text=[&](const std::string&text){for(const auto&n:fake::nodes)if(n->live&&n->text==text&&lv::shown_chain(n.get()))return n.get();return static_cast<fake::Node*>(nullptr);};
+  const auto shade=[&](std::uint32_t rgb){auto*m=static_cast<fake::Node*>(picker.modal());for(auto*c:m->children)if(c->y==280&&c->background_color==rgb)return c;return static_cast<fake::Node*>(nullptr);};
+  const auto tiles_under=[](fake::Node*swatch){unsigned n=0;for(auto*mask:swatch->children)if(!(mask->flags&1))for(auto*t:mask->children)if(t->live)++n;return n;};
+  // Solid red: no checker, readout "Solid · 100%", no heading.
+  assert(picker.show(page,"#ff0000"));
+  assert(picker.alpha()==0xff&&live_text("Solid · 100%")&&live_text("Clear")&&live_text("Solid")&&!live_text("Choose a colour family"));
+  auto*red=shade(0xffff0000U);assert(red&&red->border_width==4&&tiles_under(red)==0);
+  auto&slider=picker.opacity();auto*touch=static_cast<fake::Node*>(slider.touch_area());auto*thumb=static_cast<fake::Node*>(slider.thumb_object());
+  assert(touch&&touch->h==64&&thumb->w==40&&thumb->h==40&&touch->y+touch->h<=280&&touch->y>=126+64);
+  // Translucent red from the colour: thumb at the middle, shades over the checker.
+  assert(picker.show(page,"#ff000080"));
+  auto&s2=picker.opacity();touch=static_cast<fake::Node*>(s2.touch_area());thumb=static_cast<fake::Node*>(s2.thumb_object());
+  assert(picker.alpha()==0x80&&live_text("Translucent · 50%"));
+  red=shade(0xffff0000U);assert(red&&tiles_under(red)>0);
+  // Drag: a press sets the value; within 8 of a mark it snaps.
+  fake::screen_coords=true;
+  short track[4];{auto*track_node=static_cast<fake::Node*>(nullptr);for(auto*c:static_cast<fake::Node*>(picker.modal())->children)if(c->h==16&&c->y==236)track_node=c;assert(track_node);fake::coords(track_node,track);}
+  const int track_w=track[2]-track[0]+1;
+  const auto press=[&](int code,int offset){fake::touch_point[0]=short(track[0]+offset);fake::touch_point[1]=short(track[1]+8);fake::send(touch,code);};
+  press(1,track_w/4);assert(picker.alpha()==unsigned((track_w/4*255+track_w/2)/track_w)&&picker.alpha()!=0x80);
+  press(2,track_w/2+3);assert(picker.alpha()==0x80);                   // Snapped to 80.
+  press(2,-40);assert(picker.alpha()==0&&live_text("Clear · 0%"));     // Past the end: Clear.
+  press(8,-40);
+  // At Clear every shade is the plain checker; unselected ones keep a 4 px ring.
+  auto*pale=shade(0xffffd6d6U);assert(pale&&tiles_under(pale)>0);
+  {bool ring=false;for(auto*mask:pale->children)if(!(mask->flags&1)&&mask->x==4&&mask->y==4)ring=true;assert(ring);}
+  fake::send(pale,7);assert(selected=="#ffd6d600");
+  assert(picker.show(page,"#ff000000"));red=shade(0xffff0000U);assert(red&&red->border_width==4&&picker.alpha()==0);
+  fake::send(red,7);assert(selected=="#ff000000");                     // The shade is kept at Clear.
+  assert(picker.show(page,"#ff0000"));
+  auto&s3=picker.opacity();touch=static_cast<fake::Node*>(s3.touch_area());
+  {short t[4];for(auto*c:static_cast<fake::Node*>(picker.modal())->children)if(c->h==16&&c->y==236)fake::coords(c,t);std::copy(t,t+4,track);}
+  press(1,track_w/2-5);press(8,track_w/2-5);assert(picker.alpha()==0x80);
+  fake::send(shade(0xffff0000U),7);assert(selected=="#ff000080");
+  // Hidden page: presses change nothing.
+  assert(picker.show(page,"#ff0000"));touch=static_cast<fake::Node*>(picker.opacity().touch_area());
+  {short t[4];for(auto*c:static_cast<fake::Node*>(picker.modal())->children)if(c->h==16&&c->y==236)fake::coords(c,t);std::copy(t,t+4,track);}
+  page->flags|=1;press(1,0);assert(picker.alpha()==0xff);page->flags&=~1U;
+  // Snapping and the readout text.
+  assert(OpacitySlider::snapped(7)==0&&OpacitySlider::snapped(9)==9&&OpacitySlider::snapped(121)==128&&OpacitySlider::snapped(250)==255&&OpacitySlider::snapped(200)==200);
+  assert(OpacitySlider::readout_text(0)=="Clear · 0%"&&OpacitySlider::readout_text(128)=="Translucent · 50%"&&OpacitySlider::readout_text(255)=="Solid · 100%");
+  fake::screen_coords=false;picker.close();
+  // The page goes away under an open picker (printer check, dev-preview-20):
+  // the slider and the shade masks forget their objects, so the next close()
+  // or show() never deletes an object that reused a freed address.
+  {auto*host=fake::make(fake::screen);host->w=695;host->h=357;
+   assert(picker.show(host,"#ff000080")&&picker.opacity().active());
+   fake::del(host);
+   assert(!picker.opacity().active()&&!picker.opacity().touch_area()&&!picker.opacity().thumb_object()&&!picker.modal());
+   const auto live=fake::nodes.size();picker.close();assert(fake::nodes.size()==live);
+   assert(picker.show(page,"#ff000080")&&picker.opacity().active());picker.close();}
+  {auto*host=fake::make(fake::screen);AppearanceMask mask;
+   mask.render(host,Json{{"color","#ff000080"}},0,0,40,40,8);assert(mask.object());
+   fake::del(host);assert(!mask.object());}
+  fake::del(page);
  }
 
  {

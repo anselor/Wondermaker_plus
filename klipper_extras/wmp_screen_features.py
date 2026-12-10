@@ -16,11 +16,13 @@ try:
     from .wmp_screen_files import ScreenFiles
     from . import wmp_attention
     from . import wmp_preload
+    from . import wmp_unload_hold
 except ImportError:
     from wmp_screen_state import ScreenState, StaleMetadata
     from wmp_screen_files import ScreenFiles
     import wmp_attention
     import wmp_preload
+    import wmp_unload_hold
 
 # JSON operation records already owned by WM+. No parallel operation authority.
 RECORDS = {
@@ -56,6 +58,7 @@ def schema():
                   physical_mapping=[], case_light={}, door_1=None, door_2=None,
                   attention={'active': False, 'owners': [], 'waits': [], 'shake': False, 'shake_strength': 'normal'},
                   preload=wmp_preload.status_of(None),
+                  unload_hold=wmp_unload_hold.idle_status(),
                   nozzle_edit_ready=False, nozzle_edit_reason='')
     values.update(('maintenance__'+key, None) for key in MAINTENANCE)
     return values
@@ -478,6 +481,7 @@ class MaterialScreen:
         ) if light is not None else {}
         changes['attention'] = wmp_attention.status_of(self.printer)
         changes['preload'] = wmp_preload.status_of(m)
+        changes['unload_hold'] = wmp_unload_hold.status_of(m)
         for index in (1, 2):
             changes['door_%d' % index] = self._object('gcode_button Door_button%d' % index, now).get('state')
         return changes

@@ -225,6 +225,17 @@ static void preload_runtime_tests(char**argv,Port&port){
   assert(RuntimeReceiptTest::tool_notice(b.runtime)=="Head 2 released.");
   assert(!RuntimeReceiptTest::running(b.runtime).find("preload-heads"));
  }
+ {// WM-74: the hand-fed head editor's Colour swatch opens the picker.
+  Bench b(port);b.page=nullptr;
+  auto data=with_preload(preload_data(false),preload_fixture(argv,"one_gripped"));
+  b.step(data);b.runtime.gui_step();assert(source(b)=="external:h1");
+  fake::Node*swatch=nullptr;
+  for(const auto&n:fake::nodes)if(n->live&&n->w==88&&n->h==48)for(auto*p=n->parent;p;p=p->parent)if(p==b.page)swatch=n.get();
+  assert(swatch&&!(swatch->state&128));fake::send(swatch,7);b.runtime.gui_step();
+  auto*modal=static_cast<fake::Node*>(b.runtime.stock_picker_modal());
+  if(!modal)std::fprintf(stderr,"tool notice: %s\n",RuntimeReceiptTest::tool_notice(b.runtime).c_str());
+  assert(modal&&modal->live);
+ }
  {// Busy: a print runs, so only the status bar asks; tapping it opens the page.
   Bench b(port);
   auto data=with_preload(preload_data(false,"printing"),preload_fixture(argv,"one_gripped"));

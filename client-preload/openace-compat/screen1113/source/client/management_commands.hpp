@@ -36,8 +36,8 @@ inline std::string exact_text(const json&object,const char*name){
 // (openACE COLOR-01). A leading '#' is dropped. Anything else is refused.
 inline std::string filament_colour_word(std::string color,const char*refusal){
  if((color.size()==7||color.size()==9)&&color.front()=='#')color.erase(0,1);
- const bool clear=color.size()==8&&color.compare(6,2,"00")==0;
- if((color.size()!=6&&!clear)||color.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)throw std::runtime_error(refusal);
+ // RRGGBB, or RRGGBBAA with the opacity (00 clear, 80 translucent).
+ if((color.size()!=6&&color.size()!=8)||color.find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)throw std::runtime_error(refusal);
  return color;
 }
 inline bool hex_context(const std::string&s){return s.size()==64&&std::all_of(s.begin(),s.end(),[](char c){return(c>='0'&&c<='9')||(c>='a'&&c<='f');});}

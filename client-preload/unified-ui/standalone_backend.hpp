@@ -694,7 +694,7 @@ private:
    for(const auto&field:{"brand","material","color"})if(!identity.contains(field)||!identity[field].is_string())return "Filament identity requires text field "+std::string(field)+".";
    for(const auto&field:{"brand","material"}){auto value=identity[field].get<std::string>();if(value.empty()||value.size()>64)return "Filament "+std::string(field)+" length must be 1..64; current="+std::to_string(value.size())+".";for(unsigned char c:value)if(c<32)return "Filament "+std::string(field)+" contains a control character.";}
    if(identity.contains("appearance")){const auto a=identity["appearance"];if(!a.is_string()||(a!="standard"&&a!="translucent"&&a!="gradient"&&a!="co-extrusion"))return "Invalid filament appearance.";}
-   auto color=identity["color"].get<std::string>();if(color.size()!=7||color[0]!='#'||color.substr(1).find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos)return "Invalid filament color.";
+   auto color=identity["color"].get<std::string>();if(!filament_colour_text(color))return "Invalid filament color.";
    {const auto why=filament_colours_reason(identity);if(!why.empty())return why;}
    for(const auto&source:snapshot_.value("sources",Json::array()))if(source.value("id","")==draft.value("id","")&&external_source(source)&&source.value("head","")==draft.value("head",""))return "";
    return "Unknown external filament source.";

@@ -58,9 +58,22 @@ inline bool Runtime::stock_identity_pick(const std::string&field,const std::stri
  stock_edit_receipt_=receipt.id;stock_filament_.message(receipt.message);
  return true;
 }
+// Readback of a save. Colours compare by RGB (any case) and opacity; an
+// opacity between Clear and Solid read back as solid counts as saved, since
+// current openACE builds keep only 00 (the editor then shows what was read).
 inline bool Runtime::identity_contains(const Json&observed,const Json&requested){
  if(!observed.is_object()||!requested.is_object())return false;
- for(auto it=requested.begin();it!=requested.end();++it)if(!observed.contains(it.key())||observed.at(it.key())!=it.value())return false;
+ for(auto it=requested.begin();it!=requested.end();++it){
+  if(!observed.contains(it.key()))return false;
+  if(it.key()=="color"&&it.value().is_string()&&observed.at("color").is_string()){
+   std::uint32_t want=0,seen=0;unsigned a=0,b=0;
+   if(!filament_colour_parts(it.value().get<std::string>(),want,a)||!filament_colour_parts(observed.at("color").get<std::string>(),seen,b))return false;
+   const unsigned asked=filament_alpha(requested),got=filament_alpha(observed);
+   if(want!=seen||(asked!=got&&!(got==kFilamentSolid&&asked>kFilamentClear)))return false;
+   continue;
+  }
+  if(observed.at(it.key())!=it.value())return false;
+ }
  return true;
 }
 inline void Runtime::save_ace_identity(){
@@ -99,9 +112,29 @@ inline void Runtime::save_ace_identity(){
 }
 inline void Runtime::open_solid_colour(const std::string&colour){
  if(!solid_colour_.show(surface::tab_pane(stock_filament_.page()),colour)){
-  stock_identity_.cancel();stock_filament_.message("Colour picker could not be opened.");return;
+  stock_identity_.cancel();reject_action("filament COLOUR","Colour picker could not be opened.");return;
  }
  stock_picker_opened(solid_colour_.modal());
+}
+// For the log: which fields of a source differ from the same id in data
+// ("identity.color: \"#00B140\" -> \"#00b140\""), or that it is gone.
+inline std::string Runtime::source_difference(const Json&data,const Json&source){
+ const auto id=source.value("id","");
+ for(const auto&s:data.value("sources",Json::array()))if(s.value("id","")==id){
+  std::string out;
+  const auto compare=[&](const Json&a,const Json&b,const std::string&prefix){
+   std::set<std::string>keys;for(auto it=a.begin();it!=a.end();++it)keys.insert(it.key());for(auto it=b.begin();it!=b.end();++it)keys.insert(it.key());
+   for(const auto&k:keys){
+    const auto was=a.contains(k)?a.at(k):Json("<missing>"),now=b.contains(k)?b.at(k):Json("<missing>");
+    if(k=="identity"&&was.is_object()&&now.is_object())continue;
+    if(was!=now)out+=prefix+k+": "+was.dump()+" -> "+now.dump()+"; ";
+   }
+  };
+  compare(source,s,"");
+  if(source.value("identity",Json()).is_object()&&s.value("identity",Json()).is_object())compare(source.at("identity"),s.at("identity"),"identity.");
+  return out.empty()?"No field differs.":out;
+ }
+ return "Source "+rejection_value(id)+" is gone.";
 }
 inline void Runtime::begin_ace_colour(int extra){
  update_tool_view();update_stock_edit();auto data=*stock_snapshot();
@@ -110,9 +143,12 @@ inline void Runtime::begin_ace_colour(int extra){
  if(!source.is_object()){reject_action("filament COLOUR","Filament source draft is missing.");return;}
  if(!stock_filament_.visible()){reject_action("filament COLOUR","Filament page is not visible.");return;}
  if(!stock_edit_receipt_.empty()){reject_action("filament COLOUR","Wait for the filament settings to finish saving.");return;}
- for(const auto*key:{"owner","session","revision","identity_revision"})if(data.value(key,"")!=context.value(key,"")){reject_action("filament COLOUR",std::string(key)+" changed since editor entry.");return;}
+ for(const auto*key:{"owner","session","revision","identity_revision"})if(data.value(key,"")!=context.value(key,"")){
+  // The values go to wmp-screen.log with the refusal (bounded to 512 characters).
+  reject_action("filament COLOUR",std::string(key)+" changed since editor entry. entry="+rejection_value(context.value(key,""))+" now="+rejection_value(data.value(key,"")));return;
+ }
  bool exact=false;for(const auto&s:data.value("sources",Json::array()))if(s==source)exact=true;
- if(!exact){reject_action("filament COLOUR","Reviewed filament source changed.");return;}
+ if(!exact){reject_action("filament COLOUR","Reviewed filament source changed. "+source_difference(data,source));return;}
  if(!stock_identity_.begin_source(data,source.value("id",""),"color")){reject_action("filament COLOUR",stock_identity_.reason());return;}
  stock_picker_.close();stock_ace_edit_=true;stock_material_owned_=true;
  stock_edit_field_=extra<0?"color":"extra-color-"+std::to_string(extra);

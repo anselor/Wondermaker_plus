@@ -35,7 +35,7 @@ inline Json openace_ui_projection(const Json& ui) {
   {"start_hold",std::find(features.begin(),features.end(),"start_hold")!=features.end()},
   {"preload",std::find(features.begin(),features.end(),"preload")!=features.end()}};
  const auto identity=[](const Json& row){
-  auto result=row;
+  auto result=row;filament_colour_from_rgba(result);
   result["nozzle_temp"]=row.at("temp");
   if(result.at("color")=="")result["color"]="#888888";
   if(result.at("material")=="")result["material"]="Unknown";

@@ -4,11 +4,11 @@ import copy
 import os
 
 try:
-    from . import wmp_orca_profiles, wmp_saved_variables, wmp_preload
+    from . import wmp_orca_profiles, wmp_saved_variables, wmp_preload, wmp_unload_hold
     from .wmp_observation import _status_observation, copy_status
     from .wmp_filament_types import MATERIALS, SLOTS, material_name, material_temp, parse_slot_materials
 except ImportError:
-    import wmp_orca_profiles, wmp_saved_variables, wmp_preload
+    import wmp_orca_profiles, wmp_saved_variables, wmp_preload, wmp_unload_hold
     from wmp_observation import _status_observation, copy_status
     from wmp_filament_types import MATERIALS, SLOTS, material_name, material_temp, parse_slot_materials
 
@@ -159,6 +159,7 @@ class MaterialStatus:
                   "filament_presence_error": getattr(self.material, "_filament_presence_error", ""),
                   "filament_sequence_protocol": 1,
                   "preload": wmp_preload.status_of(self.material),
+                  "unload_hold": wmp_unload_hold.status_of(self.material),
                   "filament_cancel_protocol": 1,
                   "filament_recovery_protocol": 1,
                   "filament_runout_protocol": int(self.material._filament_state()._runout_owned()),

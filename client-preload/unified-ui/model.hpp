@@ -2,6 +2,8 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include "colour_assignment.hpp"
+#include "filament_colour.hpp"
+#include "screen_log.hpp"
 #include "mode_policy.hpp"
 #include <algorithm>
 #include <functional>
@@ -42,7 +44,7 @@ inline bool paused_toolhead_action_available(const Json&data,const std::string&h
 inline std::string identity_display_text(const Json&row,const std::string&field,const std::string&fallback){
  if(!row.is_object()||!row.contains(field)||!row[field].is_string())return fallback;
  const auto value=row[field].get<std::string>();
- if(field=="color"&&(value.size()!=7||value[0]!='#'||value.substr(1).find_first_not_of("0123456789abcdefABCDEF")!=std::string::npos))return fallback;
+ if(field=="color"&&!filament_colour_text(value))return fallback;
  return value;
 }
 // Missing diagnostic text is local to its operation; never invent completion
@@ -121,6 +123,7 @@ inline std::string brand_sort_key(std::string name){
 inline void report_rejection(const char*action,const std::string&reason){
  std::string bounded;for(unsigned char c:reason){if(bounded.size()==512)break;bounded+=c>=32&&c<127?char(c):' ';}
  std::fprintf(stderr,"WM+ rejected %s: %s\n",action,bounded.c_str());
+ screen_log("WM+ rejected ",action,": ",bounded.c_str());
 }
 // Shared by native brand dropdowns. Keep saved spelling, reject list delimiters,
 // and sort only after merging so neither Generic nor the selection is pinned.
@@ -178,7 +181,7 @@ inline bool filament_cosmetic_edit(const Json&before,const Json&after){
 inline bool filament_hex_colour(const Json&value){
  if(!value.is_string())return false;
  const auto text=value.get<std::string>();
- return text.size()==7&&text[0]=='#'&&text.find_first_not_of("0123456789abcdefABCDEF",1)==std::string::npos;
+ return filament_colour_text(text);
 }
 inline bool filament_colour_list(const Json&value){
  if(!value.is_array())return false;
@@ -198,7 +201,7 @@ inline void filament_write_identity(Json&identity){
 }
 inline std::string filament_colours_reason(const Json&identity){
  if(!identity.contains("additional_colors"))return {};
- if(!filament_colour_list(identity["additional_colors"]))return "Extra filament colours must be a list of #RRGGBB values.";
+ if(!filament_colour_list(identity["additional_colors"]))return "Extra filament colours must be a list of #RRGGBB or #RRGGBBAA values.";
  const auto appearance=identity.value("appearance","standard");
  const std::size_t limit=filament_colour_limit(identity);
  if(1+identity["additional_colors"].size()<=limit)return {};
@@ -696,8 +699,9 @@ private:
   const auto value=identity.value("color",Json());
   if(!value.is_string())return -1;
   const auto colour=value.get<std::string>();
-  if(colour.size()!=7||colour[0]!='#'||colour.find_first_not_of("0123456789abcdefABCDEF",1)!=std::string::npos)return -1;
-  return std::stoi(colour.substr(1),nullptr,16);
+  std::uint32_t rgb;unsigned alpha;
+  if(!filament_colour_parts(colour,rgb,alpha))return -1;
+  return int(rgb);
  }
  static int mapping_distance(int first,int second){
   const int red=(first>>16)-(second>>16);

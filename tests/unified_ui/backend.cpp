@@ -85,8 +85,15 @@ int main(int argc,char**argv){
   assert(q.command.find("COLOR=FFFFFF ")!=std::string::npos);channel.settle(q.ticket);
   identity["transparent"]=nullptr;assert(backend.submit(clear).state=="pending");q=channel.take();
   assert(q.command.find("COLOR=FFFFFF ")!=std::string::npos);channel.settle(q.ticket);
-  // Only alpha 00 is a colour word; other lengths and alphas are refused.
-  for(const auto*bad:{"FFFFFF80","#FFFFFFFF","FFFFF","FFFFFFF00"}){
+  // Any opacity travels as RRGGBBAA; a solid 8-digit colour goes back as RRGGBB.
+  identity.erase("transparent");identity["color"]="#12345680";assert(backend.submit(clear).state=="pending");q=channel.take();
+  assert(q.command.find("COLOR=12345680 ")!=std::string::npos);channel.settle(q.ticket);
+  identity["color"]="#123456ff";assert(backend.submit(clear).state=="pending");q=channel.take();
+  assert(q.command.find("COLOR=123456 ")!=std::string::npos);channel.settle(q.ticket);
+  for(const auto*good:{"FFFFFF80","#FFFFFFFF"})
+   assert(wmp_openace::management_command(raw,{{"action","set_filament"},{"unit","ace1"},{"slot",0},{"fields",{{"material","PLA"},{"color",good}}}}).find("COLOR=FFFFFF")!=std::string::npos);
+  // Other lengths and non-hex digits are refused.
+  for(const auto*bad:{"FFFFF","FFFFFFF00","GGGGGG","#FFFFFFF"}){
    bool refused=false;
    try{(void)wmp_openace::management_command(raw,{{"action","set_filament"},{"unit","ace1"},{"slot",0},{"fields",{{"material","PLA"},{"color",bad}}}});}
    catch(const std::runtime_error&){refused=true;}

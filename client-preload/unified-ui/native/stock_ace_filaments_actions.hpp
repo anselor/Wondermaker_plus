@@ -268,8 +268,8 @@ inline void StockAceFilaments::event(void*e)noexcept{try{
    o->choice_armed_=nullptr;
    const auto selected=fn<unsigned(*)(void*)>(lv_dropdown_get_selected)(b->object);
    if(appearance){
-    if(!mode_of(o->snapshot_).standalone()||selected>3)return;
-    o->source_appearance_=std::vector<std::string>{"standard","translucent","gradient","co-extrusion"}[selected];o->colour_save_ready_=true;
+    if(!mode_of(o->snapshot_).standalone()||selected>2)return;
+    o->source_appearance_=std::vector<std::string>{"standard","gradient","co-extrusion"}[selected];o->colour_save_ready_=true;
     // Fewer colours allowed: keep the first ones, without asking.
     if(o->source_palette_.is_array()){const auto limit=filament_extra_colour_limit(o->source_appearance_);if(o->source_palette_.size()>limit)o->source_palette_.erase(o->source_palette_.begin()+limit,o->source_palette_.end());}
    }else if(profile){
@@ -287,7 +287,8 @@ inline void StockAceFilaments::event(void*e)noexcept{try{
   if(code!=7||b->action.empty()||b->generation!=o->generation_||(!o->fresh_&&b->action!="dryer-close"&&b->action!="unit-back"&&b->action!="slot-cancel"&&b->action!="adopt-cancel"&&b->action!="adopt-status"&&b->action!="source-back")||!valid(o->pane_))return;
   if(!lv::shown_chain(b->object,false))return;
   auto action=b->action;o->activate(action);
- }catch(...){} }
+ }catch(const std::exception&e){try{report_rejection("filament editor",std::string("exception: ")+e.what());}catch(...){}}
+ catch(...){try{report_rejection("filament editor","unknown exception");}catch(...){}} }
 // Remove <unit>? for the open unit draft. From the overview (an unidentified
 // unit), cancelling returns to the overview instead of the unit view.
 inline void StockAceFilaments::confirm_unit_removal(bool overview){

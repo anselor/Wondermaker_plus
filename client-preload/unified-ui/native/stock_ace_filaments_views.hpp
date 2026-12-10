@@ -435,7 +435,8 @@ inline void StockAceFilaments::render_source(int width){
   for(unsigned i=0;i<material_options_.size();++i){if(i)options+="\n";options+=material_options_[i];if(material_options_[i]==current)selected=i;}
   dropdown(materials,options,selected);
   bind(materials,"material-dropdown");enabled(materials,editable);
-  const auto colour_text=filament_clear(identity)?std::string("Clear"):source_colour_.empty()?identity_display_text(identity,"color",""):source_colour_;
+  // "#ff0000", "#ff0000 · Translucent 50%", or "Clear".
+  const auto colour_text=filament_colour_caption(identity);
   label(pane_,colour_text,256,168+dy,width-268,28);
   auto*swatch=panel(pane_,156,156+dy,88,48);std::uint32_t colour=lv::theme::muted;
   stock_rgb(source_colour_.empty()?identity_display_text(identity,"color",""):source_colour_,colour);
@@ -450,7 +451,7 @@ inline void StockAceFilaments::render_source(int width){
    label(pane_,"Appearance",12,224+dy,136,28);
    auto*appearance=KeyedControls::form_dropdown(tree_,pane_,"appearance",156,212+dy,width-168,46);
    const auto a=identity_display_text(identity,"appearance","standard");
-   dropdown(appearance,"Standard\nTranslucent\nGradient\nCo-extrusion",a=="translucent"?1:a=="gradient"?2:a=="co-extrusion"?3:0);
+   dropdown(appearance,"Standard\nGradient\nCo-extrusion",a=="gradient"?1:a=="co-extrusion"?2:0);
    bind(appearance,"appearance-dropdown");enabled(appearance,editable);
   }
   // Gradient and Co-extrusion: one 56 x 48 swatch per extra colour (tap to
@@ -468,6 +469,7 @@ inline void StockAceFilaments::render_source(int width){
     fn<void(*)(void*,std::uint32_t,unsigned)>(lv_obj_set_style_bg_color)(swatch,colour,0);
     fn<void(*)(void*,int,unsigned)>(lv_obj_set_style_bg_opa)(swatch,255,0);
     fn<void(*)(void*,unsigned)>(lv_obj_add_flag)(swatch,2);
+    appearance_tiles(swatch,Json{{"color",additional_colour(index)}},56,48);
     bind(swatch,"extra-colour:"+std::to_string(index));enabled(swatch,editable);
    }
    if(palette.size()<limit){button(pane_,"extra-colour:"+std::to_string(palette.size()),"+",x,268+dy,56,48,editable);x+=64;}
@@ -488,6 +490,10 @@ inline void StockAceFilaments::render_source(int width){
   auto notice=!fresh_?std::string("Printer status unavailable."):!source_editor_valid()?filament_identity_reason(snapshot_,source_editor_.value("head","")):load_position_ready()?source_notice_:snapshot_.value("filament_position",Json::object()).value("reason","Printer position is unavailable.");
   if(fresh_&&!snapshot_.value("capabilities",Json::object()).value("save_identity",false))
    notice=waiting_for_editor?"Reading filament settings...":"Filament settings cannot be saved on this printer.";
+  // Fields are disabled while a save is unconfirmed or openACE's editor
+  // values are missing: say so rather than leave taps doing nothing.
+  if(notice.empty()&&identity_busy_)notice="Saving filament settings...";
+  if(notice.empty()&&waiting_for_editor)notice="Reading filament settings...";
   if(fresh_&&source_editor_valid()&&load_position_ready()){
    const auto temperature=load_temperature_notice();
    if(!temperature.empty()){if(!notice.empty())notice+="\n";notice+=temperature;}

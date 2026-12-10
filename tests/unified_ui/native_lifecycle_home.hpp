@@ -86,7 +86,7 @@ static void home_tests(Json&data,Http&http,Port&port,fake::Node*&retained){
   assert(RuntimeReceiptTest::open_standalone_colour(r,page));modal=static_cast<fake::Node*>(r.stock_picker_modal());
   fake::Node*family=nullptr;for(auto*child:modal->children)for(auto*caption:child->children)if(caption->text=="Green")family=child;
   assert(family);fake::send(family,7);assert(!RuntimeReceiptTest::pending(r,false));
-  fake::Node*green=nullptr;for(auto*child:modal->children)if(child->background_color==0xff00b140U&&child->y==288)green=child;
+  fake::Node*green=nullptr;for(auto*child:modal->children)if(child->background_color==0xff00b140U&&child->y==280)green=child;
   assert(green);fake::send(green,7);assert(!r.stock_picker_modal());
   assert(RuntimeReceiptTest::pending(r,false));
   const auto edit=RuntimeReceiptTest::edit_operation(r);

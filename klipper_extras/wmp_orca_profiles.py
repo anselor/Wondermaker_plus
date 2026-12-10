@@ -166,9 +166,9 @@ def extract_profiles(documents):
                 colour = _scalar(values[field], field)
                 if colour == '':
                     continue
-                if not isinstance(colour, str) or not re.fullmatch(r'#[0-9A-Fa-f]{6}', colour):
+                if not isinstance(colour, str) or not re.fullmatch(r'#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?', colour):
                     raise ValueError('Invalid filament colour')
-                identity['color'] = colour.upper()
+                identity['color'] = colour.upper()[:7] if colour.upper().endswith('FF') and len(colour) == 9 else colour.upper()
                 break
             record = {'name': name, 'identity': identity}
             digest = hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
@@ -223,7 +223,7 @@ def _validate_record(profile):
             raise ValueError('Invalid catalogue temperature')
     if not identity.get('nozzle_temp_min', 0) <= identity['nozzle_temp'] <= identity.get('nozzle_temp_max', 350):
         raise ValueError('Invalid catalogue temperature range')
-    if 'color' in identity and (not isinstance(identity['color'], str) or not re.fullmatch(r'#[0-9A-Fa-f]{6}', identity['color'])):
+    if 'color' in identity and (not isinstance(identity['color'], str) or not re.fullmatch(r'#[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?', identity['color'])):
         raise ValueError('Invalid catalogue color')
     record = {'name': profile['name'], 'identity': identity}
     if profile['id'] != hashlib.sha256(json.dumps(record, sort_keys=True, ensure_ascii=True).encode()).hexdigest():

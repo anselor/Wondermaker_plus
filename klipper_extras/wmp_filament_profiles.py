@@ -15,6 +15,71 @@ except ImportError:
     from wmp_filament_types import MATERIALS, material_name
 
 
+# Colours are "#RRGGBB" (opaque) or "#RRGGBBAA". An alpha of FF is opaque and is
+# stored as "#RRGGBB"; any other alpha is kept. 80 is translucent, 00 is clear
+# (openACE "transparent"). The case of the digits is kept as given.
+COLOUR = re.compile(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?")
+TRANSLUCENT_ALPHA = "80"
+CLEAR_ALPHA = "00"
+# openACE alpha contract (2026-12-09): color_rgba "#RRGGBBAA" beside color
+# "#RRGGBB" and transparent (alpha 00); "" is unknown. Read when present.
+OPENACE_FULL_COLOUR_KEYS = ("color_rgba",)
+
+
+def normalise_colour(value):
+    if not isinstance(value, str) or not COLOUR.fullmatch(value):
+        raise ValueError("Color must be #RRGGBB or #RRGGBBAA")
+    return value[:7] if len(value) == 9 and value[7:].upper() == "FF" else value
+
+
+def colour_alpha(value):
+    value = normalise_colour(value)
+    return int(value[7:], 16) if len(value) == 9 else 255
+
+
+def rgb_part(value):
+    return normalise_colour(value)[:7]
+
+
+def metadata_colour(value):
+    """COLOR=RRGGBB or RRGGBBAA without '#' (SET_COLOR), upper case."""
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", value):
+        raise ValueError("COLOR must be six or eight hex digits without #")
+    return normalise_colour("#" + value.upper())
+
+
+def openace_colour(identity):
+    """An openACE identity's colour as "#RRGGBB[AA]", or None when it has none.
+
+    The full-colour field wins when present and readable; otherwise "color"
+    with transparent true is alpha 00 (openACE COLOR-01)."""
+    for key in OPENACE_FULL_COLOUR_KEYS:
+        value = identity.get(key)
+        if isinstance(value, str) and value:
+            try:
+                return normalise_colour("#" + value.lstrip("#"))
+            except ValueError:
+                pass
+    value = identity.get("color")
+    if not isinstance(value, str) or not value:
+        return None
+    colour = normalise_colour("#" + value.lstrip("#"))
+    if identity.get("transparent") is True:
+        colour = colour[:7] + CLEAR_ALPHA
+    return colour
+
+
+def migrate_identity(identity):
+    """A saved Translucent filament is Standard with alpha 80 (WM-68)."""
+    if not isinstance(identity, dict) or identity.get("appearance") != "translucent":
+        return identity
+    identity = dict(identity, appearance="standard")
+    colour = identity.get("color")
+    if isinstance(colour, str) and COLOUR.fullmatch(colour) and colour_alpha(colour) == 255:
+        identity["color"] = colour[:7] + TRANSLUCENT_ALPHA
+    return identity
+
+
 def validate_identity(identity):
     if not isinstance(identity, dict) or (not {"brand", "material", "color"}.issubset(identity) or set(identity) - {"brand", "material", "color", "additional_colors", "appearance", "nozzle_temp", "nozzle_temp_min", "nozzle_temp_max", "bed_temp"}):
         raise ValueError("Filament needs brand, material and color")
@@ -29,8 +94,7 @@ def validate_identity(identity):
         value = identity[field]
         if not isinstance(value, str) or not value.strip() or len(value) > 64 or any(ord(c) < 32 for c in value):
             raise ValueError("Invalid filament " + field)
-    if not isinstance(identity["color"], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", identity["color"]):
-        raise ValueError("Color must be #RRGGBB")
+    normalise_colour(identity["color"])
     validate_colors(identity)
 
 
@@ -44,7 +108,13 @@ def prepare_identity_write(identity, previous):
     omitted additional_colors keeps the saved ones."""
     if not isinstance(identity, dict):
         return identity
-    identity = dict(identity)
+    identity = dict(migrate_identity(identity))
+    for key in ("color",):
+        if isinstance(identity.get(key), str) and COLOUR.fullmatch(identity[key]):
+            identity[key] = normalise_colour(identity[key])
+    if isinstance(identity.get("additional_colors"), list):
+        identity["additional_colors"] = [normalise_colour(c) if isinstance(c, str) and COLOUR.fullmatch(c) else c
+                                         for c in identity["additional_colors"]]
     appearance = identity.get("appearance", "standard")
     if isinstance(appearance, str) and MAX_COLOURS.get(appearance) == 1:
         identity.pop("additional_colors", None)
@@ -56,9 +126,8 @@ def prepare_identity_write(identity, previous):
 
 def validate_colors(identity):
     extra = identity.get("additional_colors", [])
-    if not isinstance(extra, list) or any(not isinstance(c, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", c)
-                                          for c in extra):
-        raise ValueError("Extra filament colours must be a list of #RRGGBB values")
+    if not isinstance(extra, list) or any(not isinstance(c, str) or not COLOUR.fullmatch(c) for c in extra):
+        raise ValueError("Extra filament colours must be a list of #RRGGBB or #RRGGBBAA values")
     appearance = identity.get("appearance", "standard")
     limit = MAX_COLOURS[appearance]
     if 1 + len(extra) > limit:
@@ -152,6 +221,7 @@ class ProfileStore:
             try:
                 if head not in ("h0", "h1", "h2", "h3"):
                     raise ValueError("Invalid physical head in settings")
+                identity = migrate_identity(identity)
                 validate(identity)
             except ValueError as error:
                 errors[head] = "%s: %s (entry preserved)" % (head, error)

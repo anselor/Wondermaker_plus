@@ -628,7 +628,7 @@ def material_surface(module):
     return names
 
 
-@pytest.mark.parametrize('module', ['wmp_preload.py', 'wmp_attention.py'])
+@pytest.mark.parametrize('module', ['wmp_preload.py', 'wmp_attention.py', 'wmp_unload_hold.py'])
 def test_every_material_member_used_exists_on_the_real_wm_material(module):
     from wm_material import WMMaterial
     names = material_surface(module)

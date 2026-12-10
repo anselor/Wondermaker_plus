@@ -23,8 +23,10 @@ except ImportError:
 
 try:
     from .wmp_filament_planning import service_progress_steps
+    from . import wmp_unload_hold
 except ImportError:
     from wmp_filament_planning import service_progress_steps
+    import wmp_unload_hold
 
 
 HANDFED_UNLOAD_CLEARANCE_MM = 50.0
@@ -469,7 +471,9 @@ class FilamentService:
         if plan.get("service", {}).get("return_head") is not None:
             returning = dict(plan["service"], needs_home=False, attachment={"head": "h%d" % head})
             steps.extend(service_progress_steps(plan["service"]["return_head"], returning, "returning"))
-        steps.append(("finishing", "Finish and turn heater off"))
+        hold = getattr(self.material, "_unload_hold", None)
+        holding = hold is not None and hold.eligible(action, plan, heats_nozzle)  # WM-69
+        steps.append(("finishing", "Finish" if holding else "Finish and turn heater off"))
         if action == "unload":  # Only once the tip is formed and the tail is clear of the gears.
             steps.append(("removing", "Pull the filament out"))
         self.material.filament_operation["steps"] = [{"phase": phase, "label": label} for phase, label in steps]
@@ -572,22 +576,16 @@ class FilamentService:
                 returning["restore_offset"] = plan["service"]["return_offset"]
                 self.material._prepare_service(return_head, returning, phase_name="returning")
             self.material._filament_checkpoint("finishing")
-            if heats_nozzle:
+            if heats_nozzle and not holding:
                 self.material.printer.lookup_object("gcode").run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % heater)
                 if self.material.printer.lookup_object(heater).get_status(self.material.printer.get_reactor().monotonic()).get("target") != 0:
                     raise ValueError("Heater shutdown is not confirmed")
                 if sensed_load and presence(self.material.printer.get_reactor().monotonic()) != "loaded":
                     raise ValueError("Head %d sensor shows no filament after loading. Check the filament path, then press Load again." % (head + 1))
-            if action == "unload":
-                reactor = self.material.printer.get_reactor()
-                deadline = reactor.monotonic() + 180
-                self.material.filament_operation.update(message="Pull the filament out of Head %d" % (head + 1))
-                self._filament_checkpoint("removing")
-                while presence(reactor.monotonic()) != "empty":
-                    getattr(self.material, "_attention", None) and self.material._attention.in_wait()
-                    if reactor.monotonic() >= deadline or self.material.filament_operation.get("cancel_requested"):
-                        break
-                    reactor.pause(reactor.monotonic() + .25)
+            if action == "unload" and wmp_unload_hold.wait_for_removal(
+                    self.material, head, presence, self._filament_checkpoint) and holding:
+                holding = False  # Stopped while pulling: no hold, heater off.
+                self.material.printer.lookup_object("gcode").run_script_from_command("SET_HEATER_TEMPERATURE HEATER=%s TARGET=0" % heater)
             if not managed:
                 self.material._set_filament_loaded(plan["head"], action == "load")
             else:
@@ -641,6 +639,8 @@ class FilamentService:
         message = "Filament loaded." if action == "load" else "Filament unloaded."
         if action == "unload" and presence_or_none(self.material.printer.get_reactor().monotonic()) == "loaded":
             message += " Please remove filament."
+        if holding:
+            hold.start(plan["head"], heater, plan["target"])
         self.material.filament_operation.update(state="complete", message=message)
         if not managed:
             gcmd.respond_info(self.material.filament_operation["message"])
@@ -739,7 +739,7 @@ class FilamentService:
         """Project metadata into the existing WM physical recipe/history schema."""
         identity = {"brand": assignment.get("vendor") or assignment.get("brand") or "Unknown",
                     "material": assignment["material"],
-                    "color": "#" + assignment["color"].lstrip("#")}
+                    "color": wmp_filament_profiles.openace_colour(assignment)}
         for field in ("nozzle_temp", "nozzle_temp_min", "nozzle_temp_max", "bed_temp"):
             if field in assignment:
                 identity[field] = assignment[field]

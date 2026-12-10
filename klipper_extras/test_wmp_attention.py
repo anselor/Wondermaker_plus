@@ -615,7 +615,7 @@ def test_package_and_flat_imports_name_the_same_modules(name):
             assert package == flat, (name, package ^ flat)
 
 
-@pytest.mark.parametrize('module', ['wmp_screen_features', 'wm_material', 'wmp_attention'])
+@pytest.mark.parametrize('module', ['wmp_screen_features', 'wm_material', 'wmp_attention', 'wmp_unload_hold'])
 def test_modules_import_as_a_package_the_way_klippy_loads_extras(tmp_path, module):
     """klippy imports extras as the package ``extras``; the flat fallback must not hide a missing import."""
     import subprocess
