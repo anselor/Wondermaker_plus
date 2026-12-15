@@ -15,6 +15,8 @@ extern "C" void unified_maintenance_event(void*event)noexcept {
   auto*r=runtime.load();const bool starting=action==0;
   // Accurate offset calibration first asks how the nozzles will be cleaned.
   // The choice re-sends this click with the decision made.
+  // Bed Tramming selected: tramming runs first; its CONTINUE re-sends this click.
+  if(starting&&r&&r->offer_tramming(wmp_ui::native::stock_maintenance_start_button(event)))return;
   if(starting&&r&&!r->nozzle_scrub_decided()&&r->offer_nozzle_scrub(wmp_ui::native::stock_maintenance_start_button(event)))return;
   if(starting&&(!r||!r->begin_stock_calibration())){if(r)r->request_maintenance_refusal();return;}
   if(starting)r->bind_bed_temperature();
@@ -262,7 +264,7 @@ extern "C" void unified_page_to(const char*name)noexcept {
   if(r)r->print_preparation_navigation(name);
   video_page_destination.store(name&&std::strcmp(name,"camera_page")==0);
   auto original=original_page.load();if(original)original(name);
-  if(r&&name&&std::strcmp(name,"auto_check_prepare_page")==0){r->install_bed_level_entry();r->install_bed_temperature();}
+  if(r&&name&&std::strcmp(name,"auto_check_prepare_page")==0){r->install_tramming_row();r->install_bed_temperature();}
   if(r&&name&&std::strcmp(name,"move_page")==0)r->install_raise_bed();
  }catch(...){}
 }

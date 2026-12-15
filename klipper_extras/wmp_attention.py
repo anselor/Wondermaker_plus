@@ -19,6 +19,7 @@ stops these signals; openACE's own attention stays openACE's.
 import logging
 
 TICK_S = .5
+PRINTING_TICK_S = 1.
 REALERT_S = 300.
 SETTLE_S = {'calibration': 10.}
 SHAKE_DUE_S = 1.          # a shake not run within this is dropped, never made up
@@ -235,7 +236,10 @@ class Attention:
             self._step(now)
         except Exception:
             logging.exception('Attention tick failed')
-        return now + TICK_S
+        # While printing only openACE attention or a bed clearance can alert
+        # and the shake never runs: read half as often (WM-75).
+        printing = self._object_status('print_stats', now).get('state') == 'printing'
+        return now + (PRINTING_TICK_S if printing else TICK_S)
 
     def _step(self, now):
         if self._user_acted(now):

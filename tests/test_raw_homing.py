@@ -84,6 +84,20 @@ def test_existing_owner_home_is_not_rebound(raw_home,owner):
     assert len(calls)==1 and not runner.attempt_result
 
 
+@pytest.mark.parametrize('operation',[None,'load h2'])
+def test_local_openace_home_is_owned_unless_openace_is_working(raw_home,operation):
+    # The local openACE rebuild: an idle console G28 is a WM+ Home; a G28 during an
+    # openACE operation is openACE's own and passes through.
+    p,runner,dispatch,original,calls,events,stock=raw_home
+    p.objects['openace']=SimpleNamespace(printer_services=None,operation=operation,job_active=False)
+    dispatch.run_script_from_command('G28 X Y')
+    assert len(calls)==1
+    if operation is None:
+        assert runner.attempt_status()['state']=='complete' and runner.attempt_status()['home_origin']=='raw'
+    else:
+        assert not runner.attempt_result
+
+
 @pytest.mark.parametrize('pending',['active','attempt','cancel','filament','toolhead'])
 def test_competing_raw_home_cannot_steal_pending_owner(raw_home,pending):
     p,runner,dispatch,original,calls,events,stock=raw_home

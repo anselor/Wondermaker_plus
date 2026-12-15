@@ -261,82 +261,7 @@ static void home_tests(Json&data,Http&http,Port&port,fake::Node*&retained){
   assert(file["file_identity"]["size"].get<int>()>0);::unlink(path.c_str());::rmdir(directory);
  }
 
- // Native Maintenance entry, Measure and Stop transport.
- {
-  struct BedWire:Http{std::atomic<unsigned>calls{0};std::string script;
-   std::string post(const std::string&path,const std::string&body)override{
-    assert(path=="/printer/gcode/script");script=Json::parse(body).at("script");++calls;
-    return "{\"result\":\"ok\"}";
-   }
-  } command;
-  struct BedStop:Http{std::atomic<unsigned>calls{0};Json sent;
-   std::string post(const std::string&path,const std::string&body)override{
-    assert(path=="/printer/wmp/calibration/cancel");sent=Json::parse(body);++calls;
-    return R"({"result":{"state":"requested"}})";
-   }
-  } cancel;
-  Http wire,preview,off;Port clock;wmp_openace::UiChannel channel;Runtime bed(wire,clock,channel);
-  bed.enable_background(command,preview,off);bed.enable_calibration_cancel(cancel);
-  const std::string session(32,'a');
-  auto ready=data;
-  ready.update(Json{{"fresh",true},{"owner","standalone"},{"job",{{"state","idle"}}},
-                    {"bed_level",{{"protocol",1},{"result",Json::object()}}},
-                    {"calibration_session",session},{"calibration_attempt_protocol",1},{"calibration_cancel_protocol",2}});
-  for(auto key:{"filament_operation","toolhead_operation","operation"})ready.erase(key);
-  RuntimeReceiptTest::adoption_status(bed,ready,Json::object(),clock.now);
-  auto*container=fake::make(fake::screen);auto*back=fake::make(container);
-  fake::bind(back,reinterpret_cast<void(*)(void*)>(maintenance_event),7,reinterpret_cast<void*>(1));
-  bed.install_bed_level_entry();
-  auto find=[](fake::Node*where,const std::string&value)->fake::Node*{
-   for(const auto&node:fake::nodes)if(node->live&&node->text==value)
-    for(auto*p=node->parent;p;p=p->parent)if(p==where)return node.get();
-   return nullptr;
-  };
-  assert(find(container,"BED LEVEL"));
-  fake::send(find(container,"BED LEVEL")->parent,7);
-  auto*panel=fake::sys->children.back();
-  assert(find(panel,"MEASURE")&&command.calls==0);
-  fake::send(find(panel,"MEASURE")->parent,7);
-  test_wait([&]{return command.calls!=0;});
-  assert(command.calls==1&&bed.stock_calibration_reserved());
-  const auto request=RuntimeReceiptTest::calibration_request(bed);
-  assert(command.script=="_WMP_BED_LEVEL SESSION="+session+" REQUEST="+request+" SEQUENCE=0");
-  ready["bed_level"]["result"]={{"session",session},{"request",request},{"state","measuring"},{"point",2}};
-  RuntimeReceiptTest::adoption_status(bed,ready,Json::object(),clock.now);bed.update_bed_level(ready);
-  assert(find(panel,"Measuring screw 2 of 4")&&find(panel,"STOP"));
-  fake::send(find(panel,"STOP")->parent,7);
-  test_wait([&]{return cancel.calls!=0;});
-  assert(cancel.calls==1&&cancel.sent==Json({{"request",request}}));
-  auto foreign=ready;foreign["bed_level"]["result"].update(Json{{"request",std::string(32,'f')},{"state","stopped"}});
-  bed.update_bed_level(foreign);assert(bed.stock_calibration_reserved());
-  ready["bed_level"]["result"]["state"]="stopped";
-  test_wait([&]{return !bed.stock_calibration_reserved();},[&]{bed.update_bed_level(ready);std::this_thread::yield();});
-  assert(!bed.stock_calibration_reserved()&&find(panel,"CLOSE")&&find(panel,"MEASURE"));
-  fake::send(find(panel,"CLOSE")->parent,7);assert(!panel->live);
-  fake::del(container);
-  StockBedLevel results;
-  assert(results.create(fake::sys));
-  panel=fake::sys->children.back();
-  const auto rows=Json::array({
-   {{"corner",0},{"reference",true},{"repeatability",0.012}},
-   {{"corner",1},{"turns","00:00"},{"repeatability",0.0}},
-   {{"corner",2},{"direction","CW"},{"turns","00:15"},{"repeatability",0.031}},
-   {{"corner",3},{"direction","CCW"},{"turns","00:08"}}
-  });
-  results.update({{"state","complete"},{"fresh",true},{"rows",rows}});
-  assert(find(panel,"Front right\nReference\nProbe spread 0.012 mm"));
-  assert(find(panel,"Front left\nNo adjustment\nProbe spread 0.000 mm"));
-  assert(find(panel,"Rear left\nClockwise 00:15\nProbe spread 0.031 mm"));
-  assert(find(panel,"Rear right\nCounter-clockwise 00:08"));
-  results.update({{"state","complete"},{"fresh",false},{"rows",rows}});
-  assert(find(panel,"Front right")&&!find(panel,"Front right\nReference\nProbe spread 0.012 mm"));
-  results.update({{"state","failed"},{"fresh",true},{"unstable",Json::array({
-   {{"corner",1},{"repeatability",0.10}}
-  })}});
-  assert(find(panel,"Front left\nInconsistent readings\nProbe spread 0.100 mm"));
-  assert(find(panel,"Rear left")&&!find(panel,"Rear left\nClockwise 00:15\nProbe spread 0.031 mm"));
-  results.dismiss();
- }
+ tramming_tests(data);
  // Paused dock recovery sends only the explicitly confirmed XY action.
  {
   struct DockWire:Http{
@@ -423,7 +348,7 @@ static void home_tests(Json&data,Http&http,Port&port,fake::Node*&retained){
   RuntimeReceiptTest::adoption_status(home,ready,Json::object(),clock.now);
   auto*button=fake::make(fake::screen);fake::Event click{button,7,reinterpret_cast<void*>(action)};
   wmp_openace::runtime.store(&home);
-  auto external=ready;external["owner"]="openace";RuntimeReceiptTest::adoption_status(home,external,Json::object(),clock.now);
+  auto external=ready;external["owner"]="AFC";RuntimeReceiptTest::adoption_status(home,external,Json::object(),clock.now);
   const auto delegated=fake::home_events;wmp_openace::original_home_event.store(+[](void*){++fake::home_events;});
   wmp_openace::unified_home_event(&click);assert(fake::home_events==delegated+1&&!home.home_active()&&command.calls==0);
   external["fresh"]=false;RuntimeReceiptTest::adoption_status(home,external,Json::object(),clock.now);
@@ -612,7 +537,7 @@ static void home_tests(Json&data,Http&http,Port&port,fake::Node*&retained){
   Json attempt={{"protocol",1},{"session",session},{"request",request},{"operation","home"},{"state","pending"},{"error",""},{"home_axes","Y"},{"home_origin","raw"}};
   ready["calibration_attempt"]=calibration_attempt_result(attempt);assert(ready["calibration_attempt"]["home_axes"]=="Y");
   for(unsigned invalid=0;invalid<6;++invalid){
-   auto bad=ready;if(invalid==0)bad["fresh"]=false;else if(invalid==1)bad["owner"]="openace";else if(invalid==2)bad["homing_raw_protocol"]=0;
+   auto bad=ready;if(invalid==0)bad["fresh"]=false;else if(invalid==1)bad["owner"]="AFC";else if(invalid==2)bad["homing_raw_protocol"]=0;
    else if(invalid==3)bad["calibration_attempt"]["request"]=std::string(31,'b');else if(invalid==4)bad["calibration_session"]=std::string(32,'c');else bad["calibration_attempt"]["state"]="complete";
    RuntimeReceiptTest::adoption_status(home,bad,Json::object(),clock.now);home.update_home();assert(!home.home_active()&&commands==0);
   }
@@ -942,6 +867,27 @@ static void home_tests(Json&data,Http&http,Port&port,fake::Node*&retained){
   // Genuine current calibration holds still refuse maintenance.
   changed["calibration_active"]=true;
   RuntimeReceiptTest::adoption_status(r,changed,Json::object(),port.now);assert(!r.stock_maintenance_allowed());
+ }
+
+ // A settings receipt that never resolves stops being polled after a bound:
+ // missing from published receipts, or delivered but never matching readback.
+ for(const bool delivered:{false,true}){
+  Http wire;wmp_openace::UiChannel channel;Runtime r(wire,port,channel);
+  Json origin={{"fresh",true},{"owner","openace"},{"session","s1"},{"job",{{"state","idle"}}}};
+  if(delivered)origin["receipts"]={{"old-edit",{{"state","complete"},{"message","Saved"}}}};
+  RuntimeReceiptTest::pending_edit(r,origin,"save_identity");
+  RuntimeReceiptTest::adoption_status(r,origin,Json::object(),port.now);
+  RuntimeReceiptTest::update_identity(r);assert(RuntimeReceiptTest::pending(r,false));
+  const auto started=port.now;port.now+=9000;
+  RuntimeReceiptTest::adoption_status(r,origin,Json::object(),port.now);
+  RuntimeReceiptTest::update_identity(r);assert(RuntimeReceiptTest::pending(r,false));
+  port.now+=1000;
+  RuntimeReceiptTest::adoption_status(r,origin,Json::object(),port.now);
+  RuntimeReceiptTest::update_identity(r);
+  assert(!RuntimeReceiptTest::pending(r,false)&&r.stock_maintenance_allowed());
+  assert(RuntimeReceiptTest::edit_operation(r)["state"]=="unknown");
+  assert(RuntimeReceiptTest::edit_operation(r)["load_after_save"]==false);
+  port.now=started;
  }
 
  // Closing the original stock colour picker leaves an ACE draft saveable;

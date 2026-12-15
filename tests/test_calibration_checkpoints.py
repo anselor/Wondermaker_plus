@@ -449,6 +449,16 @@ def test_external_owner_keeps_original_persistence_policy(env, owner):
     assert 'set' not in vars(env.config) and 'remove_section' not in vars(env.config)
 
 
+def test_local_openace_keeps_wm_checkpoints(env):
+    # The local openACE rebuild does not own calibration saves: the per-bed-temperature mesh is saved.
+    from types import SimpleNamespace
+    env.objects['openace'] = SimpleNamespace(printer_services=None, operation=None, job_active=False)
+    raw = env.path.read_bytes()
+    with env.stage('G29 BED=60', env.attempt):
+        mesh(env)
+    assert env.path.read_bytes() != raw and 'checkpoints' in env.attempt
+
+
 def test_checkpoint_cannot_republish_a_positive_disk_probe_offset(env):
     env.path.write_text(env.path.read_text() + '#*# [probe]\n#*# z_offset = 2.730\n')
     before = env.path.read_bytes()

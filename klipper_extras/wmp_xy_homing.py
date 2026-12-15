@@ -12,12 +12,40 @@ class XYHoming:
     BACKOFF = 5.
     REPEAT_TOLERANCE = .25
     UNTIMED_REPEATS = 2
+    # The first fixed-X tap travels about BACKOFF (4.84-4.99 mm in every home
+    # logged 2026-12-07..09). Farther off, Y moved between the preliminary Y
+    # home and the check: steps lost during the X home (WM-75).
+    SHIFT_TOLERANCE = 1.
+    # X homing is multi-MCU (endstop on EX_T): the host relays the trigger, so
+    # host delay becomes travel past the switch. Warn above this.
+    X_OVERSHOOT_WARN_MM = 1.
 
     def __init__(self, printer):
         self.printer = printer
         self.gcode = printer.lookup_object('gcode')
         self.gcode.register_command('_WMP_HOME_XY', self.cmd_home,
                                     desc='Home Y, then X, then verify Y at a fixed X position')
+        register = getattr(printer, 'register_event_handler', None)
+        if register is not None:
+            register('homing:homing_move_end', self.note_homing_move)
+
+    def note_homing_move(self, hmove):
+        """Log trigger and halt of every X homing move; never fails homing."""
+        try:
+            positions = [sp for sp in hmove.stepper_positions if sp.endstop_name == 'x']
+            if not positions:
+                return
+            over = {sp.stepper_name: (sp.halt_pos - sp.trig_pos) * sp.stepper.get_step_dist() for sp in positions}
+            # CoreXY: X is the mean of the two motors.
+            overshoot = abs(sum(over.values()) / len(over))
+            level = logging.WARNING if overshoot > self.X_OVERSHOOT_WARN_MM else logging.INFO
+            logging.log(level, 'X homing move: overshoot %.3f mm past the trigger%s; steps %s', overshoot,
+                        ' (the X endstop is on another MCU; host delay adds travel past the switch)'
+                        if level == logging.WARNING else '',
+                        {sp.stepper_name: dict(start=sp.start_pos, trigger=sp.trig_pos, halt=sp.halt_pos)
+                         for sp in positions})
+        except Exception:
+            logging.exception('X homing move: positions not readable')
 
     def cmd_home(self, gcmd, extra_guard=None):
         try:
@@ -122,6 +150,7 @@ class XYHoming:
             # the switch but has no usable travel: repeat it, never use halt.
             untimed = 0
             tap = 0
+            rehomed = False
             while tap < 3:
                 move_to(y=toolhead.get_position()[1] + self.BACKOFF)
                 toolhead.dwell(1.)
@@ -164,6 +193,19 @@ class XYHoming:
                     continue
                 if hmove.check_no_movement() is not None or not .01 <= travel < 10.:
                     raise gcmd.error('Y homing failed: no valid movement before reference contact (%.5f mm)' % travel)
+                if tap == 0 and abs(travel - self.BACKOFF) > self.SHIFT_TOLERANCE:
+                    shift = abs(travel - self.BACKOFF)
+                    if rehomed:
+                        raise gcmd.error('Y homing failed: Y moved %.2f mm again after X was homed again. Check '
+                                         'that nothing blocks the carriage and the belts, then home again.' % shift)
+                    logging.warning('Fixed-X Y home: Y moved %.2f mm between the first Y home and the fixed-X '
+                                    'check (steps lost during the X home); homing X again and repeating the check',
+                                    shift)
+                    gcmd.respond_info('Y moved %.2f mm during X homing; homing X again.' % shift)
+                    rehomed = True
+                    native_home('X')
+                    move_to(x=reference_x)
+                    continue
                 if tap and not 4. <= travel <= 6.:
                     raise gcmd.error('Y homing failed: confirmation travelled %.5f mm; expected about 5 mm' % travel)
                 travels.append(travel)

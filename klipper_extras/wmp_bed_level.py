@@ -13,6 +13,9 @@ except ImportError:
 class BedLevelSweep:
     # Leave room for the measured coordinate quantization of vendor 1.1.13.
     XY_TOLERANCE = .01
+    CORNER_NAMES = ('Front right', 'Front left', 'Rear left', 'Rear right')
+    # Sets of three probes tried at one screw before the sweep fails.
+    POINT_ATTEMPTS = 3
 
     def __init__(self, printer):
         self.printer = printer
@@ -40,8 +43,10 @@ class BedLevelSweep:
             raise self.printer.command_error('Invalid bed screw coordinates')
         mid_x = (min(p[0] for p in points) + max(p[0] for p in points)) / 2.
         mid_y = (min(p[1] for p in points) + max(p[1] for p in points)) / 2.
-        # In stock WM coordinates, X increases toward the left viewed from the front.
-        corners = [int(x > mid_x) if y < mid_y else 3 - int(x > mid_x)
+        # X=0,Y=0 is the front-left corner viewed from the front. The stock
+        # screw names (screw1 at 6,6 is "front_right") are not used.
+        # Corner index: 0 front right, 1 front left, 2 rear left, 3 rear right.
+        corners = [int(x < mid_x) if y < mid_y else 3 - int(x < mid_x)
                    for x, y in points]
         if len(set(corners)) != 4:
             raise self.printer.command_error('Screw positions do not identify four plate corners')
@@ -54,7 +59,7 @@ class BedLevelSweep:
         attachment observation. This method owns only its local probe session.
         """
         if self._active:
-            raise self.printer.command_error('A bed-leveling sweep is already running')
+            raise self.printer.command_error('A bed tramming sweep is already running')
         self.result = {}
         tilt = self.printer.lookup_object('screws_tilt_adjust')
         probe = self.printer.lookup_object('probe')
@@ -62,7 +67,7 @@ class BedLevelSweep:
         toolhead = self.printer.lookup_object('toolhead')
         now = self.printer.get_reactor().monotonic()
         if not all(axis in toolhead.get_status(now)['homed_axes'] for axis in 'xyz'):
-            raise self.printer.command_error('Home XYZ before measuring bed level')
+            raise self.printer.command_error('Home XYZ before bed tramming')
         active = self.printer.lookup_object('save_variables').allVariables.get('current_extruder')
         if type(active) is not int or not 0 <= active < 4 or active != ready_head:
             raise self.printer.command_error('The attached probe head could not be confirmed')
@@ -94,15 +99,32 @@ class BedLevelSweep:
             guard()
             rows = completed_sweep(screws, points, self._contacts, positions,
                                    xy_tolerance=self.XY_TOLERANCE)
-            if any(len(samples) != 3 for samples in self._contacts):
-                raise self.printer.command_error('Incomplete bed-level samples')
-            if any(row['repeatability'] > tolerance for row in rows):
+            good = [i for i in range(len(rows)) if i not in failed]
+            if any(len(self._contacts[i]) != 3 for i in good):
+                raise self.printer.command_error('Incomplete bed tramming samples')
+            if any(rows[i]['repeatability'] > tolerance for i in good):
                 raise self.printer.command_error('Bed-level readings did not repeat')
-            comparison.probe_finalize(offsets, positions)
-            for index, row in enumerate(rows, 1):
-                turn = comparison.results['screw%d' % index]
-                row.update(direction=turn['sign'], turns=turn['adjust'],
-                           reference=turn['is_base'], corner=corners[index - 1])
+            if len(good) < 2:
+                raise self.printer.command_error(
+                    'Head %d readings did not repeat at %d screws. Clean the nozzle, then measure '
+                    'again.' % (ready_head + 1, len(failed)))
+            # The stock calculation compares every screw with its first one.
+            # A screw without a steady reading is left out; the first steady
+            # screw is the reference.
+            comparison.screws = [tilt.screws[i] for i in good]
+            # The stock config names these screws CW-M3, which the stock
+            # calculation reads as "clockwise raises the bed". On the U1 a
+            # clockwise turn tightens the screw and lowers the bed, so the
+            # opposite hand of the same pitch gives the right direction.
+            comparison.thread = tilt.thread ^ 1
+            comparison.probe_finalize(offsets, [positions[i] for i in good])
+            for index, row in enumerate(rows):
+                row['corner'] = corners[index]
+                if index in failed:
+                    row.update(failed=True, reference=False)
+                    continue
+                turn = comparison.results['screw%d' % (good.index(index) + 1)]
+                row.update(direction=turn['sign'], turns=turn['adjust'], reference=turn['is_base'])
             candidate = rows
 
         # Create an independent helper so stock SCREWS_TILT_CALCULATE retains
@@ -118,6 +140,53 @@ class BedLevelSweep:
             self._point = index
 
         helper._move_next = advance
+
+        # Each screw gets up to POINT_ATTEMPTS sets of three probes. A set that
+        # does not repeat (the stock probe's tolerance error, or a spread over
+        # the tolerance) is discarded; the nozzle lifts, the probe re-zeroes
+        # at the same screw and probes it again. Other screws are not redone.
+        # A screw still unsteady after its last set is recorded with the median
+        # of that set so the sweep goes on, and reported without an adjustment.
+        run_probe = session.run_probe
+        own_run_probe = 'run_probe' in vars(session)
+        failed = set()
+
+        def probe_screw(gcmd):
+            point = self._point
+            name = self.CORNER_NAMES[corners[point]]
+            for attempt in range(1, self.POINT_ATTEMPTS + 1):
+                guard()
+                samples = self._contacts[point]
+                del samples[:]
+                kept = len(session.results)
+                try:
+                    run_probe(gcmd)
+                    heights = [sample[2] for sample in samples]
+                    if len(heights) == 3 and max(heights) - min(heights) <= tolerance:
+                        return
+                    del session.results[kept:]
+                except self.printer.command_error as error:
+                    if 'deviation too large' not in str(error):
+                        raise
+                guard()
+                if attempt == self.POINT_ATTEMPTS:
+                    heights = sorted(sample[2] for sample in samples)
+                    if not heights:
+                        raise self.printer.command_error('%s screw: no probe reading' % name)
+                    failed.add(point)
+                    del session.results[kept:]
+                    x, y = points[point]
+                    session.results.append([x, y, heights[len(heights) // 2]])
+                    gcode.respond_info('Bed tramming: %s readings did not repeat in %d tries; '
+                                       'measuring the other screws' % (name, self.POINT_ATTEMPTS))
+                    return
+                gcode.respond_info('Bed tramming: %s readings did not repeat; probing it again (%d of %d)'
+                                   % (name, attempt + 1, self.POINT_ATTEMPTS))
+                helper._raise_tool(False)
+                toolhead.wait_moves()
+                session.mcu_probe.home_zero()
+
+        session.run_probe = probe_screw
         self._active = True
         try:
             try:
@@ -127,6 +196,10 @@ class BedLevelSweep:
                 if candidate is None:
                     raise self.printer.command_error('Bed-level measurements did not finish')
             finally:
+                if own_run_probe:
+                    session.run_probe = run_probe
+                else:
+                    del session.run_probe
                 self._point = None
                 # A command error can unwind the stock loop before its normal
                 # cleanup. It was idle on entry and is owned while we hold the
@@ -139,7 +212,9 @@ class BedLevelSweep:
             guard()
             self.result = {'state': 'complete', 'rows': candidate}
         except (self.printer.command_error, ValueError) as error:
-            corner = failed_corner(screws, self._last_contact, xy_tolerance=self.XY_TOLERANCE)
+            name = failed_corner(screws, self._last_contact, xy_tolerance=self.XY_TOLERANCE)
+            index = next((corners[i] for i, (_, screw) in enumerate(screws) if screw == name), None)
+            corner = None if name is None or index is None else self.CORNER_NAMES[index]
             self.result = {'state': 'stopped' if stop_requested() else 'failed',
                            'error': str(error), 'corner': corner,
                            'contacts': [list(samples) for samples in self._contacts]}

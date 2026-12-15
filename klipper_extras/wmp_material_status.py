@@ -5,11 +5,11 @@ import os
 
 try:
     from . import wmp_orca_profiles, wmp_saved_variables, wmp_preload, wmp_unload_hold
-    from .wmp_observation import _status_observation, copy_status
+    from .wmp_observation import _status_observation, borrow_observation, copy_status
     from .wmp_filament_types import MATERIALS, SLOTS, material_name, material_temp, parse_slot_materials
 except ImportError:
     import wmp_orca_profiles, wmp_saved_variables, wmp_preload, wmp_unload_hold
-    from wmp_observation import _status_observation, copy_status
+    from wmp_observation import _status_observation, borrow_observation, copy_status
     from wmp_filament_types import MATERIALS, SLOTS, material_name, material_temp, parse_slot_materials
 
 class MaterialStatus:
@@ -104,7 +104,7 @@ class MaterialStatus:
                   "dryer_protocol": 1,
                   "command_generation": getattr(self.material, "_command_generation", 0),
                   "physical_head_service": getattr(self.material, "_physical_head_context", None) is not None,
-                  "attachment": self._attachment(eventtime),
+                  "attachment": borrow_observation(self._attachment, eventtime),
                   "toolhead_action_protocol": 1,
                   "toolhead_recovery_protocol": 1,
                   "toolhead_cancel_protocol": 1,
@@ -154,8 +154,9 @@ class MaterialStatus:
                   "openace_print_start_protocol": 1,
                   "filament_check_protocol": 0 if any(self.material.printer.lookup_object(owner, None) is not None
                       for owner in ("openace", "AFC")) else 1,
-                  "filament_presence": self.material._sensor_filament_status(eventtime),
-                  "filament_loaded": self.material._loaded_filament_status(eventtime),
+                  # Embedded read-only: the publication's own observations, not copies.
+                  "filament_presence": borrow_observation(self.material._filament_state()._sensor_filament_status, eventtime),
+                  "filament_loaded": borrow_observation(self.material._filament_state()._loaded_filament_status, eventtime),
                   "filament_presence_error": getattr(self.material, "_filament_presence_error", ""),
                   "filament_sequence_protocol": 1,
                   "preload": wmp_preload.status_of(self.material),

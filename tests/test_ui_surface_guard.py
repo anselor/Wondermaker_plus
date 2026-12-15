@@ -33,7 +33,7 @@ CALLERS = {
         ('home_status_.show(surface::full_screen(', 4),     # bed-lowering fault, clearance, Raise bed
         ('dock_rehome_notice_.show(surface::full_screen(', 2),  # dock-fault rehome prompt
     ],
-    'runtime_calibration.hpp': [('bed_level_panel_.create(surface::tab_pane(', 1)],
+    'runtime_tramming.hpp': [('bed_level_panel_.create(surface::tab_pane(', 1)],
     'runtime_gui_step.hpp': [
         ('nozzle_editor_.show(surface::tab_pane(', 1),
         ('maintenance_notice_.show(surface::tab_pane(', 1),

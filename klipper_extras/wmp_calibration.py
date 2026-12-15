@@ -21,7 +21,7 @@ try:
     from .wmp_nozzle_touch import NozzleTouch
     from .wmp_offset_snapshot import OffsetSnapshot
     from .wmp_probe_editor import ProbeEditorCommands
-    from .wmp_openace_adapter import openace_local_owner
+    from .wmp_openace_adapter import openace_local_owner, foreign_motion_owner
 except ImportError:
     import wmp_calibration_outcome
     from wmp_calibration_checkpoint import Checkpoints
@@ -31,13 +31,15 @@ except ImportError:
     from wmp_nozzle_touch import NozzleTouch
     from wmp_offset_snapshot import OffsetSnapshot
     from wmp_probe_editor import ProbeEditorCommands
-    from wmp_openace_adapter import openace_local_owner
+    from wmp_openace_adapter import openace_local_owner, foreign_motion_owner
 
 
 try:
     from .wmp_bed_level import BedLevelSweep
+    from .wmp_bed_tramming import BedTrammingStages, needs_adjustment
 except ImportError:
     from wmp_bed_level import BedLevelSweep
+    from wmp_bed_tramming import BedTrammingStages, needs_adjustment
 
 try:
     from .wmp_calibration_cleanup import CalibrationHeaterOwnership, CalibrationCleanup  # noqa: F401  re-exported
@@ -99,6 +101,8 @@ class CalibrationCommands(CalibrationCleanup):
         self.probe_editor = ProbeEditorCommands(self)
         self.bed_level = BedLevelSweep(printer) if callable(register) else None
         self.bed_level_result = {}
+        self.tramming = BedTrammingStages(printer, gcode, self.nozzle_scrub)
+        self.tramming.expired = self._tramming_cooled
         gcode.register_command('_WMP_BED_LEVEL', self.cmd_bed_level,
                                desc='Measure bed screw tilt in a calibration')
         webhooks = self.printer.lookup_object('webhooks', None)
@@ -114,22 +118,34 @@ class CalibrationCommands(CalibrationCleanup):
             'result': dict(self.bed_level_result),
         }
 
+    def _tramming_cooled(self):
+        if self.bed_level_result.get('state') == 'cleaning':
+            self.bed_level_result = dict(self.bed_level_result, state='cooled')
+
     def cmd_bed_level(self, gcmd):
         printer = self.printer
         find = printer.lookup_object
         if self.bed_level is None or find('screws_tilt_adjust', None) is None:
             raise gcmd.error('Bed screw positions are not configured')
         material = find('wm_material', None)
-        if material is None or any(find(name, None) is not None for name in ('openace', 'AFC')):
-            raise gcmd.error('Bed leveling requires standalone WM+ motion ownership')
+        def foreign_owner():
+            # The local openACE rebuild is allowed; _check refuses while it has an operation.
+            return foreign_motion_owner(printer)
+        if material is None or foreign_owner():
+            raise gcmd.error('Bed tramming requires WM+ or local openACE motion ownership')
         if (self.active or self.probe_editor.busy()
                 or self._current_attempt is not None and self._current_attempt['state'] == 'pending'):
-            raise gcmd.error('Finish the current operation before bed leveling')
+            raise gcmd.error('Finish the current operation before bed tramming')
+        # STAGE=clean heats the probing head at the front for a brush and
+        # leaves it hot for the next measurement; the default stage measures.
+        stage = gcmd.get('STAGE', None) or 'measure'
+        if stage not in ('measure', 'clean'):
+            raise gcmd.error('STAGE must be measure or clean')
         attempt = self._attempt(gcmd, 'bed_level')
         self._current_attempt = self.attempt_result = attempt
         result = self.bed_level_result = {
             'session': self.session, 'request': attempt['request'],
-            'state': 'preparing', 'point': 0, 'total': 4,
+            'state': 'preparing', 'point': 0, 'total': 4, 'stage': stage,
         }
         if attempt.get('cancel_requested'):
             self._cancel_before_execution(attempt)
@@ -143,11 +159,11 @@ class CalibrationCommands(CalibrationCleanup):
             self._check(gcmd)
             sd = find('virtual_sdcard', None)
             if ((sd is not None and (sd.is_active() or sd.is_cmd_from_sd()))
-                    or any(find(name, None) is not None for name in ('openace', 'AFC'))
+                    or foreign_owner()
                     or material._print_cancel_active() or material._recovery_attempt_active()
                     or any(material._material_operation_active(name)
                            for name in ('filament_operation', 'toolhead_operation'))):
-                raise gcmd.error('Wait for the current print or physical service before bed leveling')
+                raise gcmd.error('Wait for the current print or physical service before bed tramming')
 
         def attached_head(now):
             attached = material._attachment(now)
@@ -172,16 +188,33 @@ class CalibrationCommands(CalibrationCleanup):
                         self.gcode.run_script_from_command('G28')
                     self.check_cancel('after bed-level preparation', attempt)
                     check_ownership()
-                    if mesh is not None:
-                        self.gcode.run_script_from_command('BED_MESH_CLEAR')
                     ready_head = attached_head(printer.get_reactor().monotonic())
                     if ready_head is None:
                         raise gcmd.error('Could not confirm an attached probe head')
+                    if stage == 'clean':
+                        result.update(state='heating', head=ready_head)
+                        temperature = self.tramming.clean(
+                            ready_head, lambda label: self.check_cancel(label, attempt))
+                        result.update(state='cleaning', temperature=temperature)
+                        attempt.update(state='complete', error='')
+                        return
+                    if mesh is not None:
+                        self.gcode.run_script_from_command('BED_MESH_CLEAR')
+                    self.tramming.ready_to_measure(ready_head)
+                    # Each screw is re-probed in place when its set does not
+                    # repeat (BedLevelSweep.POINT_ATTEMPTS).
                     result.update(self.bed_level.run(
                         ready_head=ready_head, stop_requested=stopped,
                         report_progress=lambda point, total: result.update(
                             state='measuring', point=point, total=total)))
+                    if (result.get('state') == 'complete' and not stopped()
+                            and needs_adjustment(result.get('rows'))):
+                        # The plate comes off to reach the screws.
+                        self.tramming.lower_bed()
+                        result['lowered'] = True
                 finally:
+                    if stage == 'measure':
+                        self.tramming.cool()
                     if mesh is not None and not printer.is_shutdown() and mesh.get_mesh() is not before_mesh:
                         mesh.set_mesh(before_mesh)
                         find('gcode_move').reset_last_position()
@@ -325,7 +358,7 @@ class CalibrationCommands(CalibrationCleanup):
         starts it. Other request fields are ignored. Stages of a run that already stopped are skipped, so a
         queued stage never runs after a failure or Stop.
         """
-        if operation == 'home' and any(self.printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC')):
+        if operation == 'home' and foreign_motion_owner(self.printer):
             raise gcmd.error('Standalone homing is owned by another filament manager')
         sequence = gcmd.get('SEQUENCE', None)
         request = gcmd.get('REQUEST', '')

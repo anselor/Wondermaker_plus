@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "screen_perf.hpp"
 #include "case_light_status.hpp"
 #include <deque>
 #include "material_poll.hpp"
@@ -57,6 +58,7 @@
 #include "stock_guide_calibration.hpp"
 #include "stock_home_status.hpp"
 #include "stock_bed_level.hpp"
+#include "stock_tramming_row.hpp"
 #include "stock_bed_temperature.hpp"
 #include "stock_raise_bed.hpp"
 #include "nozzle_scrub_coordinator.hpp"
@@ -83,6 +85,8 @@ class Runtime {
  CalibrationBinding bed_level_binding_;
  std::atomic<int> bed_level_delivery_{0};
  bool bed_level_running_=false;
+ // Bed Tramming list row; the held stock START and the CONTINUE handoff.
+ StockTrammingRow tramming_row_;void*tramming_start_=nullptr;bool tramming_continue_=false,tramming_continuing_=false;
  StockHomeStatus home_status_;bool home_active_=false,home_delivery_finished_=false,home_terminal_=false;
  std::string home_axes_,home_error_,clearance_ticket_,clearance_seen_ticket_,platform_stall_seen_session_,manual_raise_seen_;std::deque<std::string>home_seen_requests_;
  bool clearance_confirm_=false,clearance_rehome_=false,clearance_confirm_home_=false,platform_stall_panel_=false;
@@ -122,7 +126,7 @@ public:
  bool begin_stock_calibration();
  bool home_active()const{return home_active_;}
  bool confirmed_cancel_warning(const std::string&text);
- bool home_external_owner(){const auto data_view=stock_snapshot();const auto&data=*data_view;const auto owner=data.value("owner","");return !home_active_&&data.value("fresh",false)&&(owner=="openace"||owner=="AFC");}
+ bool home_external_owner(){const auto data_view=stock_snapshot();const auto&data=*data_view;const auto owner=data.value("owner","");return !home_active_&&data.value("fresh",false)&&owner=="AFC";}
  bool begin_home(unsigned action);
  std::string home_control_filament_type(int extruder);
  void update_home(){update_home(*stock_snapshot());}
@@ -213,11 +217,14 @@ public:
  bool stock_identity_pick(const std::string&field,const std::string&value);
  // Called only during bootstrap; this transport never shares the service POST.
  void enable_probe_editor(wmp_openace::HttpPort&transport,wmp_openace::HttpPort&stop);
- void install_bed_level_entry();
+ bool tramming_available(const Json&data)const;
+ void install_tramming_row();
+ bool offer_tramming(void*start_button);
+ void continue_tramming();
  void install_bed_temperature();
  void refresh_bed_temperature();
  void bind_bed_temperature();
- void start_bed_level();
+ void start_bed_level(const std::string&stage);
  void update_bed_level(const Json&data);
  void open_probe_editor();
  void probe_editor_created(void*page,std::function<void()> close);
@@ -463,6 +470,8 @@ private:
  bool filament_was_visible_=false;
  void update_tool_view(const Json&snapshot,bool prepare_filament=true);
  void update_stock_edit(){update_stock_edit(*stock_snapshot());}
+ bool stock_edit_stale();void abandon_stock_edit(const std::string&message);
+ std::string stock_edit_stale_receipt_;std::int64_t stock_edit_stale_since_=0,stock_edit_stale_ms_=10000;
  void update_stock_edit(const Json&snapshot);
  static Json dock_rehome_offer(const Json&data);
  void update_dock_rehome(const Json&data,bool allow);
@@ -476,6 +485,7 @@ private:
 #include "runtime_navigation.hpp"
 #include "runtime_home.hpp"
 #include "runtime_calibration.hpp"
+#include "runtime_tramming.hpp"
 #include "runtime_filament.hpp"
 #include "runtime_hold.hpp"
 #include "runtime_toolhead.hpp"

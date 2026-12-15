@@ -119,7 +119,10 @@ def test_startup_printing_state_can_establish_z_before_print_body():
 
 def test_bottom_home_leaves_native_seek_retract_order_to_vendor():
     x, cmd, calls, objects, events, _, th, _ = harness()
-    assert 'homing:homing_move_end' not in events
+    # Only the X homing overshoot log (WM-75) listens to homing moves; it reads
+    # positions of X moves and never changes a move.
+    assert all(getattr(handler, '__name__', '') == 'note_homing_move'
+               for handler in events.get('homing:homing_move_end', []))
     def native_home(command):
         events['homing:home_rails_begin'][0](None, [rail('stepper_z')])
         calls.extend([('native_seek',), ('native_retract',), ('native_seek',)])

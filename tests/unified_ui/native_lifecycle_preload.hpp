@@ -236,6 +236,17 @@ static void preload_runtime_tests(char**argv,Port&port){
   if(!modal)std::fprintf(stderr,"tool notice: %s\n",RuntimeReceiptTest::tool_notice(b.runtime).c_str());
   assert(modal&&modal->live);
  }
+ {// WM-76: only a new status publication is observed; with nothing held and
+  // no load under way the view keeps no copy of the status.
+  Bench b(port);
+  auto data=with_preload(preload_data(false),preload_fixture(argv,"one_gripped"));
+  b.step(data);b.runtime.gui_step();
+  const auto&flow=RuntimeReceiptTest::preload(b.runtime);const auto seen=flow.observed();
+  for(int i=0;i<20;++i)b.runtime.gui_step();
+  assert(flow.observed()==seen);
+  auto released=data;released["preload"]["heads"][0]["state"]="released";released["preload"]["revision"]=2;
+  b.step(released);assert(flow.observed()>seen&&!flow.open()&&!flow.holds_status());
+ }
  {// Busy: a print runs, so only the status bar asks; tapping it opens the page.
   Bench b(port);
   auto data=with_preload(preload_data(false,"printing"),preload_fixture(argv,"one_gripped"));

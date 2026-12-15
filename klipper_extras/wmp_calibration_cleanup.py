@@ -6,10 +6,10 @@ from contextlib import contextmanager
 
 try:
     from . import wmp_calibration_outcome
-    from .wmp_openace_adapter import openace_local_owner
+    from .wmp_openace_adapter import openace_local_owner, foreign_motion_owner
 except ImportError:
     import wmp_calibration_outcome
-    from wmp_openace_adapter import openace_local_owner
+    from wmp_openace_adapter import openace_local_owner, foreign_motion_owner
 
 
 class CalibrationHeaterOwnership:
@@ -328,7 +328,7 @@ class CalibrationCleanup:
                     raise ValueError('Homing failed before a confirmed cancellation boundary; motor holding is unconfirmed')
                 if printer.is_shutdown() or getattr(printer, 'quick_stop_flag', False):
                     raise ValueError('Printer is stopped; homing hold could not be confirmed')
-                if any(printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC')):
+                if foreign_motion_owner(printer):
                     raise ValueError('Tool owner changed; homing hold could not be confirmed')
                 if errors:
                     raise ValueError('; '.join(errors))

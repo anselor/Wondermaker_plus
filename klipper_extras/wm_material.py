@@ -53,7 +53,7 @@ try:
     from .wmp_persistence import atomic_write
     from . import wmp_filament_accounting
     from . import wmp_m600
-    from . import wmp_attention
+    from . import wmp_attention, wmp_status_cost
     from . import wmp_preload
     from . import wmp_unload_hold
     from . import wmp_filament_profiles
@@ -93,7 +93,7 @@ except ImportError:
     from wmp_persistence import atomic_write
     import wmp_filament_accounting
     import wmp_m600
-    import wmp_attention
+    import wmp_attention, wmp_status_cost
     import wmp_preload
     import wmp_unload_hold
     import wmp_filament_profiles
@@ -197,6 +197,7 @@ class WMMaterial:
         self.printer.register_event_handler("klippy:ready", self._afc_ready)
         self.printer.register_event_handler("klippy:ready", lambda: wmp_m600.install(self))
         self._attention = wmp_attention.Attention(self)
+        wmp_status_cost.StatusCost(self.printer)
         self._preload = wmp_preload.Preload(self)
         self._unload_hold = wmp_unload_hold.UnloadHold(self)
         self.printer.register_event_handler("klippy:disconnect", self._afc_stop)

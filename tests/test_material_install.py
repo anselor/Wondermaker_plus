@@ -460,3 +460,17 @@ def test_uninstall_keeps_a_copy_of_an_edited_helper_then_restores(tmp_path, caps
     assert copy.read_bytes() == b'# my edit\n'
     assert ('Removed WM+ from wmp_xy_homing.py; your previous copy is at %s if you want to compare.'
             % ('/' + str(copy.relative_to(tmp_path)))) in capsys.readouterr().out
+
+
+def test_helper_imports_are_installed():
+    """A helper importing a klipper_extras module that is not installed stops Klipper."""
+    import re
+    extras = Path(material.SRC)
+    local = {path.stem for path in extras.glob('*.py')}
+    missing = set()
+    for name in material.HELPERS:
+        for module in re.findall(r'^\s*(?:from\s+\.?(\w+)\s+import|import\s+(\w+))', (extras/name).read_text(), re.M):
+            module = module[0] or module[1]
+            if module in local and module+'.py' not in material.HELPERS:
+                missing.add('%s imports %s' % (name, module))
+    assert not missing, sorted(missing)

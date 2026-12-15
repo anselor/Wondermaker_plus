@@ -136,29 +136,73 @@ static void preview_page_tests(char**argv,Json&data,Json&preview_fixture){
   leveling.update({{"fresh",true}});
   // FormPage and Figure: title, header actions right to left, message,
   // plate with a caption per screw, front label.
-  {auto*measure=find("MEASURE")->parent,*close=find("CLOSE")->parent,*title=find("Assisted bed leveling");
+  // Header actions right to left: MEASURE, HEAT, CLOSE.
+  {auto*measure=find("MEASURE")->parent,*heat=find("HEAT")->parent,*close=find("CLOSE")->parent,*title=find("Bed tramming");
    auto*root=title->parent;assert(root->parent==layer&&root->background_color==lv::theme::card);
    assert(measure->parent==root&&measure->x==800-148&&measure->w==140&&measure->h==48&&!(measure->state&128));
-   assert(close->parent==root&&close->x==800-266&&close->w==110&&close->h==48);
-   assert(title->x==16&&title->y==8&&title->w==500&&title->font_address==MyriadPro_Bold_24);
+   assert(heat->parent==root&&heat->x==800-256&&heat->w==100&&heat->h==48);
+   assert(close->parent==root&&close->x==800-394&&close->w==130&&close->h==48);
+   assert(title->x==16&&title->y==8&&title->w==800-410-16&&title->x+title->w<=close->x&&title->font_address==MyriadPro_Bold_24);
    auto*front=find("Front of printer");assert(front->parent==root&&front->y==480-34&&front->font_address==MyriadPro_Regular_22);
-   auto*message=find("Clear the build plate and clean the nozzle before measuring.");assert(message->parent==root&&message->x==16&&message->y==56&&message->h==56);
+   auto*message=find("Tap HEAT and scrub the hot nozzle with a brass brush. If it is already clean, clear the plate and tap MEASURE.");assert(message->parent==root&&message->x==16&&message->y==56&&message->h==56);
    auto*corner=find("Rear left"),*plate=corner->parent;
    assert(plate->parent==root&&plate->x==16&&plate->y==118&&plate->w==768&&plate->h==480-163&&!(plate->flags&2));
    assert(plate->children[0]->background_color==0xff27282bU&&corner->x==12&&corner->y==6&&corner->font_address==MyriadPro_Regular_22);}
   fake::send(find("MEASURE")->parent,7);
   leveling.update({{"state","measuring"},{"point",2},{"fresh",true}});
-  assert(find("Measuring screw 2 of 4")&&(find("CLOSE")->parent->flags&1));
+  // While moving, STOP takes CLOSE's place; MEASURE's and HEAT's places are hidden.
+  auto gone=[&](const char*text){auto*n=find(text);return !n||(n->parent->flags&1);};
+  assert(find("Measuring screw 2 of 4")&&gone("CLOSE")&&gone("MEASURE")&&gone("HEAT"));
+  {auto*stop=find("STOP")->parent;assert(stop->x==800-394&&stop->w==130);
+   for(auto*child:stop->parent->children)if(child->live&&(child->x==800-148||child->x==800-256)&&child->h==48)assert(child->flags&1);}
   fake::send(find("STOP")->parent,7);
   assert((actions==std::vector<std::string>{"MEASURE","STOP"}));
   const Json rows=Json::array({{{"corner",1},{"direction","CCW"},{"turns","00:12"}},
                               {{"corner",0},{"reference",true}},
                               {{"corner",3},{"turns","00:00"}},
                               {{"corner",2},{"direction","CW"},{"turns","00:08"}}});
+  // A corner reads as name, result and spread lines; its arrow is CW, CCW or "".
+  auto corner=[&](fake::Node*name,bool arrow=false)->std::string{
+   if(!name)return "<missing>";
+   const auto&c=name->parent->children;std::size_t i=0;while(i<c.size()&&c[i]!=name)++i;
+   if(i+3>=c.size())return "<layout>";
+   if(arrow){auto*img=c[i+3];if(img->flags&1)return "";
+    return img->source==&bed_screw_arrow_clockwise?"CW":img->source==&bed_screw_arrow_counter?"CCW":"?";}
+   std::string text=name->text;for(std::size_t k=1;k<=2;++k)if(!c[i+k]->text.empty())text+="\n"+c[i+k]->text;
+   return text;
+  };
+  assert(bed_screw_turn("00:01")=="No adjustment"&&bed_screw_turn("00:04")=="No adjustment"&&bed_screw_turn("00:05")=="30\xc2\xb0");
+  assert(bed_screw_turn("00:16")=="1/4 turn (96\xc2\xb0)");
+  assert(bed_screw_turn("01:00")=="1 turn (360\xc2\xb0)"&&bed_screw_turn("01:15")=="1 1/4 turns (450\xc2\xb0)");
   leveling.update({{"state","complete"},{"fresh",true},{"rows",rows}});
-  assert(find("Front right\nReference")&&find("Rear left\nClockwise 00:08"));
+  assert(corner(find("Front right"))=="Front right\nReference"&&corner(find("Rear left"))=="Rear left\n1/8 turn (48\xc2\xb0)");
+  assert(corner(find("Rear left"),true)=="CW"&&corner(find("Front left"),true)=="CCW"&&corner(find("Rear right"),true).empty());
+  {auto*name=find("Rear left");auto&c=name->parent->children;std::size_t i=0;while(c[i]!=name)++i;
+   assert(c[i+1]->x==name->x+34&&c[i+3]->kind=="image"&&c[i+3]->x==name->x&&c[i+3]->w==26&&c[i+3]->h==26);}
+  // The packed arrows: 26 px square BGRA, plate colour at the corners, text colour on the ring.
+  {const auto*px=reinterpret_cast<const unsigned char*>(bed_screw_arrow_clockwise.data);
+   assert(bed_screw_arrow_clockwise.header==(5u|(26u<<10)|(26u<<21))&&bed_screw_arrow_clockwise.size==26*26*4);
+   assert(px[0]==0x2b&&px[1]==0x28&&px[2]==0x27&&px[3]==0xff);
+   const int bottom=(21*26+13)*4;assert(px[bottom]==0xee&&px[bottom+1]==0xee&&px[bottom+2]==0xee);
+   // Counter-clockwise is the mirror image.
+   const auto*ccw=reinterpret_cast<const unsigned char*>(bed_screw_arrow_counter.data);
+   for(int y=0;y<26;++y)for(int x=0;x<26;++x)for(int k=0;k<4;++k)assert(px[(y*26+x)*4+k]==ccw[(y*26+25-x)*4+k]);}
+  // A result: MEASURE AGAIN and DONE, or CONTINUE ahead of other items.
+  assert(find("MEASURE AGAIN")&&find("DONE")&&gone("HEAT")&&gone("CLOSE"));
+  assert(find("Turn each screw as shown, then measure again. The reference screw stays as it is."));
+  actions.clear();fake::send(find("MEASURE AGAIN")->parent,7);fake::send(find("DONE")->parent,7);
+  assert((actions==std::vector<std::string>{"MEASURE","DONE"}));
+  leveling.update({{"state","complete"},{"fresh",true},{"rows",rows},{"lowered",true}});
+  assert(find("The bed is lowered. Remove the plate, turn each screw as shown, refit the plate, then tap MEASURE AGAIN."));
+  leveling.sequence(true);leveling.update({{"state","complete"},{"fresh",true},{"rows",rows},{"lowered",true}});
+  assert(find("CONTINUE")&&!find("DONE"));
+  const Json level=Json::array({{{"corner",0},{"reference",true}},{{"corner",1},{"turns","00:01"}},
+                               {{"corner",2},{"turns","00:00"}},{{"corner",3},{"turns","00:01"}}});
+  leveling.update({{"state","complete"},{"fresh",true},{"rows",level}});
+  assert(find("No screw needs turning."));
+  leveling.sequence(false);
   leveling.update({{"state","stopped"},{"fresh",true},{"rows",rows}});
-  assert(!find("Rear left\nClockwise 00:08"));
+  assert(corner(find("Rear left"))=="Rear left"&&corner(find("Rear left"),true).empty());
   leveling.dismiss();fake::del(layer);
  }
  fake::top->flags&=~1U;fake::screen=fake::make(nullptr);

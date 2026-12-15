@@ -287,11 +287,29 @@ inline Receipt Runtime::submit_adoption(const Json&candidate,const Json&context)
  backend_.update(raw,data.value("revision",""),true);
  return backend_.submit({action,data.value("revision",""),"openace",candidate});
 }
+inline bool Runtime::stock_edit_stale(){
+ const auto now=ui_.now_ms();
+ if(stock_edit_stale_receipt_!=stock_edit_receipt_){stock_edit_stale_receipt_=stock_edit_receipt_;stock_edit_stale_since_=now;}
+ return now-stock_edit_stale_since_>=stock_edit_stale_ms_;
+}
+inline void Runtime::abandon_stock_edit(const std::string&message){
+ // Keep the outcome unknown, cancel any deferred Load, and require a new
+ // review instead of blocking maintenance or polling forever.
+ stock_edit_operation_["state"]="unknown";stock_edit_operation_["message"]=message;
+ stock_edit_operation_["load_after_save"]=false;stock_edit_operation_["preload_after_save"]=false;
+ stock_edit_receipt_.clear();stock_ace_edit_=false;
+ stock_identity_.cancel();stock_picker_.close();text_keyboard_.close();
+ stock_filament_.ace_controls().identity_pending(false);
+ stock_filament_.ace_controls().discard_drafts();stock_filament_.message(message);
+}
 inline void Runtime::update_stock_edit(const Json&snapshot){
  if(!snapshot.value("fresh",false))return;
+ // Copy the status only while a receipt is tracked: this runs every GUI
+ // step while a result is awaited.
+ const bool reconcile=stock_ace_edit_&&!stock_edit_receipt_.empty();
  Json reconciled;
- if(stock_ace_edit_){reconciled=snapshot;reconcile_operation(reconciled,channel_.latest(),stock_edit_operation_);}
- const auto&data=stock_ace_edit_?reconciled:snapshot;
+ if(reconcile){reconciled=snapshot;reconcile_operation(reconciled,channel_.latest(),stock_edit_operation_);}
+ const auto&data=reconcile?reconciled:snapshot;
  // A settings receipt belongs to one backend session. After a restart or
  // ownership change it cannot authorize readback or a deferred Load, and must
  // not keep unrelated maintenance blocked forever. Preserve the unknown
@@ -334,8 +352,15 @@ inline void Runtime::update_stock_edit(const Json&snapshot){
   stock_filament_.colour_tints(tints);
  }
  if(stock_edit_receipt_.empty())return;
- auto receipts=data.value("receipts",Json::object());if(!receipts.contains(stock_edit_receipt_))return;
- const auto&r=receipts.at(stock_edit_receipt_);auto state=r.value("state","");
+ const auto receipts=data.find("receipts");
+ if(receipts==data.end()||!receipts->is_object()||!receipts->contains(stock_edit_receipt_)){
+  // A result that never shows up (restart, newer request) stops tracking
+  // once nothing is running, as tool receipts do.
+  if(!machine_busy(data)&&stock_edit_stale())
+   abandon_stock_edit("The filament settings were not confirmed. Check them and save again if needed.");
+  return;
+ }
+ const auto&r=receipts->at(stock_edit_receipt_);auto state=r.value("state","");
  if(stock_ace_edit_){
   const auto&draft=stock_edit_operation_.at("arguments").at("draft");
   if(stock_edit_operation_.value("action","")=="remove_unit"){
@@ -377,7 +402,13 @@ inline void Runtime::update_stock_edit(const Json&snapshot){
    // edit waits for its readback.
    if(!matched.is_object()&&(stock_edit_operation_.value("load_after_save",false)||stock_edit_operation_.value("preload_after_save",false)))
     for(const auto&source:data.value("sources",Json::array()))if(source.value("id","")==draft.value("id",""))matched=source;
-   if(!matched.is_object())return;
+   if(!matched.is_object()){
+    // Delivered, but the published profile never matched the draft (for
+    // example a value normalised differently). Stop waiting after a bound.
+    if(stock_edit_stale())
+     abandon_stock_edit("The filament settings were saved but read back differently. Check them.");
+    return;
+   }
    stock_filament_.ace_controls().identity_pending(false);
    stock_filament_.ace_controls().colour_saved(data,matched);
    if(stock_edit_operation_.value("preload_after_save",false)){stock_edit_operation_["preload_after_save"]=false;preload_saved_=stock_edit_receipt_;}
@@ -398,12 +429,7 @@ inline void Runtime::update_stock_edit(const Json&snapshot){
    // Metadata readback can end without confirmation even when no physical
    // operation was dispatched. Keep the outcome unknown, cancel any deferred
    // Load, and require a new review instead of blocking all maintenance.
-   const std::string message="The filament settings were not confirmed. Check them and save again if needed.";
-   stock_edit_operation_["message"]=message;stock_edit_operation_["load_after_save"]=false;
-   stock_edit_receipt_.clear();stock_ace_edit_=false;
-   stock_identity_.cancel();stock_picker_.close();text_keyboard_.close();
-   stock_filament_.ace_controls().identity_pending(false);
-   stock_filament_.ace_controls().discard_drafts();stock_filament_.message(message);
+   abandon_stock_edit("The filament settings were not confirmed. Check them and save again if needed.");
    return;
   }
   if(state=="unknown")return; // An uncertain save must not be silently repeated.

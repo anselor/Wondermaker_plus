@@ -131,7 +131,7 @@ inline void Runtime::leave_stock_calibration(){
  if(stock_)stock_(guide?"guide_calibration_page":"auto_check_prepare_page");
  // stock_ calls the vendor page_to directly, so unified_page_to's
  // auto_check_prepare_page additions are made here.
- if(!guide){install_bed_level_entry();install_bed_temperature();}
+ if(!guide){install_tramming_row();install_bed_temperature();}
 }
 inline std::string Runtime::calibration_cancel_hold(const Json&data,bool allow_incomplete_retry){
  if(!data.value("maintenance_cancel_requested",false)
@@ -142,19 +142,6 @@ inline std::string Runtime::calibration_cancel_hold(const Json&data,bool allow_i
  if(cleanup.value("state","")=="incomplete"&&!allow_incomplete_retry)return "Calibration cleanup is incomplete. Inspect the printer before continuing setup.";
  return {};
 }
-inline void Runtime::install_bed_level_entry(){
- const auto data_view=stock_snapshot();const auto&data=*data_view;
- if(!mode_of(data).standalone()||data.value("bed_level",Json::object()).value("protocol",0)!=1)return;
- bed_level_panel_.dispatch=[this](const std::string&action){
-  if(action=="OPEN"){
-   auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
-   if(bed_level_panel_.create(surface::tab_pane(layer)))update_bed_level(*stock_snapshot());
-  }else if(action=="CLOSE"){if(!bed_level_running_)bed_level_panel_.dismiss();}
-  else if(action=="STOP"){request_calibration_cancel();update_bed_level(*stock_snapshot());}
-  else if(action=="MEASURE")start_bed_level();
- };
- bed_level_panel_.install_entry(stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr));
-}
 inline void Runtime::install_bed_temperature(){bed_temperature_.attach(*stock_snapshot());}
 inline void Runtime::refresh_bed_temperature(){bed_temperature_.refresh(*stock_snapshot());}
 // After a Maintenance START admission, before the vendor queues its worker.
@@ -163,58 +150,6 @@ inline void Runtime::bind_bed_temperature(){
  const int value=bed_temperature_.start_value(*stock_snapshot());
  std::lock_guard<std::mutex>lock(mutex_);
  calibration_binding_.bed_temperature=value;
-}
-inline void Runtime::start_bed_level(){
- const auto data_view=stock_snapshot();const auto&data=*data_view;
- if(bed_level_running_||!command_worker_||!command_http_||!calibration_cancel_worker_
-    ||!mode_of(data).standalone()
-    ||data.value("bed_level",Json::object()).value("protocol",0)!=1)return;
- if(!begin_stock_calibration()){request_maintenance_refusal();return;}
- {
-  std::lock_guard<std::mutex>lock(mutex_);
-  bed_level_binding_=calibration_binding_;calibration_queued_=true;
- }
- const auto binding=bed_level_binding_;
- const auto script="_WMP_BED_LEVEL SESSION="+binding.session+" REQUEST="+binding.request+" SEQUENCE=0";
- bed_level_delivery_.store(1);bed_level_running_=true;
- if(!command_worker_->submit(1,[this,script]{
-  try{
-   const auto reply=Json::parse(command_http_->post("/printer/gcode/script",Json{{"script",script}}.dump()));
-   bed_level_delivery_.store(reply.contains("error")?3:2);
-  }catch(...){bed_level_delivery_.store(4);}
- })){
-  stock_calibration_enqueue_failed();bed_level_delivery_.store(3);bed_level_running_=false;
- }
- update_bed_level(data);
-}
-inline void Runtime::update_bed_level(const Json&data){
- if(!bed_level_panel_.open()&&!bed_level_running_)return;
- const bool fresh=mode_of(data).live_standalone();
- auto result=data.value("bed_level",Json::object()).value("result",Json::object());
- const bool matched=fresh&&!bed_level_binding_.request.empty()
-  &&result.value("session","")==bed_level_binding_.session
-  &&result.value("request","")==bed_level_binding_.request;
- if(!matched)result=Json::object();
- const auto state=result.value("state","");
- const auto delivery=bed_level_delivery_.load();
- if(bed_level_running_){
-  const bool restarted=fresh&&data.value("calibration_session","")!=bed_level_binding_.session;
-  if(restarted||(delivery!=1&&matched&&(state=="complete"||state=="failed"||state=="stopped"))
-     ||(delivery==3&&!matched&&fresh)){
-   stock_calibration_enqueue_failed();bed_level_running_=false;
-   if(restarted)result["message"]="Klipper restarted. Measure again to get current readings.";
-   else if(!matched)result["message"]="The printer refused the bed-leveling request.";
-  }else{
-   bool cancel_requested=false;
-   {std::lock_guard<std::mutex>lock(mutex_);cancel_requested=calibration_cancel_requested_;}
-   if(cancel_requested)result["state"]="stopping";
-   else if(state!="measuring")result["state"]="preparing";
-   if(!fresh||delivery==4)result["message"]="Waiting for the printer to confirm the measurement.";
-  }
- }
- if(result.contains("error")&&result.value("message","").empty())result["message"]=result["error"];
- result["fresh"]=fresh;
- bed_level_panel_.update(result);
 }
 inline void Runtime::open_probe_editor(){
  auto*page=stock_function<void*(*)(void*)>(lv_disp_get_scr_act)(nullptr);

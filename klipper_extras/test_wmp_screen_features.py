@@ -609,3 +609,71 @@ def test_case_light_field_carries_the_attention_setting(cached_service, enabled,
     screen=MaterialScreen(m)
     assert publish(screen, 2.)['case_light']=={'enabled': True, 'policy_version': 2,
                                                'attention_enabled': enabled and usable}
+
+
+# WM-75 round 3: the observe tick runs every 0.5 s at idle and every 0.25 s
+# while anything is happening, so the screen stays snappy where it matters.
+
+def tick(screen, now):
+    screen._running = True
+    screen._files = None
+    return screen._tick(now) - now
+
+
+@pytest.fixture
+def screen(cached_service):
+    m, objects, values, plans = cached_service
+    s = MaterialScreen(m)
+    tick(s, 10.)
+    tick(s, 20.)                                    # past any start-up activity window
+    return s, m, objects, values
+
+
+def test_idle_tick_is_half_a_second(screen):
+    s, m, objects, values = screen
+    assert tick(s, 30.) == pytest.approx(.5)
+
+
+@pytest.mark.parametrize('change', ['filament', 'toolhead', 'printing', 'paused', 'door', 'preload', 'attention'])
+def test_activity_keeps_the_quarter_second_tick(screen, change):
+    from types import SimpleNamespace
+    s, m, objects, values = screen
+    if change == 'filament':
+        m.filament_operation = {'state': 'running', 'head': 'h2'}
+    elif change == 'toolhead':
+        m.toolhead_operation = {'state': 'pending'}
+    elif change in ('printing', 'paused'):
+        read = s._object
+        s._object = lambda name, now: (dict(read(name, now), state=change) if name == 'print_stats'
+                                       else read(name, now))
+    elif change == 'door':
+        objects['gcode_button Door_button1'] = SimpleNamespace(get_status=lambda now=None: {'state': 'RELEASED'})
+    elif change == 'preload':
+        m._preload = SimpleNamespace(status=lambda: {'enabled': True, 'protocol': 1, 'revision': 1, 'holding': True,
+                                                     'heads': [], 'load': {'state': 'idle'}})
+    elif change == 'attention':
+        objects['wmp_attention'] = SimpleNamespace(get_status=lambda now: {'active': True, 'owners': ['pause'],
+                                                                         'waits': ['pause'], 'shake': True})
+    assert tick(s, 30.) == pytest.approx(.25)
+
+
+def test_a_sensor_edge_or_a_command_keeps_it_fast_for_two_seconds(screen):
+    s, m, objects, values = screen
+    values['filament_switch_sensor filament2']['filament_detected'] = (
+        not values['filament_switch_sensor filament2']['filament_detected'])
+    assert tick(s, 30.) == pytest.approx(.25)
+    assert tick(s, 31.9) == pytest.approx(.25)
+    assert tick(s, 32.1) == pytest.approx(.5)
+    m._command_generation = getattr(m, '_command_generation', 0) + 1
+    assert tick(s, 40.) == pytest.approx(.25)
+    assert tick(s, 42.1) == pytest.approx(.5)
+
+
+def test_cached_misses_are_counted_by_name(screen):
+    s, m, objects, values = screen
+    before = dict(s.memo_misses)
+    tick(s, 30.)
+    assert sum(s.memo_misses.values()) == sum(before.values())     # an idle tick hits every cache
+    m._command_generation = getattr(m, '_command_generation', 0) + 1
+    tick(s, 31.)
+    assert sum(s.memo_misses.values()) > sum(before.values())

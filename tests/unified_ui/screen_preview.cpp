@@ -17,6 +17,7 @@
 #include "native/stock_probe_editor.hpp"
 #include "native/projection.hpp"
 #include "native/stock_bed_level.hpp"
+#include "native/stock_tramming_row.hpp"
 #include "native/stock_bed_temperature.hpp"
 #include "native/solid_colour_picker.hpp"
 #include "native/openace_activity.hpp"
@@ -237,7 +238,7 @@ Json bed_level(){
   {{"corner",0},{"reference",true},{"repeatability",0.012}},{{"corner",1},{"turns","00:00"},{"repeatability",0.0}},
   {{"corner",2},{"direction","CW"},{"turns","00:15"},{"repeatability",0.031}},{{"corner",3},{"direction","CCW"},{"turns","00:08"}}});
  view.update({{"state","complete"},{"fresh",true},{"rows",rows}});
- auto result=capture("bed-level","Assisted bed leveling (result)",pane_scenario,
+ auto result=capture("bed-level","Bed tramming (result)",pane_scenario,
   pane_note+"Production: StockBedLevel on the system layer's tab pane (native_lifecycle_home.hpp result rows).");
  view.dismiss();reset();return result;
 }
@@ -249,7 +250,6 @@ Json bed_level(){
 Json maintenance_bed_temperature(){
  auto*page=frame(2);auto*panel=box(page,90,110,695,357,panel_bg,6);
  text(panel,"MAINTENANCE",16,8,200,28,MyriadPro_Bold_24,white,1);
- auto*bed=box(panel,695-392,0,138,40);bed->kind="button";text(bed,"BED LEVEL",0,8,138,25,MyriadPro_Bold_20);
  auto*back=box(panel,695-246,0,110,40,tile_bg,4);back->kind="button";text(back,"BACK",0,8,110,25,MyriadPro_Bold_20);
  auto*start=box(panel,695-126,0,120,40,tab_selected,4);start->kind="button";text(start,"START",0,8,120,25,MyriadPro_Bold_20);
  auto*list=box(panel,1,41,693,314);
@@ -264,11 +264,13 @@ Json maintenance_bed_temperature(){
   box(row,20,73,650,1,0xff707070U);
  }
  fake::vendor_selected[0]=1;
+ // Production: Bed Tramming above the stock rows, which move down one row.
+ StockTrammingRow tramming;tramming.install();
  // Klipper publishes the G29 limit (stock heater_bed max_temp 120 - 5).
  StockBedTemperature field;field.attach(Json{{"bed_temperature_max",115}});
  auto result=capture("maintenance-bed-temperature","Maintenance: Bed Leveling with bed temperature",pane_scenario,
   pane_note+"Production: StockBedTemperature (TempField::stepper through ControlSet) in the stock Bed Leveling row; "
-  "bed_temperature_max 115 published; START sends G29 BED=<value>. Stand-in: the stock Maintenance page frame, rows and texts.");
+  "bed_temperature_max 115 published; START sends G29 BED=<value>. StockTrammingRow adds Bed Tramming as the first row. Stand-in: the stock Maintenance page frame, rows and texts.");
  fake::vendor_selected[0]=0;for(auto&row:fake::vendor_rows)row=nullptr;reset();return result;
 }
 // Print dialog: the stock file preview page (draw_preview) with the

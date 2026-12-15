@@ -124,7 +124,7 @@ class MaterialSettings:
                 values["apply_error"] = self._nozzle_runtime.errors.get(heater, "")
                 values["live_update_supported"] = self._nozzle_runtime.status_supported(heater, fresh=detailed)
                 values["restart_required"] = not values["live_update_supported"] and abs(active - values["diameter"]) > 0.000001
-            problem = self.material._nozzle_edit_problem(now, ace_status_cache={})
+            problem = self._nozzle_status_problem(now)
             result.update(nozzle_settings_protocol=1, nozzles=heads, nozzle_revision=revision, nozzle_edit_ready=not problem, nozzle_edit_reason=problem)
         except (OSError, ValueError, KeyError, AttributeError, TypeError) as error:
             result["nozzle_error"] = str(error)
@@ -231,6 +231,20 @@ class MaterialSettings:
 
 
     def _idle_for_filament_settings(self, now, allow_invalid_recovery=False, filament_request=None):
+        """Inside one status publication the answer (and its refusal text) is
+        computed once per argument set (WM-75: several derivations ask per
+        tick); command admission outside a publication is always fresh."""
+        cache = getattr(self.material, '_status_observation_cache', None)
+        if cache is None:
+            return self._compute_idle_for_filament_settings(now, allow_invalid_recovery, filament_request)
+        key = ('_idle_for_filament_settings', now, allow_invalid_recovery, filament_request)
+        if key not in cache:
+            result = self._compute_idle_for_filament_settings(now, allow_invalid_recovery, filament_request)
+            cache[key] = (result, getattr(self, '_idle_settings_refusal', ''))
+        result, self._idle_settings_refusal = cache[key]
+        return result
+
+    def _compute_idle_for_filament_settings(self, now, allow_invalid_recovery=False, filament_request=None):
         # Availability callers stay silent; command boundaries append this
         # bounded observation when the same admission check refuses a request.
         self._idle_settings_refusal = ''
@@ -472,7 +486,28 @@ class MaterialSettings:
 
 
 
-    def _nozzle_edit_problem(self, now, ace_status_cache=None):
+    def _nozzle_status_problem(self, now):
+        """The nozzle edit check for status. The openACE idle read is reused
+        while openace_ui serves the same revision of the same session from
+        the same host (WM-75: about 1.9 ms per status call on the board); the
+        idle and operation checks stay live. Commands call
+        _nozzle_edit_problem directly and always read openACE."""
+        printer = self.material.printer
+        host, ui = printer.lookup_object("openace", None), printer.lookup_object("openace_ui", None)
+        if host is None or ui is None:
+            return self._nozzle_edit_problem(now, ace_status_cache={})
+        problem = self._nozzle_edit_problem(now, ace_status_cache={}, openace=False)
+        if problem:
+            return problem
+        ui_status = ui.get_status(now)
+        key = (ui_status.get("session"), ui_status.get("revision"))
+        cached = getattr(self, "_nozzle_openace_problem", None)
+        if cached is None or cached[0] is not host or cached[1] != key or key[1] is None:
+            cached = self._nozzle_openace_problem = (host, key, self._nozzle_edit_problem(now, ace_status_cache={}))
+        return cached[2]
+
+
+    def _nozzle_edit_problem(self, now, ace_status_cache=None, openace=True):
         if self.material.printer.lookup_object("AFC", None) is not None:
             return "Nozzle editing is unavailable with this filament manager"
         if not self.material._idle_for_filament_settings(now):
@@ -484,7 +519,7 @@ class MaterialSettings:
                 return "Wait for the current operation before editing the nozzle"
         if getattr(getattr(self.material, '_extruder_service', None), 'journal_error', ''):
             return "Resolve the extrusion journal before editing the nozzle"
-        if self.material.printer.lookup_object('openace', None) is not None:
+        if openace and self.material.printer.lookup_object('openace', None) is not None:
             try:
                 if ace_status_cache is not None and 'status' not in ace_status_cache:
                     compact = openace_screen_context(self.material.printer, idle_status=True)

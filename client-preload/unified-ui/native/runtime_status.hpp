@@ -5,12 +5,16 @@
 namespace wmp_ui { namespace native {
 inline void Runtime::worker_step(std::int64_t now)noexcept {
  auto&diagnostics=wmp_openace::screen_diagnostics();int poll_stage=0;const auto poll_started=ui_.now_ms();
+ // WM-76 timing only: whole poll, query, decode+projection, delivery.
+ std::uint64_t perf_poll_at=0,perf_mark=0;
+ struct PollTime{std::uint64_t&at;~PollTime(){if(at)perf_add(Perf::worker_poll,perf_now_us()-at);}}poll_time{perf_poll_at};
  try {
   const bool material_visible=filament_details_needed_.load();
   const bool ace_details=material_visible||preview_details_needed_.load();
   channel_.set_management_open(ace_details);
   if(!(feed_&&MoonrakerStatusFeed::supported(objects_))&&now-last_poll_<(idle_poll_&&!filament_details_needed_.load()?1000:700))return;
   last_poll_=now;poll_stage=1;diagnostics.status_polls.fetch_add(1);
+  perf_poll_at=perf_now_us();perf_mark=perf_poll_at;
   // Object discovery is configuration, not live telemetry. Refresh after
   // schema/ownership changes; retry discovery periodically until a ready
   // helper session binds the configuration. Never renew status here.
@@ -167,7 +171,9 @@ inline void Runtime::worker_step(std::int64_t now)noexcept {
   if(std::find(objects.begin(),objects.end(),"wmp_recovery")!=objects.end())query+="&wmp_recovery";
   if(present)query+="&"+std::string(compact_ace?OpenAceScreenPoll::query():openace_status_query());
   poll_stage=2;const auto query_at=ui_.now_ms();
+  perf_mark=perf_now_us();
   auto body=http_.get(query);received_at=ui_.now_ms();
+  perf_add(Perf::worker_query,perf_now_us()-perf_mark);perf_mark=perf_now_us();
   const auto query_ms=received_at-query_at;if(query_ms>diagnostics.status_query_max_ms.load())diagnostics.status_query_max_ms.store(query_ms);
   poll_stage=3;if(!wmp_openace::ScreenModel::acceptable_payload(body))throw std::runtime_error("Status exceeds bounded reply limit");
   status=Json::parse(body).at("result").at("status");
@@ -329,10 +335,14 @@ inline void Runtime::worker_step(std::int64_t now)noexcept {
     const auto heater=id=="h0"?"extruder":"extruder"+id.substr(1);
     if(project_head_heat(head,status.at(heater)))display_changed=true;
    }
-  }else normalized=project(status,ace,present,"wm-screen-process");
+  }else{
+   // WM-76: full projections only (worker_project also counts heater-only passes).
+   const auto full_at=perf_now_us();normalized=project(status,ace,present,"wm-screen-process");perf_add(Perf::worker_full,perf_now_us()-full_at);
+  }
   if(subscribed&&!feed_->view().fresh(ui_.now_ms()))throw std::runtime_error("Screen observation expired during enrichment");
   if(!incremental||!worker_.renew_delivery(present,received_at))worker_.observe_status(status,received_at);
   poll_stage=4;
+  if(perf_mark)perf_add(Perf::worker_project,perf_now_us()-perf_mark);
   if(!selected.empty()&&!incremental){
    std::lock_guard<std::mutex>metadata_lock(mutex_);
    const bool cached=selected==metadata_path_&&generation==metadata_generation_;
@@ -378,7 +388,8 @@ inline void Runtime::worker_step(std::int64_t now)noexcept {
    status_.received(received_at);
   }
   diagnostics.status_received_at.store(received_at);
-  poll_stage=5;worker_.deliver(received_at);
+  poll_stage=5;perf_mark=perf_now_us();worker_.deliver(received_at);
+  perf_add(Perf::worker_deliver,perf_now_us()-perf_mark);
   poll_stage=6;
   if(manual_worker_)manual_worker_->notify();
   if(command_worker_)command_worker_->submit(0,[this]{if(!manual_worker_)standalone_.deliver(*command_http_);filament_settings_.deliver(*command_http_);});

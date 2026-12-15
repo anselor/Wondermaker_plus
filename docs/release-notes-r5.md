@@ -144,6 +144,13 @@ These correct behaviour that shipped in R5.
 
 ## Bed and calibration
 
+- **Homing check:** after X homes, the Y check measures how far Y moved. If Y
+  shifted by more than 1 mm (a sign that X ran into the frame and the motors
+  skipped), the printer says "Y moved N mm during X homing; homing X again.",
+  homes X again and repeats the check once. A second shift stops homing with a
+  message to check that nothing blocks the carriage or belts. Every X homing
+  move logs how far it ran past the switch in `klippy.log`, with a warning above
+  1 mm.
 - **Bed mesh at print start:** the print option is labelled **Adaptive mesh**.
   - On: the printer measures only the area the print covers, taken from the
     file's object outlines or the slicer's mesh bounds.
@@ -184,8 +191,21 @@ These correct behaviour that shipped in R5.
 - A calibration stopped while homing reads "Calibration stopped. Home the axes
   before the next run."
 - Nozzle offset calibration scrubs at `wipe_position`.
-- Assisted bed leveling and the side-probing height are shown in Maintenance and
-  offset calibration.
+- Bed tramming is the first item in the Maintenance calibration list and runs
+  first when selected with others. It starts with nozzle cleaning, then probes
+  the four screw corners. A corner whose three probes disagree is probed again
+  in place, up to three sets; a corner that never agrees shows "Inconsistent
+  readings" and the other corners still show their turns. Each turn is shown
+  as a fraction of a turn with degrees and a direction arrow (clockwise lowers
+  the bed). Turns under 30 degrees show "No adjustment". When a screw needs
+  turning, the bed lowers 50 mm and the head moves to the bed centre so the
+  plate can be removed. It runs with openACE installed too, and refuses while
+  an openACE operation is running. The side-probing
+  height is shown in offset calibration.
+- With openACE installed, a Maintenance bed mesh is saved per bed temperature,
+  vibration and PID results save right away, and the screen's Home buttons
+  (and a console `G28`) use the WM+ homing panel with STOP. Each refuses
+  while an openACE operation is running.
 
 ## Screen and printing
 
@@ -194,6 +214,21 @@ These correct behaviour that shipped in R5.
   internal error to `printer_data/logs/wmp-screen.log` (kept to about 256 KB,
   with one older copy as `wmp-screen.log.1`). Include that file with
   `klippy.log` when reporting a screen problem.
+- Lower background load: WM+'s status work on the printer takes about half the
+  time it did when the printer is idle, and the screen no longer re-reads the
+  whole printer status on every refresh. The screen also writes a timing line
+  to `wmp-screen.log` once a minute and a line for any refresh slower than
+  100 ms. While printing, the attention light and LED alerts can start up to
+  1 second after the printer starts waiting (0.5 seconds otherwise).
+- The print file scan at print start pauses every few milliseconds so it never
+  holds up homing.
+- A filament settings save that the screen could not confirm no longer stays
+  pending forever. After 10 seconds with nothing running, the screen reports
+  it as not confirmed and asks you to check and save again. Before, such a save
+  kept the screen busy (most of one CPU core, even when idle) and could block
+  auto pre-load and the pause prompt.
+- `_WMP_STATUS_COST [COUNT=20] [PROFILE=1]` times the WM+ status objects from
+  the console without changing anything, for performance reports.
 - After a print ends or is cancelled, the motors stay locked so the next action
   needs no re-homing; they turn off with the heaters when the printer has been
   idle for 10 minutes (not during a pause).

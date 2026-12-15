@@ -8,10 +8,10 @@ import uuid
 
 try:
     from .wmp_persistence import atomic_write
-    from .wmp_observation import _status_observation
+    from .wmp_observation import _status_observation, borrow_observation, copy_status
 except ImportError:
     from wmp_persistence import atomic_write
-    from wmp_observation import _status_observation
+    from wmp_observation import _status_observation, borrow_observation, copy_status
 
 class FilamentState:
     def __init__(self, material):
@@ -364,7 +364,8 @@ class FilamentState:
         profiles = {}
         if include_identity:
             try:
-                profiles, _ = self.material._profiles()
+                # Read-only: each head below copies only its own identity (WM-75).
+                profiles, _ = borrow_observation(self.material._material_settings()._profiles)
             except (ValueError, OSError):
                 pass
         result = {}
@@ -379,7 +380,7 @@ class FilamentState:
             if type(detected) is bool:
                 record["state"] = "loaded" if detected else "empty"
                 if detected:
-                    record.update(source="external:" + key, identity=dict(profiles.get(key, {})))
+                    record.update(source="external:" + key, identity=copy_status(profiles.get(key, {})))
             result[key] = record
         return result
 

@@ -12,8 +12,10 @@ from contextlib import nullcontext
 
 try:
     from .wmp_config_save import check_probe_offset
+    from .wmp_openace_adapter import foreign_motion_owner, openace_local_owner
 except ImportError:
     from wmp_config_save import check_probe_offset
+    from wmp_openace_adapter import foreign_motion_owner, openace_local_owner
 
 
 class Checkpoints:
@@ -21,8 +23,7 @@ class Checkpoints:
         self.calibration = calibration
 
     def stage(self, command, attempt):
-        if attempt is None or any(self.calibration.printer.lookup_object(owner, None) is not None
-                                  for owner in ('openace', 'AFC')):
+        if attempt is None or foreign_motion_owner(self.calibration.printer):
             return nullcontext()  # External owners retain their original persistence policy.
         mesh = re.fullmatch(r'G29(?: BED=([0-9]{2,3}))?', command)
         if mesh is not None:
@@ -83,8 +84,11 @@ class Stage:
     def _authority(self):
         # Only a stopped printer or another filament manager stops the save.
         if (self.printer.is_shutdown() or getattr(self.printer, 'quick_stop_flag', False)
-                or any(self.printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC'))):
+                or foreign_motion_owner(self.printer)):
             raise self.gcode.error('Calibration result was not saved: the printer was stopped')
+        ace = openace_local_owner(self.printer)
+        if ace is not None and (ace.operation is not None or ace.job_active):
+            raise self.gcode.error('Calibration result was not saved: wait for the openACE operation to finish')
 
     def _owned(self):
         return (self.tracker.current_actor() is self.actor

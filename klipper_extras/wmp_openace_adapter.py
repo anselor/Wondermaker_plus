@@ -17,6 +17,13 @@ def openace_local_owner(printer):
     return None
 
 
+def foreign_motion_owner(printer):
+    """AFC, or an openACE that is not the local rebuild, owns motion and saves."""
+    return (printer.lookup_object('AFC', None) is not None
+            or (printer.lookup_object('openace', None) is not None
+                and openace_local_owner(printer) is None))
+
+
 def openace_status(printer, eventtime=None, *, publication=False, read_only=False):
     """Reuse public telemetry only in an explicitly opted-in WM publication.
 
@@ -394,12 +401,20 @@ class OpenAceAdapter:
 
     @property
     def filament_services_available(self):
+        # Checked once per openACE host: on every status call the failing
+        # package import alone cost about 1.5 ms on the board (WM-75).
+        host = self.printer.lookup_object('openace', None)
+        cached = getattr(self, '_filament_services_checked', None)
+        if cached is not None and cached[0] is host:
+            return cached[1]
         try:
             from openace.interfaces.filament_service import FilamentServicePlan, FilamentServiceResult
             self._filament_api()
-            return callable(FilamentServicePlan) and callable(FilamentServiceResult)
+            available = callable(FilamentServicePlan) and callable(FilamentServiceResult)
         except (ImportError, ValueError):
-            return False
+            available = False
+        self._filament_services_checked = (host, available)
+        return available
 
     def _check_filament_api(self, binding):
         """Kept for callers; the live owner is used as found."""

@@ -41,12 +41,20 @@ public:
  std::string take_notice(){std::string out;out.swap(notice_);return out;}
 
  // A fresh status publication. Returns the heads newly held since the last.
+ // Observations so far, and whether a status copy is held (tests, WM-76).
+ unsigned observed()const{return observed_;}
+ bool holds_status()const{return !data_.empty();}
  std::vector<std::string> observe(const Json&data){
-  data_=data;
+  ++observed_;
+  // The status copy feeds a load's progress, result and Stop only: copied
+  // while one is under way or a page is open, before follow_load uses it.
+  const bool needed=tracking_||result_pending_||open();
+  if(needed)data_=data;
   auto s=preload_status(data);
   std::vector<std::string> fresh;
   if(!s.on){
    const bool was=status_.on;status_=s;held_.clear();releasing_.clear();tracking_=seen_running_=result_pending_=false;
+   data_=Json::object();
    if(was&&open())close();
    return fresh;
   }
@@ -57,6 +65,7 @@ public:
   status_=std::move(s);
   follow_load(previous);
   if(mode_==Mode::pages)keep_page();
+  if(tracking_||result_pending_||open()){if(!needed)data_=data;}else data_=Json::object();
   return fresh;
  }
 
@@ -166,7 +175,7 @@ public:
  void*action(const std::string&id)const{return view_.action(id);}
 
 private:
- PreloadStatus status_;Json data_=Json::object();
+ PreloadStatus status_;Json data_=Json::object();unsigned observed_=0;
  Mode mode_=Mode::closed;std::string current_,refusal_,notice_,result_text_;
  std::set<std::string> held_;std::map<std::string,std::string> releasing_;
  bool tracking_=false,seen_running_=false,result_pending_=false,stop_sent_=false,held_sent_=false,stop_wanted_=false;

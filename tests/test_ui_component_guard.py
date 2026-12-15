@@ -22,6 +22,7 @@ PENDING = {
     'stock_brand_controls.hpp',  # vendor adapter: adds a brand dropdown inside each vendor filament card, in the vendor styles
     'stock_filament_native.hpp',  # vendor adapter: adopts the vendor filament page; FINISH and its notice go into the vendor content panel
     'stock_printed_blob.hpp',  # vendor adapter: adds the blob illustration into the vendor removal popup's instruction row
+    'stock_tramming_row.hpp',  # vendor adapter: adds the Bed Tramming row into the vendor Maintenance list, in the vendor row styles
     'stock_usb_preview.hpp',  # vendor adapter: adopts the vendor preview page; its message label goes into the vendor source panel
 }
 

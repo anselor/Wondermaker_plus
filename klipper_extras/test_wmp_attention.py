@@ -635,3 +635,12 @@ def test_modules_import_as_a_package_the_way_klippy_loads_extras(tmp_path, modul
              'assert getattr(m, "wmp_attention", m).status_of' % (str(tmp_path), module))
     result = subprocess.run([sys.executable, '-I', '-c', check], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr[-2000:]
+
+
+def test_the_tick_slows_to_one_second_while_printing(world):
+    """WM-75: half the status reads while printing; a pause returns to 0.5 s."""
+    assert world.attention._tick(world.reactor.now) == pytest.approx(world.reactor.now + .5)
+    world.stats['state'] = 'printing'
+    assert world.attention._tick(world.reactor.now) == pytest.approx(world.reactor.now + 1.)
+    world.stats['state'] = 'paused'
+    assert world.attention._tick(world.reactor.now) == pytest.approx(world.reactor.now + .5)

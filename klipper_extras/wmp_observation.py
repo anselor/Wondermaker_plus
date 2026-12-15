@@ -48,3 +48,21 @@ def _status_observation(method):
         return copy_status(cache[key])
     return observe
 
+
+
+def borrow_observation(bound_method, *args, **kwargs):
+    """The shared observation itself, not a copy, for a caller that only
+    embeds it in a status it hands out read-only (WM-75: copies were the
+    largest cost of a wm_material status call on the board). Other callers
+    of the same observation still get their own copies. Outside a
+    publication it is a plain call."""
+    owner_self = getattr(bound_method, '__self__', None)
+    owner = getattr(owner_self, 'material', owner_self)
+    cache = getattr(owner, '_status_observation_cache', None)
+    method = getattr(getattr(bound_method, '__func__', None), '__wrapped__', None)
+    if owner_self is None or cache is None or method is None:
+        return bound_method(*args, **kwargs)
+    key = (method.__name__, args, tuple(sorted(kwargs.items())))
+    if key not in cache:
+        cache[key] = method(owner_self, *args, **kwargs)
+    return cache[key]

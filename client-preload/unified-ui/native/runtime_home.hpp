@@ -13,7 +13,7 @@ inline bool Runtime::begin_home(unsigned action){
  if(action<10||action>14)return false;
  if(home_active_)return refuse("Finish the current homing screen before another request.");
  const auto data_view=stock_snapshot();const auto&data=*data_view;
- if(!command_worker_||!command_http_||!calibration_cancel_worker_||!mode_of(data).standalone()
+ if(!command_worker_||!command_http_||!calibration_cancel_worker_||!mode_of(data).controlled()
     ||data.value("homing_operation_protocol",0)!=1||data.value("calibration_cancel_protocol",0)!=2)return refuse("Cancellable homing is unavailable. Check the WM+ backend and connection.");
  if(!begin_stock_calibration()){request_maintenance_refusal();return false;}
  auto*layer=stock_function<void*(*)(void*)>(lv_disp_get_layer_sys)(nullptr);
@@ -45,7 +45,7 @@ inline std::string Runtime::home_control_filament_type(int extruder){
 inline void Runtime::update_home(const Json&data){
  if(update_platform_stall(data))return;
  const auto attempt=data.value("calibration_attempt",Json::object());
- const bool observed_home=calibration_cancel_worker_&&mode_of(data).live_standalone()
+ const bool observed_home=calibration_cancel_worker_&&mode_of(data).live_controlled()
    &&data.value("homing_raw_protocol",0)==1&&data.value("calibration_cancel_protocol",0)==2
    &&attempt.value("operation","")=="home"&&attempt.value("state","")=="pending";
  if(observed_home){

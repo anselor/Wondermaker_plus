@@ -8,9 +8,11 @@ import re
 try:
     from .wmp_openace_adapter import OpenAceAdapter
     from .wmp_request_store import write_json
+    from .wmp_observation import copy_status
 except ImportError:
     from wmp_openace_adapter import OpenAceAdapter
     from wmp_request_store import write_json
+    from wmp_observation import copy_status
 
 
 class ToolMapService:
@@ -157,7 +159,7 @@ class ToolMapService:
                     tool_map_available=self.ace.tool_maps_available and not unresolved,
                     slot_assignment_available=self.ace.slot_assignments_available and not unresolved,
                     atomic_adoption_available=self.ace.unit_adoption_available and not unresolved,
-                    tool_map_operation=copy.deepcopy(self.result))
+                    tool_map_operation=copy_status(self.result))  # JSON record; read 4x/s (WM-75)
 
     def submit(self, session, request_id, request):
         key = self._key(session, request_id)

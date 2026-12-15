@@ -27,6 +27,8 @@ def test_idle_sensor_filament_with_no_profile_reads_loaded_unknown_material(fila
     obj, sensor, _ = filament_check
     obj._set_filament_loaded('h2', False)
     monkeypatch.setattr(obj, '_profiles', lambda: ({}, 'r'))
+    # Presence reads the settings component directly (WM-75 borrowed read).
+    monkeypatch.setattr(obj._material_settings(), '_profiles', lambda: ({}, 'r'))
     record = obj._loaded_filament_status(1.)['h2']
     assert record['state'] == 'loaded' and record['identity'] == {}
     assert record['identity_known'] is False

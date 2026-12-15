@@ -29,7 +29,8 @@ int async_success(void(*callback)(void*),void*data){async_data=data;async_callba
 int async_failure(void(*)(void*),void*){return 0;}
 struct Event;
 struct Callback {void(*fn)(void*);int code;void*data;};
-struct Node {std::string text,image,options;bool clip_corner=false;int radius=0;unsigned layout_updates=0;bool height_fixed=false;bool pending_layout=false,open=false,is_image=false,is_label=false;unsigned selected=0,state=0,zoom_factor=256,disable_writes=0;int text_alignment=0,label_long_mode=-1;std::uintptr_t font_address=0;std::uint32_t text_color=0,background_color=0;int opacity=255,background_opacity=255,border_width=0;std::vector<std::uintptr_t>styles;std::uint32_t tint[2]={0,0};unsigned tint_opa[2]={0,0};Node*parent=nullptr;std::vector<Node*>children;std::vector<Callback>callbacks;bool live=true;unsigned flags=0;int x=0,y=0,w=800,h=480,scroll=0,dir=0,inset_x=0,inset_y=0;unsigned line_point_count=0;std::uint32_t line_color=0;
+struct Node {std::string text,image,options;const void*source=nullptr; // last lv_img_set_src argument
+ bool clip_corner=false;int radius=0;unsigned layout_updates=0;bool height_fixed=false;bool pending_layout=false,open=false,is_image=false,is_label=false;unsigned selected=0,state=0,zoom_factor=256,disable_writes=0;int text_alignment=0,label_long_mode=-1;std::uintptr_t font_address=0;std::uint32_t text_color=0,background_color=0;int opacity=255,background_opacity=255,border_width=0;std::vector<std::uintptr_t>styles;std::uint32_t tint[2]={0,0};unsigned tint_opa[2]={0,0};Node*parent=nullptr;std::vector<Node*>children;std::vector<Callback>callbacks;bool live=true;unsigned flags=0;int x=0,y=0,w=800,h=480,scroll=0,dir=0,inset_x=0,inset_y=0;unsigned line_point_count=0;std::uint32_t line_color=0;
  // Read only by the preview renderer: widget kind, explicit width, per-state
  // background colours and line points.
  std::string kind;bool width_fixed=false;std::map<unsigned,std::uint32_t>backgrounds;std::vector<std::pair<int,int>>points;};
@@ -191,7 +192,7 @@ const void*image_source(void*p){return static_cast<Node*>(p)->image.c_str();}
 int image_type(const void*p){return p&&*static_cast<const char*>(p)?1:3;}
 bool decoder_fails=false;
 int image_info(const void*,void*header){if(decoder_fails)return 0;*static_cast<std::uint32_t*>(header)=(400U<<10)|(200U<<21);return 1;}
-void image_src(void*p,const void*path){static_cast<Node*>(p)->image=static_cast<const char*>(path);}
+void image_src(void*p,const void*path){static_cast<Node*>(p)->image=static_cast<const char*>(path);static_cast<Node*>(p)->source=path;}
 void image_button_src(void*p,int state,const void*left,const void*middle,const void*right){assert(state==0||state==1);assert(!left&&!right);image_src(p,middle);}
 void tint(void*p,std::uint32_t value,unsigned selector){assert(selector==0||selector==0x20);static_cast<Node*>(p)->tint[selector?1:0]=value;}
 void tint_opacity(void*p,unsigned char value,unsigned selector){assert(selector==0||selector==0x20);static_cast<Node*>(p)->tint_opa[selector?1:0]=value;}

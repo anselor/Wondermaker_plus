@@ -51,6 +51,7 @@ struct RuntimeReceiptTest {
  static std::string calibration_request(const Runtime&r){return r.calibration_binding_.request;}
  static bool identity_contains(const Json&observed,const Json&requested){return Runtime::identity_contains(observed,requested);}
  static void edit_receipt_set(Runtime&r,const std::string&id){r.stock_edit_receipt_=id;}
+ static const PreloadFlow&preload(const Runtime&r){return r.preload_;}
  static std::string source_difference(const Json&data,const Json&source){return Runtime::source_difference(data,source);}
  static void close_maintenance_notice(Runtime&r){r.maintenance_notice_.close();}
  static void reconcile(Runtime&r,Json&data,const std::shared_ptr<const wmp_openace::UiSnapshot>&snapshot,const Json&operation){r.reconcile_operation(data,snapshot,operation);}
@@ -360,6 +361,23 @@ static int subscription_replay(int port,const std::string&mode,const char* captu
    std::ifstream in(path);std::string text((std::istreambuf_iterator<char>(in)),std::istreambuf_iterator<char>());
    assert(text.find("WM+ exception in a widget event: boom")!=std::string::npos);}
   {std::ifstream old(path+".1");assert(old.good());std::ifstream in(path);std::string line;std::getline(in,line);assert(line.find("after rotation")!=std::string::npos);}
+  // WM-76 timing: a refresh over 100 ms writes its own line with the slowest
+  // gui_step lap; once a minute one line sums each section and starts over.
+  {std::remove(path.c_str());
+   auto&perf=screen_perf();perf.interval_start_us=0;
+   for(auto&c:perf.c){c.total_us=0;c.count=0;c.max_us=0;c.over50=0;}
+   {PerfLaps laps;laps.lap(Perf::home);}
+   perf.tick_slowest=Perf::openace;perf.tick_slowest_us=90000;
+   perf_refresh(150000,120000);
+   // Sections the status worker (running in this mode) never touches.
+   perf_add(Perf::previews,60000);perf_add(Perf::previews,1000);
+   perf.interval_start_us=perf_now_us()-61000000;perf_refresh(2000,1000);
+   std::ifstream in(path);std::string slow,minute;std::getline(in,slow);std::getline(in,minute);
+   assert(slow.find("WM+ slow screen refresh: 150 ms (stock 30 ms, gui_step 120 ms; slowest openace 90 ms)")!=std::string::npos);
+   assert(minute.find("WM+ screen time over 61 s:")!=std::string::npos&&minute.find(" gui_step=121/2/120/1")!=std::string::npos);
+   assert(minute.find(" stock=31/2/30/0")!=std::string::npos&&minute.find(" previews=61/2/60/1")!=std::string::npos&&minute.find(" home=0/1/0/0")!=std::string::npos);
+   assert(perf.c[unsigned(Perf::gui_step)].count.load()==0&&perf.tick_slowest==Perf::count);
+   perf_refresh(1000,500);std::ifstream again(path);std::string a,b,c;std::getline(again,a);std::getline(again,b);assert(!std::getline(again,c));}
   std::remove(path.c_str());std::remove((path+".1").c_str());::unsetenv("WMP_SCREEN_LOG");
   assert(!wmp_ui::screen_log_path());
  }
@@ -462,6 +480,7 @@ template<class Done>static bool test_wait(Done done){return test_wait(done,[]{st
 #include "native_lifecycle_overlays.hpp"
 #include "native_lifecycle_preview.hpp"
 #include "native_lifecycle_print_setup.hpp"
+#include "native_lifecycle_tramming.hpp"
 #include "native_lifecycle_home.hpp"
 #include "native_lifecycle_calibration.hpp"
 #include "native_lifecycle_recovery.hpp"

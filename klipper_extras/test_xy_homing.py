@@ -7,7 +7,7 @@ from wmp_xy_homing import XYHoming
 def rig():
     calls=[];position=[120.,90.,42.,7.];limits=[(-15,312),(-3,350),(0,305)]
     material=NS(_command_generation=1)
-    sensor={'stuck':False};travels=[3.4625,4.98,5.01]
+    sensor={'stuck':False};travels=[4.85,4.98,5.01]
     class Rail:
         def __init__(self,name,positive):self.name=name;self.positive=positive
         def get_name(self):return self.name
@@ -59,14 +59,14 @@ def test_stuck_sensor_stops_before_final_approach_and_invalidates_y(rig):
 
 @pytest.mark.parametrize('travel',[0.,.1,3.9,6.1,10.])
 def test_bad_contact_distance_stops_without_accepting_home(rig,travel):
-    rig.travels[:]=[3.4625,travel,5.]
+    rig.travels[:]=[4.85,travel,5.]
     with pytest.raises(ValueError,match='confirmation travelled|no valid movement'):execute(rig)
     assert len([c for c in rig.calls if c[0]=='tap'])==2
     assert rig.limits[1]==(1.,-1.)
 
 
 def test_disagreeing_contacts_are_not_accepted(rig):
-    rig.travels[:]=[3.4625,4.5,5.]
+    rig.travels[:]=[4.85,4.5,5.]
     with pytest.raises(ValueError,match='repeat contacts differ'):execute(rig)
     assert rig.limits[1]==(1.,-1.)
 
@@ -90,7 +90,7 @@ def test_logs_distinct_start_trigger_halt_without_changing_reference_or_motion(r
     with caplog.at_level('INFO'):execute(rig)
     records=[r for r in caplog.records if str(r.msg).startswith('Fixed-X Y home ')]
     assert len(records)==3 and len(reads)==6
-    for r,travel in zip(records,[3.4625,4.98,5.01]):
+    for r,travel in zip(records,[4.85,4.98,5.01]):
         x,tap,observed,delta,positions,trigger_y,halt_y=r.args
         assert x==298 and observed==pytest.approx(travel)
         assert positions['stepper_x']==dict(start=1000,trigger=1000-travel/.00625,halt=1000-travel/.00625-5,step_dist_mm=.00625)
@@ -298,3 +298,63 @@ def test_switch_still_triggered_before_a_repeat_keeps_the_existing_refusal(rig):
     rig.Move.homing_move=stuck_after
     with pytest.raises(ValueError,match='remained triggered'):execute(rig)
     assert len([c for c in rig.calls if c[0]=='tap'])==1 and rig.limits[1]==(1.,-1.)
+
+
+# WM-75 (2026-12-10): a first fixed-X tap far from 5 mm means Y moved between
+# the preliminary Y home and the check (steps lost during the X home).
+
+def test_shifted_first_tap_rehomes_x_and_repeats_the_taps(rig, caplog):
+    rig.travels[:] = [8.2125, 4.85, 4.98, 5.01]
+    with caplog.at_level('WARNING'):
+        execute(rig)
+    significant = [c[:2] for c in rig.calls if c[0] in ('home', 'tap')]
+    assert significant == [('home', 'Y'), ('home', 'X'), ('tap', 298.), ('home', 'X'),
+                           ('tap', 298.), ('tap', 298.), ('tap', 298.)]
+    assert any('Y moved 3.21 mm between the first Y home and the fixed-X check' in r.getMessage()
+               for r in caplog.records)
+    assert rig.position == [298., 0., 42., 7.] and rig.limits[1] == (-3, 350)
+
+
+def test_a_repeated_shift_fails_with_a_clear_message(rig):
+    rig.travels[:] = [8.2125, 7.9, 5., 5.]
+    with pytest.raises(ValueError, match='Y homing failed: Y moved 2.90 mm again after X was homed again'):
+        execute(rig)
+    assert [c[:2] for c in rig.calls if c[0] == 'home'] == [('home', 'Y'), ('home', 'X'), ('home', 'X')]
+    assert rig.limits[1] == (1., -1.)
+
+
+@pytest.mark.parametrize('travel', [4.0, 6.0, 4.85])
+def test_a_first_tap_within_a_millimetre_is_accepted(rig, travel):
+    rig.travels[:] = [travel, 4.98, 5.01]
+    execute(rig)
+    assert [c[1] for c in rig.calls if c[0] == 'home'] == ['Y', 'X']
+
+
+def x_move(over_a, over_b, name='x'):
+    return NS(stepper_positions=[
+        NS(stepper_name='stepper_x', endstop_name=name, start_pos=0, trig_pos=1000, halt_pos=1000 + over_a,
+           stepper=NS(get_step_dist=lambda: .00625)),
+        NS(stepper_name='stepper_y', endstop_name=name, start_pos=0, trig_pos=-1000, halt_pos=-1000 + over_b,
+           stepper=NS(get_step_dist=lambda: .00625))])
+
+
+def test_every_x_homing_move_logs_trigger_and_halt(rig, caplog):
+    with caplog.at_level('INFO'):
+        rig.helper.note_homing_move(x_move(40, 40))           # 0.25 mm past the trigger
+    records = [r for r in caplog.records if 'X homing move' in r.getMessage()]
+    assert len(records) == 1 and records[0].levelname == 'INFO'
+    assert 'overshoot 0.250 mm' in records[0].getMessage()
+
+
+def test_x_overshoot_above_a_millimetre_warns(rig, caplog):
+    with caplog.at_level('INFO'):
+        rig.helper.note_homing_move(x_move(240, 240))         # 1.5 mm
+    records = [r for r in caplog.records if 'X homing move' in r.getMessage()]
+    assert records[0].levelname == 'WARNING' and 'overshoot 1.500 mm' in records[0].getMessage()
+
+
+def test_other_homing_moves_are_not_logged_and_errors_never_escape(rig, caplog):
+    with caplog.at_level('INFO'):
+        rig.helper.note_homing_move(x_move(240, 240, name='y'))
+        rig.helper.note_homing_move(NS(stepper_positions=[NS(endstop_name='x')]))   # malformed
+    assert not [r for r in caplog.records if 'X homing move' in r.getMessage() and r.levelname != 'ERROR']

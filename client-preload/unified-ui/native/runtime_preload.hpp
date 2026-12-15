@@ -30,7 +30,9 @@ inline bool Runtime::open_preload(const std::string&head){
 inline void Runtime::update_preload(const Json&data,bool requested){
  auto&view=stock_filament_.ace_controls();
  if(data.value("fresh",false)){
-  const auto fresh=preload_.observe(data);
+  // Only a new status publication can change the preload heads; observing
+  // copies the status, so an unchanged tick skips it (WM-76: 4.5 ms a tick).
+  const auto fresh=gui_status_.changed()?preload_.observe(data):std::vector<std::string>();
   std::deque<std::pair<std::string,std::string>>replies;
   {std::lock_guard<std::mutex>lock(mutex_);replies.swap(preload_replies_);}
   for(const auto&reply:replies)preload_.refused(reply.first,reply.second);

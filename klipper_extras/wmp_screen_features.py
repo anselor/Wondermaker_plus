@@ -6,6 +6,7 @@ reads never call this observer. Storage/configuration and action reviews remain
 explicit demand reads. Physical sensors without an event API are sampled here;
 unchanged observations retain their previously published nested values.
 """
+import collections
 import copy
 import logging
 import math
@@ -38,7 +39,8 @@ MAINTENANCE = ('bed_clearance', 'bed_clearance_protocol', 'bed_raise_available',
                'calibration_checkpoint', 'calibration_save_result', 'calibration_attempt_protocol',
                'calibration_cancel_protocol', 'homing_operation_protocol',
                'homing_raw_protocol', 'calibration_checkpoint_protocol',
-               'calibration_attempt', 'nozzle_scrub', 'xy_probe_height', 'calibration_progress', 'nozzle_touch', 'identification')
+               'calibration_attempt', 'nozzle_scrub', 'xy_probe_height', 'calibration_progress', 'nozzle_touch', 'identification',
+               'bed_level')
 
 
 def schema():
@@ -66,11 +68,20 @@ def schema():
 
 class MaterialScreen:
     PERIOD = .25
+    # WM-75: at idle the observe tick runs every 0.5 s; anything happening
+    # (an operation, a print, preload, an alert, calibration, an open door, a
+    # sensor edge or a command in the last ACTIVE_S) keeps it at PERIOD.
+    IDLE_PERIOD = .5
+    ACTIVE_S = 2.
 
     def __init__(self, material):
         self.material, self.printer = material, material.printer
         self.reactor = self.printer.get_reactor()
         self._memo, self._files, self._timer = {}, None, None
+        self.memo_misses = collections.Counter()
+        self._active_until = 0.
+        self._activity_signature = None
+        self._fast = True
         self._running = False
         self._last_files = -1.
         self._empty_settle = None
@@ -160,6 +171,7 @@ class MaterialScreen:
         if previous is not None and previous[0] == key:
             return previous[1]
         # Copy input before a reader which may update its own observation state.
+        self.memo_misses[name] += 1
         frozen = copy.deepcopy(key)
         value = read()
         self._memo[name] = (frozen, value)
@@ -484,7 +496,26 @@ class MaterialScreen:
         changes['unload_hold'] = wmp_unload_hold.status_of(m)
         for index in (1, 2):
             changes['door_%d' % index] = self._object('gcode_button Door_button%d' % index, now).get('state')
+        self._fast = self._activity(now, changes, stats, pause)
         return changes
+
+    def _activity(self, now, changes, stats, pause):
+        """Whether the next tick comes after PERIOD (True) or IDLE_PERIOD."""
+        signature = (changes.get('command_generation'), changes.get('filament_request_sequence'),
+                     changes.get('toolhead_request_sequence'), changes.get('print_request_sequence'),
+                     tuple(sorted((key, row.get('state')) for key, row in (changes.get('filament_presence') or {}).items())))
+        if signature != self._activity_signature:
+            self._active_until = now + self.ACTIVE_S     # also right after start-up
+            self._activity_signature = signature
+        operations = (changes.get('filament_operation') or {}, changes.get('toolhead_operation') or {})
+        preload = changes.get('preload') or {}
+        return (now < self._active_until
+                or any(op.get('state') in ('pending', 'running') for op in operations)
+                or stats.get('state') in ('printing', 'paused') or pause.get('is_paused') is True
+                or preload.get('holding') or (preload.get('load') or {}).get('state') == 'running'
+                or (changes.get('attention') or {}).get('active') is True
+                or bool(changes.get('maintenance__calibration_active')) or bool(changes.get('maintenance__homing'))
+                or 'RELEASED' in (changes.get('door_1'), changes.get('door_2')))
 
     def _maintenance(self, now, toolhead, probe_position=None):
         recovery = self.printer.lookup_object('wmp_recovery', None)
@@ -538,4 +569,4 @@ class MaterialScreen:
             self.state.unavailable()
         finally:
             self.material._status_observation_cache = previous
-        return now + self.PERIOD
+        return now + (self.PERIOD if self._fast else self.IDLE_PERIOD)

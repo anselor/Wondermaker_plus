@@ -8,6 +8,11 @@ import logging
 import sys
 import uuid
 
+try:
+    from .wmp_openace_adapter import foreign_motion_owner, openace_local_owner
+except ImportError:
+    from wmp_openace_adapter import foreign_motion_owner, openace_local_owner
+
 
 class RawHoming:
     def __init__(self, calibration):
@@ -57,7 +62,9 @@ class RawHoming:
         printer = calibration.printer
         # Nested macro/manager homing keeps its original caller's ownership.
         # The recursive G28 inside homing_override also takes this path.
-        if (any(printer.lookup_object(owner, None) is not None for owner in ('openace', 'AFC'))
+        # openACE homes only inside its own operations; those pass through.
+        ace = openace_local_owner(printer)
+        if (foreign_motion_owner(printer) or (ace is not None and ace.operation is not None)
                 or not self._is_root_command(gcmd)):
             return self.original(gcmd)
         sd = printer.lookup_object('virtual_sdcard', None)

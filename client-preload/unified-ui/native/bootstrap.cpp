@@ -217,7 +217,9 @@ extern "C" __attribute__((noinline)) void unified_command_sender(std::string com
  forward_stock_command(caller,command);
 }
 #include "bootstrap_page_hooks.hpp"
-static void notify(void*)noexcept {navigation_tabs().refresh();auto*r=runtime.load(std::memory_order_acquire);if(r)r->gui_step();refresh_completed_popup();}
+// WM-76 timing only: the part of each vendor refresh spent in WM+.
+static std::uint64_t notify_us=0;
+static void notify(void*)noexcept {const auto started=wmp_ui::native::perf_now_us();navigation_tabs().refresh();auto*r=runtime.load(std::memory_order_acquire);if(r)r->gui_step();refresh_completed_popup();notify_us=wmp_ui::native::perf_now_us()-started;}
 static const RefreshBridge& bridge(){
  static const RefreshBridge value(reinterpret_cast<TimerCallback>(stock_refresh_entry),&notify,true);return value;
 }
@@ -225,8 +227,10 @@ extern "C" void screen_refresh_wrapper(void*timer)noexcept {
  static std::int64_t previous=-1;
  auto milliseconds=[]()->std::int64_t{timespec t{};return clock_gettime(CLOCK_MONOTONIC,&t)?-1:std::int64_t(t.tv_sec)*1000+t.tv_nsec/1000000;};
  const auto started=milliseconds();
+ const auto perf_started=wmp_ui::native::perf_now_us();notify_us=0;
  screen_diagnostics().refresh_calls.fetch_add(1,std::memory_order_relaxed);bridge().invoke(timer);
  record_gui_timing(previous,started,milliseconds());previous=started;
+ try{wmp_ui::native::perf_refresh(wmp_ui::native::perf_now_us()-perf_started,notify_us);}catch(...){}
 }
 extern "C" void*screen_timer_wrapper(TimerCallback requested,std::uint32_t period,void*data)noexcept {
  auto&d=screen_diagnostics();d.timer_calls.fetch_add(1,std::memory_order_relaxed);

@@ -136,3 +136,15 @@ def test_timer_failure_retires_pending_without_blocking_printer(rig):
     assert rig.runtime._tick(2.) == rig.reactor.NEVER
     assert rig.runtime.errors['extruder'] == 'mutex unavailable'
     assert not rig.runtime.pending and rig.extruder.nozzle_diameter == .4
+
+
+def test_active_settings_reads_through_without_copying_every_section(rig):
+    """WM-75 profile: copying all of configfile's settings twice per wm_material
+    status call cost about 1.2 ms on the board."""
+    settings = rig.config['settings']
+    rig.extruder.nozzle_diameter = .6
+    active = active_settings(rig.printer, settings)
+    assert active['extruder']['nozzle_diameter'] == .6
+    settings['gcode_macro late'] = {'gcode': 'G4'}
+    assert active.get('gcode_macro late') == {'gcode': 'G4'}      # a view, not a copy
+    assert settings['extruder'].get('nozzle_diameter') != .6 or 'nozzle_diameter' not in settings['extruder']

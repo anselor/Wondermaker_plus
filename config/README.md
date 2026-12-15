@@ -431,6 +431,7 @@ into any head, a screen tap (the screen posts `wmp/attention/ack`), or the wait
 ending. `_WMP_ATTENTION_ACK` does the same from the console. A wait still
 active 5 minutes after an ack alerts again; each ack restarts the 5 minutes.
 The ack only stops these signals; openACE's own attention record is unchanged.
+While a print runs, the waits are read every 1 s instead of every 0.5 s.
 `printer.wmp_attention` and the `wmp_screen` field `attention` report
 `active`, `owners` (waits alerting), `waits` and `shake`.
 
@@ -764,3 +765,22 @@ P parameter to G28 so its configured first-print-tool selection takes priority.
 The saved probe_tool tracks the chosen datum for later relative tool offsets;
 ambiguous attachment stops homing before motion. Print recovery retains its
 separate bottom-Z and restored-mesh path.
+
+### Status cost
+
+`_WMP_STATUS_COST [COUNT=20] [PROFILE=1]` times `get_status` of `wm_material`,
+`wmp_screen`, `wmp_recovery`, `wmp_attention`, `openace` and `openace_ui` (the
+installed ones) and reports milliseconds per call and the JSON size of each. It
+only reads status; it moves nothing and changes nothing.
+With `PROFILE=1` it also runs Python's profiler over `wm_material`, logs the
+25 functions with the most cumulative time to `klippy.log`, shows the top 8, and
+times the filament settings read (`_profiles()`, and a bare read with sha256 of
+`wmp_filaments.json`) on its own. It also times the `wmp_screen` 0.25 s tick work
+(`observe`, in a fresh status publication each call, as the timer runs it) and,
+with `PROFILE=1`, profiles it the same way. `PROFILE=1` also logs who calls `deepcopy` in that tick and
+reports how many of its keyed caches missed.
+
+The `wmp_screen` tick runs every 0.5 s at idle and every 0.25 s while anything
+is happening: a filament or head operation, a print running or paused,
+preload holding or loading, an attention alert, calibration or homing, an open
+door, or within 2 s of a filament sensor change or a screen command.

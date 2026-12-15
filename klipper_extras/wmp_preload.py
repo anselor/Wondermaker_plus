@@ -101,7 +101,8 @@ class Preload:
         return {'enabled': self._enabled(), 'protocol': 1, 'revision': self.revision,
                 'holding': any(entry['state'] in HOLDING for entry in self.heads.values()),
                 'heads': [dict(entry, head=key) for key, entry in sorted(self.heads.items())],
-                'load': copy.deepcopy(self.load)}
+                'load': dict(self.load, queue=list(self.load['queue']), done=list(self.load['done']),
+                             skipped=dict(self.load['skipped']))}
 
     def _enabled(self):
         return self._available and self.printer.lookup_object('AFC', None) is None

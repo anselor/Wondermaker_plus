@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Live host-side nozzle geometry; no vendor source changes or printer restart."""
+import collections
 import math
 
 
 def active_settings(printer, settings):
-    """Copy only nozzle sections; configfile.settings is a startup snapshot."""
-    result = dict(settings)
+    """configfile settings with the live nozzle diameters, read through.
+
+    Only the nozzle sections are new dicts; every other section is read from
+    the startup snapshot through the view, not copied (WM-75: copying all
+    sections cost about 0.6 ms per call on the board)."""
+    overrides = {}
     for head in range(4):
         name = 'extruder' + (str(head) if head else '')
         diameter = getattr(printer.lookup_object(name, None), 'nozzle_diameter', None)
         if type(diameter) in (int, float) and math.isfinite(diameter) and diameter > 0:
-            result[name] = dict(settings.get(name, {}), nozzle_diameter=diameter)
-    return result
+            overrides[name] = dict(settings.get(name, {}), nozzle_diameter=diameter)
+    return collections.ChainMap(overrides, settings)
 
 
 def runtime_changes(extruder, diameter, explicit):

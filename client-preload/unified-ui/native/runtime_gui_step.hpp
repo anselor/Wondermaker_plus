@@ -5,8 +5,11 @@
 namespace wmp_ui { namespace native {
 inline void Runtime::gui_step()noexcept {
  // First and on its own: a held vendor worker depends on this every tick.
+ PerfLaps laps; // WM-76 timing only (screen_perf.hpp)
  try{scrub_.tick(calibration_status_.result_shown());}catch(...){}
+ laps.lap(Perf::scrub);
  try{stock_home_refreshed();}catch(...){}
+ laps.lap(Perf::home);
  try {
   const bool filament_visible=stock_filament_.visible();
   const auto&gui_data=gui_snapshot();
@@ -38,6 +41,7 @@ inline void Runtime::gui_step()noexcept {
    std::string why;{std::lock_guard<std::mutex>lock(mutex_);why.swap(factory_command_reason_);}
    factory_reset_notice_.show(surface::tab_pane(layer),why.empty()?"Factory action context changed; no trigger command was sent.":why);
   }
+  laps.lap(Perf::notices);
   if(cancel_worker_){
    auto receipt=cancel_worker_->result();
    const auto resolution=cancel_resolution_worker_?cancel_resolution_worker_->result():Json::object();
@@ -203,6 +207,7 @@ inline void Runtime::gui_step()noexcept {
    finish_native_continue(result,recovery_worker_->result().value("id",""));
    finish_native_discard(retirement);
   }
+  laps.lap(Perf::recovery);
   {std::string message;{std::lock_guard<std::mutex>lock(mutex_);message.swap(off_message_);}if(!message.empty())stock_filament_.message(message);}
   if(gui_data.value("fresh",false)){
    const auto message=gui_data.value("recovery_tool_retry",Json::object()).value("message","");
@@ -217,6 +222,7 @@ inline void Runtime::gui_step()noexcept {
   if((home_active_&&(!home_terminal_||!clearance_ticket_.empty()||platform_stall_panel_||manual_raise_pending_))||gui_status_.changed())
    update_home(gui_data);
   raise_bed_.show(!home_active_&&gui_data.value("fresh",false)&&gui_data.value("bed_raise_available",false));
+  laps.lap(Perf::home);
   auto snapshot=channel_.latest();int req=requested_.exchange(-1);
   const std::string service_action=req>=30&&req<=33?"nozzle":req>=20&&req<=27?(req<24?"load":"unload"):"";
   if(service_action=="nozzle"){
@@ -236,6 +242,7 @@ inline void Runtime::gui_step()noexcept {
    probe_editor_panel_.update(probe_editor_delivery(gui_data));
    if(probe_editor_worker_)probe_editor_worker_->auto_review();
   }
+  laps.lap(Perf::controls);
   const bool awaiting_tool_result=!tool_receipt_.empty()||!stock_edit_receipt_.empty()||
    stock_filament_.ace_controls().adoption_unresolved();
   const bool refresh_controls=gui_status_.changed()||req>=0||calibration_flow_.blocked()||filament_opened;
@@ -244,6 +251,7 @@ inline void Runtime::gui_step()noexcept {
   update_tool_view(gui_data,prepare_filament);
   if(prepare_filament||!stock_edit_receipt_.empty())update_stock_edit(gui_data);
   }
+  laps.lap(Perf::filament);
   if(refresh_controls){
   update_stock_calibration(gui_data);
   update_identification(gui_data);
@@ -259,15 +267,18 @@ inline void Runtime::gui_step()noexcept {
    if(calibration_destination!="guide_calibrating_page")begin_onboarding();
    else if(stock_)stock_(calibration_destination.c_str());
   }
+  laps.lap(Perf::calibration);
   auto*resume_popup=resume_progress_.preparation_popup(gui_data);
   const bool awaiting_resume=resume_request_waiting(gui_data);
   resume_progress_.update(gui_data,awaiting_resume);
   resume_progress_.update_automatic(gui_data,req<0&&!active()&&!onboarding_);
+  laps.lap(Perf::resume);
 #if defined(__aarch64__) && !defined(WMP_NATIVE_TEST)
   print_preparation_.update(gui_data,*reinterpret_cast<void*volatile*>(0x386ce30),resume_popup);
 #else
   print_preparation_.update(gui_data,nullptr,resume_popup);
 #endif
+  laps.lap(Perf::preparation);
   openace_print_notice_.update(gui_data,req<0&&!active()&&!onboarding_);
   {
    // openACE activity the screen did not start: console, print or recovery.
@@ -280,19 +291,24 @@ inline void Runtime::gui_step()noexcept {
     text_keyboard_.active()||nozzle_editor_.active()||(filament_procedure_.active()&&!filament_procedure_.finished());
    openace_activity_.update(gui_data,req<0&&!onboarding_&&!dialog&&!stock_calibration_reserved(),tracked);
   }
+  laps.lap(Perf::openace);
   update_running_now(gui_data);
   pause_prompt_.update(gui_data,req<0&&!active()&&!onboarding_&&!machine_busy(gui_data)&&stock_edit_receipt_.empty()&&
     !stock_identity_.active()&&!awaiting_resume&&gui_data.value("openace_resuming","").empty());
   }
   update_dock_rehome(gui_data,req<0&&!active()&&!onboarding_&&!machine_busy(gui_data)&&stock_edit_receipt_.empty());
+  laps.lap(Perf::running);
   update_preload(gui_data,req>=0);
+  laps.lap(Perf::preload);
   {// The scrub changes stage without a status publication (taps, its worker).
    bool shown=false;const auto scrub=scrub_.running_now(&shown);
    if(scrub+(shown?" shown":"")!=running_scrub_)update_running_now(gui_data);
   }
   running_now_view_.update(running_now_,statusbar_?statusbar_():nullptr);
+  laps.lap(Perf::running);
   if(req>=0){usb_preview_.close();stock_preview_.close();if(native_preview_session_)pending_preview_.clear();}
   update_usb_preview();update_stock_preview();
+  laps.lap(Perf::previews);
   bool status_fresh=false,standalone_fresh=false,ace_fresh=false,standalone_known=false;
   {std::lock_guard<std::mutex>lock(mutex_);status_fresh=status_.fresh(ui_.now_ms());
    standalone_known=status_.received()>=0&&mode_of(status_.data()).standalone();
@@ -359,6 +375,7 @@ inline void Runtime::gui_step()noexcept {
    if(tool_mode_active_||ace_mode_active_)stock_filament_.tick(status_fresh,true);
    else stock_filament_.tick(standalone_fresh,standalone_fresh);
   }
+  laps.lap(Perf::filament);
   if(req==0){close();return;}
   // Stock constructors/content adapters own all WM+ navigation. Retain the
   // installed recovery integration, but never create the prototype shell.

@@ -686,3 +686,18 @@ def test_an_error_in_the_load_queue_ends_the_load_as_failed(world, caplog):
     assert world.status()['load']['state'] == 'failed'
     assert world.status()['load']['error'] == 'status broke'
     assert 'Preload' in caplog.text
+
+
+def test_status_copies_are_independent_without_deepcopy(world, monkeypatch):
+    """WM-75 round 3: status is read four times a second by the screen tick."""
+    import copy
+    grip(world, 1)
+    world.run('WMP_PRELOAD_LOAD', HEADS='h1,h3')
+    monkeypatch.setattr(copy, 'deepcopy', lambda *a, **k: pytest.fail('status used deepcopy'))
+    status = world.status()
+    status['load']['queue'].append('h0')
+    status['load']['skipped']['h2'] = 'x'
+    status['heads'][0]['state'] = 'edited'
+    again = world.status()
+    assert again['load']['queue'] == ['h1'] and 'h2' not in again['load']['skipped']
+    assert again['heads'][0]['state'] == 'waiting'

@@ -258,3 +258,29 @@ def test_source_free_refusal_cannot_mask_changed_identity_or_work(facade, field,
     port.execute = refuse
     with pytest.raises(ValueError, match='Uncorrelated'):
         start(adapter)
+
+
+
+def test_capability_check_runs_once_per_openace_host(monkeypatch):
+    """WM-75 profile: the check ran a failing package import (openace.interfaces is
+    not importable on rebuilt openACE) on every wm_material status call, about
+    1.5 ms each on the board."""
+    import builtins
+    from types import SimpleNamespace
+    from wmp_openace_adapter import OpenAceAdapter
+    objects = {'openace': object()}
+    adapter = OpenAceAdapter(SimpleNamespace(lookup_object=lambda name, default=None: objects.get(name, default)), None)
+    imports = []
+    real_import = builtins.__import__
+    def counting(name, *args, **kwargs):
+        if name.startswith('openace.interfaces'):
+            imports.append(name)
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(builtins, '__import__', counting)
+    first = adapter.filament_services_available
+    for _ in range(5):
+        assert adapter.filament_services_available is first
+    assert len(imports) <= 1
+    objects['openace'] = object()                          # a different host is checked again
+    adapter.filament_services_available
+    assert len(imports) <= 2

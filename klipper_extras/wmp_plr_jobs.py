@@ -39,11 +39,18 @@ def openace_recovery_job(printer, now, include_tool=True):
 
 
 class _ScanCooperator:
-    """Bound startup bookkeeping without changing the active G-code stream."""
+    """Bound startup bookkeeping without changing the active G-code stream.
+
+    The scan gives the reactor a turn every SLICE_S of work (WM-75: a 1 MB file
+    held it ~58 ms per slice, longer than the 50 ms trsync window of the
+    multi-MCU X home). The clock is read every line: a monotonic read costs far
+    less than hashing and scanning a line."""
+    SLICE_S = .008
+
     def __init__(self, reactor, progress=None, source=''):
         self.reactor = reactor
         self.started = reactor.monotonic()
-        self.deadline = self.started + .020
+        self.deadline = self.started + self.SLICE_S
         self.bytes = self.lines = self.processed = self.yields = 0
         self.progress, self.source = progress, source
 
@@ -51,19 +58,14 @@ class _ScanCooperator:
         self.bytes += size
         self.processed += size
         self.lines += 1
-        # Check wall time at most every 64 bounded line chunks; bytes also
-        # bound progress for long slicer comments. Avoid tell() per G-code line.
-        if self.bytes < 65536 and self.lines < 64:
-            return
-        self.lines = 0
         now = self.reactor.monotonic()
         if self.bytes >= 65536 or now >= self.deadline:
             if self.progress is not None:
                 self.progress(self.processed)
             self.yields += 1
             self.reactor.pause(now + .001)
-            self.bytes = 0
-            self.deadline = self.reactor.monotonic() + .020
+            self.bytes = self.lines = 0
+            self.deadline = self.reactor.monotonic() + self.SLICE_S
 
 
     def finish(self):
